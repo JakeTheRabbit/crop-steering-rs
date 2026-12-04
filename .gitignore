@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Web frontend
+web/node_modules
+web/dist/*
+!web/dist/.gitkeep
+web/.vite
+*.log

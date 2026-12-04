@@ -1,0 +1,19 @@
+services:
+  crop-steering:
+    build: .
+    container_name: crop-steering
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - crop_steering_data:/data
+    environment:
+      CROP_STEERING_HOST: "0.0.0.0"
+      CROP_STEERING_PORT: "8080"
+      CROP_STEERING_DB: "/data/crop-steering.db"
+      # Uncomment for live Home Assistant (leave commented for built-in Demo Simulator)
+      # HA_URL: "http://homeassistant.local:8123"
+      # HA_TOKEN: "your_long_lived_access_token"
+
+volumes:
+  crop_steering_data:

@@ -1,0 +1,477 @@
+import * as React from "react";
+import {
+  AlertTriangle,
+  Beaker,
+  CalendarClock,
+  FastForward,
+  History,
+  LayoutDashboard,
+  Menu,
+  Moon,
+  OctagonX,
+  Settings,
+  Sliders,
+  Sprout,
+  Sun,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
+import { api } from "@/lib/api";
+import type { OverviewResponse } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { AlertsPage } from "@/pages/AlertsPage";
+import { DosingPage } from "@/pages/DosingPage";
+import { HistoryPage } from "@/pages/HistoryPage";
+import { OverviewPage } from "@/pages/OverviewPage";
+import { PlanTimersPage } from "@/pages/PlanTimersPage";
+import { SettingsPage } from "@/pages/SettingsPage";
+import { TargetsPage } from "@/pages/TargetsPage";
+import { ZoneDetailPage } from "@/pages/ZoneDetailPage";
+
+type NavPage =
+  | "overview"
+  | "targets"
+  | "plan"
+  | "dosing"
+  | "history"
+  | "alerts"
+  | "settings";
+
+export function App() {
+  const [overview, setOverview] = React.useState<OverviewResponse | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [page, setPage] = React.useState<NavPage>("overview");
+  const [selectedRoomId, setSelectedRoomId] = React.useState<string | "all">("all");
+  const [activeZone, setActiveZone] = React.useState<{
+    roomId: string;
+    zoneId: number;
+  } | null>(null);
+  const [dark, setDark] = React.useState(() => {
+    const saved = localStorage.getItem("cs-theme");
+    return saved ? saved === "dark" : true;
+  });
+  const [mobileMenu, setMobileMenu] = React.useState(false);
+  const [toast, setToast] = React.useState<string | null>(null);
+  const [stopConfirmRoom, setStopConfirmRoom] = React.useState<string | null>(
+    null,
+  );
+  const [wateringConfirm, setWateringConfirm] = React.useState<{
+    roomId: string;
+    roomName: string;
+    next: boolean;
+  } | null>(null);
+
+  const notify = React.useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  React.useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  React.useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark);
+    localStorage.setItem("cs-theme", dark ? "dark" : "light");
+  }, [dark]);
+
+  const refresh = React.useCallback(async () => {
+    try {
+      const data = await api.overview();
+      setOverview(data);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to connect to server");
+    }
+  }, []);
+
+  React.useEffect(() => {
+    refresh();
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${window.location.host}/api/ws`);
+    ws.onmessage = () => {
+      refresh();
+    };
+    const poll = setInterval(refresh, 15000);
+    return () => {
+      ws.close();
+      clearInterval(poll);
+    };
+  }, [refresh]);
+
+  const activeBundle =
+    overview?.rooms.find((r) => r.room.id === selectedRoomId) ??
+    overview?.rooms[0] ??
+    null;
+
+  const navItems: {
+    id: NavPage;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = [
+    { id: "overview", label: "Overview", icon: LayoutDashboard },
+    { id: "targets", label: "Targets", icon: Sliders },
+    { id: "plan", label: "Grow Plan & Timers", icon: CalendarClock },
+    { id: "dosing", label: "Dosing & Tank", icon: Beaker },
+    { id: "history", label: "History & Audit", icon: History },
+    {
+      id: "alerts",
+      label: "Alerts & Codes",
+      icon: AlertTriangle,
+      badge: overview?.active_alerts.length ?? 0,
+    },
+    { id: "settings", label: "Settings", icon: Settings },
+  ];
+
+  async function confirmStopAll() {
+    if (!stopConfirmRoom) return;
+    try {
+      await api.stopRoom(stopConfirmRoom);
+      notify("STOP ALL executed — pump, mainline, and zone valves switched OFF");
+      setStopConfirmRoom(null);
+      refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Stop all failed");
+    }
+  }
+
+  async function confirmWateringToggle() {
+    if (!wateringConfirm) return;
+    try {
+      await api.patchRoom(wateringConfirm.roomId, {
+        watering_enabled: wateringConfirm.next,
+      });
+      notify(
+        `${wateringConfirm.roomName} watering ${wateringConfirm.next ? "ENABLED" : "PAUSED"}`,
+      );
+      setWateringConfirm(null);
+      refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Failed to update watering switch");
+    }
+  }
+
+  return (
+    <div className="flex min-h-screen bg-background text-foreground">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r bg-card/40">
+        <div className="flex h-14 items-center gap-2.5 border-b px-5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+            <Sprout className="h-4 w-4" />
+          </div>
+          <div className="leading-tight">
+            <p className="text-sm font-semibold tracking-tight">Crop Steering</p>
+            <p className="text-[11px] text-muted-foreground">Rust Engine · v0.1</p>
+          </div>
+        </div>
+
+        {/* Room Switcher */}
+        <div className="p-3 border-b space-y-1.5">
+          <p className="px-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+            Room
+          </p>
+          <select
+            value={selectedRoomId}
+            onChange={(e) => {
+              setSelectedRoomId(e.target.value);
+              setActiveZone(null);
+            }}
+            className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-ring"
+          >
+            <option value="all">All Rooms ({overview?.rooms.length ?? 0})</option>
+            {overview?.rooms.map((b) => (
+              <option key={b.room.id} value={b.room.id}>
+                {b.room.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Nav Links */}
+        <nav className="flex-1 space-y-1 p-3">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = !activeZone && page === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveZone(null);
+                  setPage(item.id);
+                }}
+                className={cn(
+                  "flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors cursor-pointer",
+                  active
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {item.badge}
+                  </Badge>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Footer Safety Note */}
+        <div className="border-t p-3 text-[11px] text-muted-foreground">
+          Software controls never replace physical fail-closed valves or an
+          electrical E-stop.
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex flex-1 flex-col min-w-0">
+        {/* Top Safety Bar */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b bg-background/95 backdrop-blur px-4 lg:px-6">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="lg:hidden"
+              onClick={() => setMobileMenu(!mobileMenu)}
+            >
+              <Menu className="h-5 w-5" />
+            </Button>
+            {overview?.demo_mode ? (
+              <Badge variant="info">Demo Simulator</Badge>
+            ) : (
+              <Badge variant="success">Live Home Assistant</Badge>
+            )}
+            {overview?.demo_mode && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="hidden sm:inline-flex h-7 text-xs"
+                onClick={async () => {
+                  await api.demoStep(30);
+                  notify("Simulated +30m grow time");
+                  refresh();
+                }}
+              >
+                <FastForward className="h-3.5 w-3.5" /> +30m
+              </Button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            {activeBundle && (
+              <>
+                <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
+                  <span className="hidden sm:inline text-xs font-medium text-muted-foreground">
+                    {activeBundle.room.name}:
+                  </span>
+                  <span className="text-xs font-medium">Watering</span>
+                  <Switch
+                    checked={activeBundle.room.watering_enabled}
+                    onCheckedChange={(next) =>
+                      setWateringConfirm({
+                        roomId: activeBundle.room.id,
+                        roomName: activeBundle.room.name,
+                        next,
+                      })
+                    }
+                    aria-label="Room Watering Switch"
+                  />
+                </div>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setStopConfirmRoom(activeBundle.room.id)}
+                >
+                  <OctagonX className="h-4 w-4" />
+                  <span className="hidden sm:inline">Stop All</span>
+                </Button>
+              </>
+            )}
+
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setDark(!dark)}
+              aria-label="Toggle theme"
+            >
+              {dark ? (
+                <Sun className="h-4 w-4" />
+              ) : (
+                <Moon className="h-4 w-4" />
+              )}
+            </Button>
+          </div>
+        </header>
+
+        {/* Mobile Nav Drawer */}
+        {mobileMenu && (
+          <div className="lg:hidden border-b bg-card p-3 space-y-2">
+            <select
+              value={selectedRoomId}
+              onChange={(e) => {
+                setSelectedRoomId(e.target.value);
+                setActiveZone(null);
+              }}
+              className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+            >
+              <option value="all">All Rooms</option>
+              {overview?.rooms.map((b) => (
+                <option key={b.room.id} value={b.room.id}>
+                  {b.room.name}
+                </option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-1.5">
+              {navItems.map((item) => (
+                <Button
+                  key={item.id}
+                  variant={page === item.id ? "secondary" : "ghost"}
+                  size="sm"
+                  className="justify-start"
+                  onClick={() => {
+                    setActiveZone(null);
+                    setPage(item.id);
+                    setMobileMenu(false);
+                  }}
+                >
+                  {item.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Page Content */}
+        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto">
+          {error ? (
+            <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 text-sm text-destructive">
+              <strong>Connection error:</strong> {error}
+            </div>
+          ) : !overview ? (
+            <div className="py-16 text-center text-sm text-muted-foreground">
+              Connecting to Crop Steering Rust engine...
+            </div>
+          ) : activeZone ? (
+            <ZoneDetailPage
+              roomId={activeZone.roomId}
+              zoneId={activeZone.zoneId}
+              onBack={() => setActiveZone(null)}
+              onNotify={notify}
+            />
+          ) : page === "overview" ? (
+            <OverviewPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onSelectZone={(roomId, zoneId) =>
+                setActiveZone({ roomId, zoneId })
+              }
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "targets" ? (
+            <TargetsPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "plan" ? (
+            <PlanTimersPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "dosing" ? (
+            <DosingPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "history" ? (
+            <HistoryPage
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "alerts" ? (
+            <AlertsPage onRefresh={refresh} onNotify={notify} />
+          ) : (
+            <SettingsPage
+              overview={overview}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium shadow-lg">
+          {toast}
+        </div>
+      )}
+
+      {/* Confirm Stop All Dialog */}
+      <Dialog
+        open={stopConfirmRoom !== null}
+        onOpenChange={(o) => !o && setStopConfirmRoom(null)}
+        title="Stop All Irrigation Hardware?"
+        description="Immediately closes every zone valve, closes the main line, switches off the pump, and disables automatic watering for this room."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setStopConfirmRoom(null)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={confirmStopAll}>
+              <OctagonX className="h-4 w-4" /> Confirm Stop All
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs text-muted-foreground">
+          Reminder: in an electrical or flood emergency, always use the physical
+          disconnect switch for your room.
+        </p>
+      </Dialog>
+
+      {/* Confirm Watering Toggle Dialog */}
+      <Dialog
+        open={wateringConfirm !== null}
+        onOpenChange={(o) => !o && setWateringConfirm(null)}
+        title={
+          wateringConfirm?.next
+            ? `Enable Automatic Watering · ${wateringConfirm.roomName}`
+            : `Pause Automatic Watering · ${wateringConfirm?.roomName}`
+        }
+        description={
+          wateringConfirm?.next
+            ? "The Rust controller will run safety checks before every shot and operate pumps and valves automatically."
+            : "No automatic shots will run until you re-enable watering."
+        }
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setWateringConfirm(null)}>
+              Cancel
+            </Button>
+            <Button onClick={confirmWateringToggle}>Confirm</Button>
+          </>
+        }
+      >
+        <p className="text-xs text-muted-foreground">
+          All hardware commands are verified with switch readback before
+          continuing.
+        </p>
+      </Dialog>
+    </div>
+  );
+}

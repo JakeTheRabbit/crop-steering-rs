@@ -1,0 +1,375 @@
+export type Phase = "P0" | "P1" | "P2" | "P3";
+export type P2Mode = "moisture" | "timed" | "timed_guarded";
+export type SteeringMode = "vegetative" | "generative";
+export type SubstrateProfile = "generic" | "rockwool" | "coco";
+export type IrrigationMode = "steering" | "timer";
+export type AlertSeverity = "info" | "warning" | "critical";
+export type SafetyLabel =
+  | "safe"
+  | "ec_unknown"
+  | "approaching_saturation"
+  | "approaching_ec_limit"
+  | "over_saturation"
+  | "ec_limit_exceeded";
+
+export interface HardwareMapping {
+  pump_entity: string | null;
+  main_line_entity: string | null;
+  waste_valve_entity: string | null;
+  feed_ec_entity: string | null;
+  feed_ph_entity: string | null;
+  tank_level_entity: string | null;
+  flow_meter_entity: string | null;
+  lights_entity: string | null;
+  air_temp_entity: string | null;
+  humidity_entity: string | null;
+  external_hold_entities: string[];
+}
+
+export interface RoomEnvironment {
+  air_temp_c: number | null;
+  humidity_pct: number | null;
+  vpd_kpa: number | null;
+  feed_ec: number | null;
+  feed_ph: number | null;
+  tank_level_pct: number | null;
+  tank_litres: number | null;
+  tank_capacity_l: number;
+  lights_on: boolean;
+}
+
+export interface Room {
+  id: string;
+  name: string;
+  active: boolean;
+  watering_enabled: boolean;
+  hardware_fault_latch: string | null;
+  dosing_hold: boolean;
+  substrate: SubstrateProfile;
+  steering_mode: SteeringMode;
+  grow_stage: string;
+  grow_day: number;
+  grow_total_days: number;
+  lights_on_hour: number;
+  lights_off_hour: number;
+  max_shot_duration_s: number;
+  pump_prime_s: number;
+  main_line_lead_s: number;
+  feed_ph_min: number;
+  feed_ph_max: number;
+  feed_ec_min: number;
+  feed_ec_max: number;
+  tank_min_pct: number;
+  max_concurrent_zones: number;
+  max_flow_lph: number | null;
+  hardware: HardwareMapping;
+  env: RoomEnvironment;
+  last_heartbeat: string;
+}
+
+export interface ZoneParams {
+  p1_target: number;
+  p2_threshold: number;
+  p2_shot_size: number;
+  p1_initial: number;
+  p1_incr: number;
+  p1_max_shots: number;
+  p1_time_between_min: number;
+  dryback_target: number;
+  p0_max_wait_min: number;
+  ec_target_p0: number;
+  ec_target_p1: number;
+  ec_target_p2: number;
+  p3_emergency_floor: number;
+  p3_emergency_shot: number;
+  max_daily_volume: number;
+  field_capacity: number;
+  max_ec: number;
+  stacking_on: boolean;
+  watchdog_hours: number;
+  p2_min_interval_min: number;
+  min_daily_volume: number;
+  p1_min_shots: number;
+  drown_ceiling: number;
+  min_floor_finish_h: number;
+  p3_time_between_min: number | null;
+  p1_rise_pts: number;
+  p1_max_extra_shots: number;
+  p1_stall_shots: number;
+  p1_stall_band: number;
+  p0_additional_dryback: number;
+  p2_time_between_min: number;
+  p3_hold: boolean;
+  p3_dryback_target: number | null;
+  ec_settle_min: number;
+  p0_ec_flush_ratio: number;
+  p0_ec_flush_shot: number;
+  ec_adjust_up: [number, number][];
+  ec_adjust_down: [number, number][];
+  p0_min_wait_min: number;
+  p0_stall_exit: boolean;
+  ec_flush_target: number;
+  p2_dilute_ratio: number;
+  p2_mode: P2Mode;
+  p2_timed_interval_min: number;
+  p2_timed_shot_size: number;
+  p2_timed_first_h: number;
+  p2_end_h_before_off: number;
+}
+
+export interface WaitingCondition {
+  rule: string;
+  shot: boolean;
+  to?: Phase;
+  metric?: string;
+  op?: string;
+  value?: number;
+  now?: number;
+  in_min?: number;
+  shots_left?: number;
+  summary?: string;
+}
+
+export interface ZoneProbeMapping {
+  entity_id: string;
+  kind: string;
+  offset: number;
+  last_value: number | null;
+  healthy: boolean;
+  note: string | null;
+}
+
+export interface ZoneLiveState {
+  phase: Phase;
+  vwc: number | null;
+  ec: number | null;
+  ec_settled: number | null;
+  root_temp_c: number | null;
+  peak_vwc: number;
+  dryback_pct: number;
+  dryback_rate: number;
+  daily_vol_l: number;
+  shot_count_today: number;
+  p1_shot_count: number;
+  p1_reached: boolean;
+  p1_extra_shots: number;
+  phase_minutes: number;
+  minutes_since_shot: number;
+  last_shot_at: string | null;
+  safety: SafetyLabel;
+  status_label: string;
+  last_reason: string;
+  blocked_by: string | null;
+  blind_fallback_zone: number | null;
+  waiting_for: WaitingCondition[];
+  next_shot_pct: number;
+  next_shot_l: number;
+  next_shot_s: number;
+  valve_open: boolean;
+}
+
+export interface Zone {
+  id: number;
+  room_id: string;
+  name: string;
+  enabled: boolean;
+  manual_override: boolean;
+  irrigation_mode: IrrigationMode;
+  plant_count: number;
+  substrate_l_per_plant: number;
+  drippers_per_plant: number;
+  dripper_flow_lph: number;
+  valve_entity: string | null;
+  probes: ZoneProbeMapping[];
+  params: ZoneParams;
+  live: ZoneLiveState;
+}
+
+export interface ShotEvent {
+  id: string;
+  room_id: string;
+  zone_id: number;
+  zone_name: string;
+  at: string;
+  phase: Phase;
+  kind: string;
+  status: string;
+  reason: string;
+  size_pct: number;
+  duration_s: number;
+  commanded_l: number;
+  metered_l: number | null;
+  flow_verdict: "ok" | "low" | "high" | "unmetered";
+  vwc_before: number | null;
+  vwc_after: number | null;
+  ec_before: number | null;
+}
+
+export interface TelemetrySample {
+  id: number;
+  room_id: string;
+  zone_id: number;
+  at: string;
+  vwc: number | null;
+  ec: number | null;
+  feed_ec: number | null;
+  phase: Phase;
+  lights_on: boolean;
+}
+
+export interface AlertRecord {
+  id: string;
+  code: string;
+  severity: AlertSeverity;
+  room_id: string | null;
+  zone_id: number | null;
+  title: string;
+  message: string;
+  active: boolean;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface ErrorCodeInfo {
+  code: string;
+  category: string;
+  title: string;
+  severity: AlertSeverity;
+  summary: string;
+  action: string;
+}
+
+export interface TimerProgram {
+  id: string;
+  room_id: string;
+  name: string;
+  kind: "one_off" | "recycle" | "simple";
+  zones: number[];
+  duration_s: number;
+  active: boolean;
+  window:
+    | { kind: "all" }
+    | { kind: "lights_on" }
+    | { kind: "lights_off" }
+    | { kind: "custom"; from: string; to: string };
+  sync_time?: string | null;
+  interval_min?: number | null;
+  frequency_per_day?: number | null;
+  start_at?: string | null;
+}
+
+export interface PlannedIntent {
+  program_id: string;
+  program_name: string;
+  zone_id: number;
+  at: string;
+  duration_s: number;
+}
+
+export interface GrowPlanStage {
+  name: string;
+  start_day: number;
+  end_day: number;
+  steering: SteeringMode;
+  p1_target: number;
+  p2_threshold: number;
+  dryback_target: number;
+  ec_target_p2: number;
+  p2_shot_size: number;
+}
+
+export interface GrowPlan {
+  id: string;
+  room_id: string;
+  name: string;
+  substrate: SubstrateProfile;
+  armed: boolean;
+  stages: GrowPlanStage[];
+  updated_at: string;
+}
+
+export interface DosingPump {
+  id: string;
+  room_id: string;
+  name: string;
+  product: string;
+  volume_entity: string | null;
+  start_entity: string | null;
+  calibrated_ml_per_s: number;
+  stock_remaining_l: number;
+  stock_capacity_l: number;
+  target_ml_per_100l: number;
+  last_dose_at: string | null;
+}
+
+export interface ChangeLogEntry {
+  id: string;
+  room_id: string | null;
+  zone_id: number | null;
+  actor: string;
+  summary: string;
+  entity_type: string;
+  before_json: string;
+  after_json: string;
+  reverted: boolean;
+  created_at: string;
+}
+
+export interface GateCheck {
+  key: string;
+  passed: boolean;
+  code: string | null;
+  message: string | null;
+}
+
+export interface GateReport {
+  allowed: boolean;
+  blocked_by: string | null;
+  code: string | null;
+  checks: GateCheck[];
+}
+
+export interface RoomBundle {
+  room: Room;
+  zones: Zone[];
+  timers: TimerProgram[];
+  plan: GrowPlan | null;
+  dosing_pumps: DosingPump[];
+}
+
+export interface OverviewResponse {
+  demo_mode: boolean;
+  safety: {
+    status: string;
+    unsafe_count: number;
+    warning_count: number;
+    safe_count: number;
+  };
+  rooms: RoomBundle[];
+  active_alerts: AlertRecord[];
+  recent_shots: ShotEvent[];
+}
+
+export interface ZoneDetailResponse {
+  room: Room;
+  zone: Zone;
+  telemetry: TelemetrySample[];
+  shots: ShotEvent[];
+  gate_report: GateReport;
+}
+
+export interface AppSettings {
+  demo_mode: boolean;
+  ha_url: string;
+  ha_token_configured: boolean;
+  poll_interval_s: number;
+  unit_volume: string;
+}
+
+export interface HaEntity {
+  entity_id: string;
+  state: string;
+  unit_of_measurement: string | null;
+  friendly_name: string | null;
+  last_changed: string | null;
+}

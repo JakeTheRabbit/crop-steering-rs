@@ -1,0 +1,39 @@
+//! Pure, zero-I/O crop steering decision engine.
+//!
+//! Covers the full P0–P3 daily irrigation state machine, EC steering and anti-lockout
+//! flushing, shot duration capping, flow reconciliation, pump capacity guards, timer
+//! projection, probe fusion, canonical unit conversion, and the CS-xxx error catalog.
+
+pub mod decide;
+pub mod error_codes;
+pub mod flow;
+pub mod fusion;
+pub mod guards;
+pub mod shot_length;
+pub mod timers;
+pub mod types;
+pub mod units;
+pub mod validation;
+
+pub use decide::{decide, ec_adjust, ec_pid, next_shot_size, settled_reading, waiting_for};
+pub use error_codes::{AlertSeverity, ErrorCodeInfo, error_code_catalog, lookup_error_code};
+pub use flow::{FlowReconciliation, FlowVerdict, reconcile as reconcile_flow, to_litres};
+pub use fusion::{
+    FusedReading, OutlierWarning, ProbeReading, VmaxResult, cross_zone_outliers, detect_vmax,
+    feed_grace_ok, fuse_probes, is_probe_flat, pick_sibling,
+};
+pub use guards::{
+    QueuedIntent, ShotPriority, capacity_ok, order_intents, worst_case_lph, zone_demand_lph,
+};
+pub use shot_length::{DEFAULT_MAX_SHOT_S, MIN_SHOT_S, raw_seconds, shot_seconds, valid_cap};
+pub use timers::{
+    PlannedIntent, TimerKind, TimerProgram, TimerWindow, project_intents, validate_program,
+};
+pub use types::{
+    Decision, P2Mode, Phase, Reason, ReasonKind, SafetyLabel, SteeringMode, SubstrateProfile,
+    SystemSafetySummary, WaitingCondition, ZoneParams, ZoneSnapshot,
+};
+pub use units::{Quantity, UnitConversion, UnitStatus, to_canonical};
+pub use validation::{
+    ValidationResult, system_safety_status, validate_params, zone_safety_status, zone_status_label,
+};

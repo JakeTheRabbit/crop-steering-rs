@@ -1,0 +1,787 @@
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use crop_steering_controller::{Controller, safety};
+use crop_steering_engine::{
+    SteeringMode, SubstrateProfile, TimerProgram, ZoneParams, error_code_catalog, project_intents,
+    system_safety_status, validate_params, validate_program,
+};
+use crop_steering_ha::simulator::seed_demo_data;
+use crop_steering_store::models::{
+    AppSettings, ChangeLogEntry, GrowPlan, HardwareMapping, IrrigationMode, RoomBundle,
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub controller: Controller,
+}
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/overview", get(overview))
+        .route("/api/rooms/{room_id}", get(get_room_bundle).patch(patch_room))
+        .route("/api/rooms/{room_id}/stop", post(stop_room))
+        .route("/api/rooms/{room_id}/clear-fault", post(clear_fault))
+        .route("/api/rooms/{room_id}/zones/{zone_id}", get(get_zone_detail))
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/params",
+            patch(patch_zone_params),
+        )
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/controls",
+            patch(patch_zone_controls),
+        )
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/test-shot",
+            post(run_test_shot),
+        )
+        .route("/api/rooms/{room_id}/timers", post(upsert_timer))
+        .route("/api/rooms/{room_id}/timers/{timer_id}", delete(delete_timer))
+        .route("/api/rooms/{room_id}/timers/projected", get(projected_timers))
+        .route("/api/rooms/{room_id}/plan", put(upsert_plan))
+        .route("/api/rooms/{room_id}/plan/apply-stage", post(apply_plan_stage))
+        .route("/api/rooms/{room_id}/dosing/{pump_id}/dose", post(run_dose))
+        .route("/api/shots", get(list_shots))
+        .route("/api/alerts", get(list_alerts))
+        .route("/api/alerts/{alert_id}/dismiss", post(dismiss_alert))
+        .route("/api/error-codes", get(list_error_codes))
+        .route("/api/changes", get(list_changes))
+        .route("/api/changes/{change_id}/revert", post(revert_change))
+        .route("/api/settings", get(get_settings).put(save_settings))
+        .route("/api/ha/entities", get(search_ha_entities))
+        .route("/api/demo/step", post(demo_step))
+        .route("/api/demo/toggle-lights/{room_id}", post(demo_toggle_lights))
+        .route("/api/demo/reset", post(demo_reset))
+        .route("/api/ws", get(ws_handler))
+        .with_state(state)
+}
+
+async fn health(State(st): State<AppState>) -> ApiResult<Value> {
+    let ha_ok = st.controller.backend.health_check().await.unwrap_or(false);
+    Ok(Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "demo_mode": st.controller.backend.is_demo(),
+        "backend_connected": ha_ok,
+        "now": Utc::now().to_rfc3339()
+    })))
+}
+
+async fn overview(State(st): State<AppState>) -> ApiResult<Value> {
+    let rooms = st.controller.store.list_rooms().map_err(internal)?;
+    let alerts = st.controller.store.list_alerts(true).map_err(internal)?;
+    let recent_shots = st
+        .controller
+        .store
+        .list_shots(None, None, 20)
+        .map_err(internal)?;
+
+    let mut bundles = Vec::new();
+    let mut all_labels = Vec::new();
+    for room in rooms {
+        let zones = st.controller.store.list_zones(&room.id).map_err(internal)?;
+        for z in &zones {
+            all_labels.push(z.live.safety);
+        }
+        let timers = st.controller.store.list_timers(&room.id).map_err(internal)?;
+        let plan = st.controller.store.get_plan(&room.id).map_err(internal)?;
+        let dosing_pumps = st
+            .controller
+            .store
+            .list_dosing_pumps(&room.id)
+            .map_err(internal)?;
+        bundles.push(RoomBundle {
+            room,
+            zones,
+            timers,
+            plan,
+            dosing_pumps,
+        });
+    }
+
+    let safety_summary = system_safety_status(&all_labels);
+    Ok(Json(json!({
+        "demo_mode": st.controller.backend.is_demo(),
+        "safety": safety_summary,
+        "rooms": bundles,
+        "active_alerts": alerts,
+        "recent_shots": recent_shots
+    })))
+}
+
+async fn get_room_bundle(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let zones = st.controller.store.list_zones(&room_id).map_err(internal)?;
+    let timers = st.controller.store.list_timers(&room_id).map_err(internal)?;
+    let plan = st.controller.store.get_plan(&room_id).map_err(internal)?;
+    let dosing_pumps = st
+        .controller
+        .store
+        .list_dosing_pumps(&room_id)
+        .map_err(internal)?;
+    let shots = st
+        .controller
+        .store
+        .list_shots(Some(&room_id), None, 40)
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "room": room,
+        "zones": zones,
+        "timers": timers,
+        "plan": plan,
+        "dosing_pumps": dosing_pumps,
+        "shots": shots
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchRoomBody {
+    name: Option<String>,
+    active: Option<bool>,
+    watering_enabled: Option<bool>,
+    substrate: Option<SubstrateProfile>,
+    steering_mode: Option<SteeringMode>,
+    grow_stage: Option<String>,
+    grow_day: Option<u32>,
+    lights_on_hour: Option<f64>,
+    lights_off_hour: Option<f64>,
+    max_shot_duration_s: Option<f64>,
+    feed_ph_min: Option<f64>,
+    feed_ph_max: Option<f64>,
+    feed_ec_min: Option<f64>,
+    feed_ec_max: Option<f64>,
+    tank_min_pct: Option<f64>,
+    hardware: Option<HardwareMapping>,
+}
+
+async fn patch_room(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<PatchRoomBody>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let before = serde_json::to_string(&room).unwrap_or_default();
+    if let Some(v) = body.name {
+        room.name = v;
+    }
+    if let Some(v) = body.active {
+        room.active = v;
+    }
+    if let Some(v) = body.watering_enabled {
+        room.watering_enabled = v;
+    }
+    if let Some(v) = body.substrate {
+        room.substrate = v;
+    }
+    if let Some(v) = body.steering_mode {
+        room.steering_mode = v;
+    }
+    if let Some(v) = body.grow_stage {
+        room.grow_stage = v;
+    }
+    if let Some(v) = body.grow_day {
+        room.grow_day = v;
+    }
+    if let Some(v) = body.lights_on_hour {
+        room.lights_on_hour = v.clamp(0.0, 23.5);
+    }
+    if let Some(v) = body.lights_off_hour {
+        room.lights_off_hour = v.clamp(0.0, 23.5);
+    }
+    if let Some(v) = body.max_shot_duration_s {
+        room.max_shot_duration_s = v.clamp(5.0, 3600.0);
+    }
+    if let Some(v) = body.feed_ph_min {
+        room.feed_ph_min = v;
+    }
+    if let Some(v) = body.feed_ph_max {
+        room.feed_ph_max = v;
+    }
+    if let Some(v) = body.feed_ec_min {
+        room.feed_ec_min = v;
+    }
+    if let Some(v) = body.feed_ec_max {
+        room.feed_ec_max = v;
+    }
+    if let Some(v) = body.tank_min_pct {
+        room.tank_min_pct = v.clamp(0.0, 95.0);
+    }
+    if let Some(hw) = body.hardware {
+        room.hardware = hw;
+    }
+    let after = serde_json::to_string(&room).unwrap_or_default();
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    let _ = st.controller.store.record_change(&ChangeLogEntry {
+        id: Uuid::new_v4().to_string(),
+        room_id: Some(room.id.clone()),
+        zone_id: None,
+        actor: "operator".into(),
+        summary: format!("Updated room {} settings", room.name),
+        entity_type: "room".into(),
+        before_json: before,
+        after_json: after,
+        reverted: false,
+        created_at: Utc::now(),
+    });
+    Ok(Json(json!({ "room": room })))
+}
+
+async fn stop_room(State(st): State<AppState>, Path(room_id): Path<String>) -> ApiResult<Value> {
+    let room = st.controller.stop_all(&room_id).await.map_err(internal)?;
+    Ok(Json(json!({ "room": room, "stopped": true })))
+}
+
+async fn clear_fault(State(st): State<AppState>, Path(room_id): Path<String>) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    room.hardware_fault_latch = None;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    Ok(Json(json!({ "room": room })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TelemetryQuery {
+    hours: Option<i64>,
+}
+
+async fn get_zone_detail(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Query(q): Query<TelemetryQuery>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let Some(zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+    let hours = q.hours.unwrap_or(24).clamp(1, 168);
+    let telemetry = st
+        .controller
+        .store
+        .list_telemetry(&room_id, zone_id, hours)
+        .map_err(internal)?;
+    let shots = st
+        .controller
+        .store
+        .list_shots(Some(&room_id), Some(zone_id), 50)
+        .map_err(internal)?;
+    let gate_report =
+        safety::evaluate_guards(&room, &zone, st.controller.backend.as_ref(), false).await;
+
+    Ok(Json(json!({
+        "room": room,
+        "zone": zone,
+        "telemetry": telemetry,
+        "shots": shots,
+        "gate_report": gate_report
+    })))
+}
+
+async fn patch_zone_params(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(incoming): Json<ZoneParams>,
+) -> ApiResult<Value> {
+    let Some(mut zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+    let before = serde_json::to_string(&zone.params).unwrap_or_default();
+    let validated = validate_params(&incoming);
+    zone.params = validated.params.clone();
+    let after = serde_json::to_string(&zone.params).unwrap_or_default();
+    st.controller.store.upsert_zone(&zone).map_err(internal)?;
+    let _ = st.controller.store.record_change(&ChangeLogEntry {
+        id: Uuid::new_v4().to_string(),
+        room_id: Some(room_id),
+        zone_id: Some(zone_id),
+        actor: "operator".into(),
+        summary: format!("Updated targets for {}", zone.name),
+        entity_type: "zone_params".into(),
+        before_json: before,
+        after_json: after,
+        reverted: false,
+        created_at: Utc::now(),
+    });
+    // Refresh waiting_for & status immediately
+    let _ = st.controller.tick_all_rooms(0.0).await;
+    Ok(Json(json!({
+        "zone": zone,
+        "warnings": validated.warnings
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ZoneControlsBody {
+    name: Option<String>,
+    enabled: Option<bool>,
+    manual_override: Option<bool>,
+    irrigation_mode: Option<IrrigationMode>,
+    plant_count: Option<u32>,
+    substrate_l_per_plant: Option<f64>,
+    drippers_per_plant: Option<u32>,
+    dripper_flow_lph: Option<f64>,
+    valve_entity: Option<String>,
+}
+
+async fn patch_zone_controls(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(body): Json<ZoneControlsBody>,
+) -> ApiResult<Value> {
+    let Some(mut zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+    if let Some(v) = body.name {
+        zone.name = v;
+    }
+    if let Some(v) = body.enabled {
+        zone.enabled = v;
+    }
+    if let Some(v) = body.manual_override {
+        zone.manual_override = v;
+    }
+    if let Some(v) = body.irrigation_mode {
+        zone.irrigation_mode = v;
+    }
+    if let Some(v) = body.plant_count {
+        zone.plant_count = v.max(1);
+    }
+    if let Some(v) = body.substrate_l_per_plant {
+        zone.substrate_l_per_plant = v.max(0.5);
+    }
+    if let Some(v) = body.drippers_per_plant {
+        zone.drippers_per_plant = v.max(1);
+    }
+    if let Some(v) = body.dripper_flow_lph {
+        zone.dripper_flow_lph = v.max(0.1);
+    }
+    if let Some(v) = body.valve_entity {
+        zone.valve_entity = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    st.controller.store.upsert_zone(&zone).map_err(internal)?;
+    Ok(Json(json!({ "zone": zone })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TestShotBody {
+    duration_s: u64,
+}
+
+async fn run_test_shot(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(body): Json<TestShotBody>,
+) -> ApiResult<Value> {
+    let shot = st
+        .controller
+        .run_test_shot(&room_id, zone_id, body.duration_s)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "shot": shot })))
+}
+
+async fn upsert_timer(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(mut program): Json<TimerProgram>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    program.room_id = room_id;
+    if program.id.trim().is_empty() {
+        program.id = format!("timer-{}", Uuid::new_v4());
+    }
+    let clean = validate_program(&program, Some((room.lights_on_hour, room.lights_off_hour)))
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.controller.store.upsert_timer(&clean).map_err(internal)?;
+    Ok(Json(json!({ "timer": clean })))
+}
+
+async fn delete_timer(
+    State(st): State<AppState>,
+    Path((_room_id, timer_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let deleted = st
+        .controller
+        .store
+        .delete_timer(&timer_id)
+        .map_err(internal)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn projected_timers(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let timers = st.controller.store.list_timers(&room_id).map_err(internal)?;
+    let now = Utc::now();
+    let end = now + Duration::hours(24);
+    let mut intents = Vec::new();
+    for t in &timers {
+        if let Ok(mut list) =
+            project_intents(t, (room.lights_on_hour, room.lights_off_hour), now, end)
+        {
+            intents.append(&mut list);
+        }
+    }
+    intents.sort_by_key(|i| (i.at, i.zone_id));
+    Ok(Json(json!({ "intents": intents })))
+}
+
+async fn upsert_plan(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(mut plan): Json<GrowPlan>,
+) -> ApiResult<Value> {
+    plan.room_id = room_id;
+    plan.updated_at = Utc::now();
+    if plan.id.trim().is_empty() {
+        plan.id = format!("plan-{}", Uuid::new_v4());
+    }
+    st.controller.store.upsert_plan(&plan).map_err(internal)?;
+    Ok(Json(json!({ "plan": plan })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyStageBody {
+    stage_name: String,
+}
+
+async fn apply_plan_stage(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<ApplyStageBody>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let Some(plan) = st.controller.store.get_plan(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "No grow plan found"));
+    };
+    let Some(stage) = plan.stages.iter().find(|s| s.name == body.stage_name) else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Stage not found"));
+    };
+
+    room.grow_stage = stage.name.clone();
+    room.steering_mode = stage.steering;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+
+    let mut zones = st.controller.store.list_zones(&room_id).map_err(internal)?;
+    for z in &mut zones {
+        let before = serde_json::to_string(&z.params).unwrap_or_default();
+        z.params.p1_target = stage.p1_target;
+        z.params.p2_threshold = stage.p2_threshold;
+        z.params.dryback_target = stage.dryback_target;
+        z.params.ec_target_p2 = stage.ec_target_p2;
+        z.params.p2_shot_size = stage.p2_shot_size;
+        let validated = validate_params(&z.params);
+        z.params = validated.params;
+        st.controller.store.upsert_zone(z).map_err(internal)?;
+        let _ = st.controller.store.record_change(&ChangeLogEntry {
+            id: Uuid::new_v4().to_string(),
+            room_id: Some(room_id.clone()),
+            zone_id: Some(z.id),
+            actor: "grow-plan".into(),
+            summary: format!("Applied plan stage '{}' to {}", stage.name, z.name),
+            entity_type: "zone_params".into(),
+            before_json: before,
+            after_json: serde_json::to_string(&z.params).unwrap_or_default(),
+            reverted: false,
+            created_at: Utc::now(),
+        });
+    }
+    Ok(Json(json!({ "room": room, "zones_updated": zones.len() })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DoseBody {
+    dose_ml: f64,
+}
+
+async fn run_dose(
+    State(st): State<AppState>,
+    Path((room_id, pump_id)): Path<(String, String)>,
+    Json(body): Json<DoseBody>,
+) -> ApiResult<Value> {
+    let room = st
+        .controller
+        .run_dose(&room_id, &pump_id, body.dose_ml)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "room": room, "dosed_ml": body.dose_ml })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShotsQuery {
+    room_id: Option<String>,
+    zone_id: Option<u32>,
+    limit: Option<usize>,
+}
+
+async fn list_shots(
+    State(st): State<AppState>,
+    Query(q): Query<ShotsQuery>,
+) -> ApiResult<Value> {
+    let limit = q.limit.unwrap_or(100).min(500);
+    let shots = st
+        .controller
+        .store
+        .list_shots(q.room_id.as_deref(), q.zone_id, limit)
+        .map_err(internal)?;
+    Ok(Json(json!({ "shots": shots })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AlertsQuery {
+    only_active: Option<bool>,
+}
+
+async fn list_alerts(
+    State(st): State<AppState>,
+    Query(q): Query<AlertsQuery>,
+) -> ApiResult<Value> {
+    let alerts = st
+        .controller
+        .store
+        .list_alerts(q.only_active.unwrap_or(false))
+        .map_err(internal)?;
+    Ok(Json(json!({ "alerts": alerts })))
+}
+
+async fn dismiss_alert(
+    State(st): State<AppState>,
+    Path(alert_id): Path<String>,
+) -> ApiResult<Value> {
+    let ok = st
+        .controller
+        .store
+        .dismiss_alert(&alert_id)
+        .map_err(internal)?;
+    Ok(Json(json!({ "dismissed": ok })))
+}
+
+async fn list_error_codes() -> ApiResult<Value> {
+    Ok(Json(json!({ "codes": error_code_catalog() })))
+}
+
+async fn list_changes(State(st): State<AppState>) -> ApiResult<Value> {
+    let changes = st.controller.store.list_changes(100).map_err(internal)?;
+    Ok(Json(json!({ "changes": changes })))
+}
+
+async fn revert_change(
+    State(st): State<AppState>,
+    Path(change_id): Path<String>,
+) -> ApiResult<Value> {
+    let reverted = st
+        .controller
+        .store
+        .revert_change(&change_id)
+        .map_err(internal)?;
+    Ok(Json(json!({ "change": reverted })))
+}
+
+async fn get_settings(State(st): State<AppState>) -> ApiResult<Value> {
+    let mut settings = st.controller.store.get_settings().map_err(internal)?;
+    settings.ha_token_configured = st
+        .controller
+        .store
+        .get_ha_token()
+        .map_err(internal)?
+        .is_some();
+    Ok(Json(json!({ "settings": settings })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveSettingsBody {
+    demo_mode: Option<bool>,
+    ha_url: Option<String>,
+    ha_token: Option<String>,
+    poll_interval_s: Option<u64>,
+    unit_volume: Option<String>,
+}
+
+async fn save_settings(
+    State(st): State<AppState>,
+    Json(body): Json<SaveSettingsBody>,
+) -> ApiResult<Value> {
+    let mut settings: AppSettings = st.controller.store.get_settings().map_err(internal)?;
+    if let Some(v) = body.demo_mode {
+        settings.demo_mode = v;
+    }
+    if let Some(v) = body.ha_url {
+        settings.ha_url = v;
+    }
+    if let Some(tok) = body.ha_token
+        && !tok.trim().is_empty()
+    {
+        st.controller
+            .store
+            .set_ha_token(tok.trim())
+            .map_err(internal)?;
+        settings.ha_token_configured = true;
+    }
+    if let Some(v) = body.poll_interval_s {
+        settings.poll_interval_s = v.clamp(5, 120);
+    }
+    if let Some(v) = body.unit_volume {
+        settings.unit_volume = v;
+    }
+    st.controller
+        .store
+        .save_settings(&settings)
+        .map_err(internal)?;
+    Ok(Json(json!({ "settings": settings })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EntitySearchQuery {
+    q: Option<String>,
+    domain: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn search_ha_entities(
+    State(st): State<AppState>,
+    Query(query): Query<EntitySearchQuery>,
+) -> ApiResult<Value> {
+    let entities = st
+        .controller
+        .backend
+        .search_entities(
+            query.q.as_deref().unwrap_or(""),
+            query.domain.as_deref(),
+            query.limit.unwrap_or(30).min(100),
+        )
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "entities": entities })))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct DemoStepBody {
+    minutes: Option<f64>,
+}
+
+async fn demo_step(
+    State(st): State<AppState>,
+    Json(body): Json<DemoStepBody>,
+) -> ApiResult<Value> {
+    let mins = body.minutes.unwrap_or(30.0).clamp(1.0, 240.0);
+    st.controller.tick_all_rooms(mins).await.map_err(internal)?;
+    Ok(Json(json!({ "stepped_minutes": mins })))
+}
+
+async fn demo_toggle_lights(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    room.env.lights_on = !room.env.lights_on;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    st.controller.tick_all_rooms(1.0).await.map_err(internal)?;
+    Ok(Json(json!({ "lights_on": room.env.lights_on })))
+}
+
+async fn demo_reset(State(st): State<AppState>) -> ApiResult<Value> {
+    st.controller
+        .store
+        .clear_all_for_reset()
+        .map_err(internal)?;
+    seed_demo_data(&st.controller.store).map_err(internal)?;
+    Ok(Json(json!({ "reset": true })))
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, st))
+}
+
+async fn handle_socket(mut socket: WebSocket, st: AppState) {
+    let mut rx = st.controller.subscribe();
+    let _ = socket
+        .send(Message::Text(
+            json!({ "type": "connected", "demo_mode": st.controller.backend.is_demo() })
+                .to_string()
+                .into(),
+        ))
+        .await;
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(txt) = serde_json::to_string(&event)
+                            && socket.send(Message::Text(txt.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            msg = socket.next() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

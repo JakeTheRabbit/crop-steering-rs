@@ -1,0 +1,11 @@
+[package]
+name = "crop-steering-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure, zero-I/O crop steering irrigation decision engine (P0-P3)"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
