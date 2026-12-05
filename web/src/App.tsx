@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { api, isStaticDemo } from "@/lib/api";
 import type { OverviewResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AlertsPage } from "@/pages/AlertsPage";
@@ -107,6 +107,7 @@ export function App() {
 
   React.useEffect(() => {
     refresh();
+    if (isStaticDemo()) return;
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${window.location.host}/api/ws`);
     ws.onmessage = () => {

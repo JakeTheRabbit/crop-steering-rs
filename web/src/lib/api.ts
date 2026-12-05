@@ -1,3 +1,4 @@
+import { demoApi } from "./demo-client";
 import type {
   AiAdvisoryReport,
   AlertRecord,
@@ -22,20 +23,50 @@ import type {
   ZoneParams,
 } from "./types";
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    ...init,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+let staticDemoMode =
+  import.meta.env.VITE_STATIC_DEMO === "1" ||
+  (typeof window !== "undefined" &&
+    (new URLSearchParams(window.location.search).get("demo") === "1" ||
+      window.location.hostname.endsWith(".github.io")));
+
+export function isStaticDemo(): boolean {
+  return staticDemoMode;
+}
+
+async function req<T>(
+  path: string,
+  fallback: () => Promise<T>,
+  init?: RequestInit,
+): Promise<T> {
+  if (staticDemoMode) {
+    return fallback();
   }
-  return data as T;
+  try {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      ...init,
+    });
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!contentType.includes("application/json")) {
+      staticDemoMode = true;
+      return fallback();
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data as T;
+  } catch (err) {
+    if (err instanceof TypeError) {
+      staticDemoMode = true;
+      return fallback();
+    }
+    throw err;
+  }
 }
 
 export const api = {
-  overview: () => req<OverviewResponse>("/api/overview"),
+  overview: () => req<OverviewResponse>("/api/overview", () => demoApi.overview()),
 
   createRoom: (body: {
     name: string;
@@ -44,36 +75,45 @@ export const api = {
     lights_on_hour?: number;
     lights_off_hour?: number;
   }) =>
-    req<{ room: Room; zones_created: number }>("/api/rooms", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    req<{ room: Room; zones_created: number }>(
+      "/api/rooms",
+      () => demoApi.createRoom(body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
 
   patchRoom: (roomId: string, body: Partial<Room>) =>
-    req<{ room: Room }>(`/api/rooms/${roomId}`, {
-      method: "PATCH",
-      body: JSON.stringify(body),
-    }),
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}`,
+      () => demoApi.patchRoom(roomId, body),
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
 
   stopRoom: (roomId: string) =>
-    req<{ room: Room; stopped: boolean }>(`/api/rooms/${roomId}/stop`, {
-      method: "POST",
-    }),
+    req<{ room: Room; stopped: boolean }>(
+      `/api/rooms/${roomId}/stop`,
+      () => demoApi.stopRoom(roomId),
+      { method: "POST" },
+    ),
 
   clearFault: (roomId: string) =>
-    req<{ room: Room }>(`/api/rooms/${roomId}/clear-fault`, {
-      method: "POST",
-    }),
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/clear-fault`,
+      () => demoApi.clearFault(roomId),
+      { method: "POST" },
+    ),
 
   roomAnalytics: (roomId: string) =>
     req<{ room_id: string; zones: ZoneAnalyticsRow[] }>(
       `/api/rooms/${roomId}/analytics`,
+      () => demoApi.roomAnalytics(roomId),
     ),
 
   aiAdvise: (roomId: string) =>
-    req<{ report: AiAdvisoryReport }>(`/api/rooms/${roomId}/ai-advise`, {
-      method: "POST",
-    }),
+    req<{ report: AiAdvisoryReport }>(
+      `/api/rooms/${roomId}/ai-advise`,
+      () => demoApi.aiAdvise(roomId),
+      { method: "POST" },
+    ),
 
   calibrateFeed: (
     roomId: string,
@@ -87,6 +127,7 @@ export const api = {
   ) =>
     req<{ calibration: TwoPointCalibration; saved: boolean }>(
       `/api/rooms/${roomId}/calibrate/feed`,
+      () => demoApi.calibrateFeed(roomId, body),
       { method: "POST", body: JSON.stringify(body) },
     ),
 
@@ -98,17 +139,20 @@ export const api = {
   ) =>
     req<{ pump: DosingPump; calibrated_ml_per_s: number }>(
       `/api/rooms/${roomId}/dosing/${pumpId}/calibrate`,
+      () => demoApi.calibratePump(roomId, pumpId, measured_ml, run_seconds),
       { method: "POST", body: JSON.stringify({ measured_ml, run_seconds }) },
     ),
 
   zoneDetail: (roomId: string, zoneId: number, hours = 24) =>
     req<ZoneDetailResponse>(
       `/api/rooms/${roomId}/zones/${zoneId}?hours=${hours}`,
+      () => demoApi.zoneDetail(roomId, zoneId),
     ),
 
   patchZoneParams: (roomId: string, zoneId: number, params: ZoneParams) =>
     req<{ zone: Zone; warnings: string[] }>(
       `/api/rooms/${roomId}/zones/${zoneId}/params`,
+      () => demoApi.patchZoneParams(roomId, zoneId, params),
       { method: "PATCH", body: JSON.stringify(params) },
     ),
 
@@ -130,58 +174,73 @@ export const api = {
       >
     >,
   ) =>
-    req<{ zone: Zone }>(`/api/rooms/${roomId}/zones/${zoneId}/controls`, {
-      method: "PATCH",
-      body: JSON.stringify(body),
-    }),
+    req<{ zone: Zone }>(
+      `/api/rooms/${roomId}/zones/${zoneId}/controls`,
+      () => demoApi.patchZoneControls(roomId, zoneId, body),
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
 
   runTestShot: (roomId: string, zoneId: number, duration_s: number) =>
     req<{ shot: ShotEvent }>(
       `/api/rooms/${roomId}/zones/${zoneId}/test-shot`,
+      () => demoApi.runTestShot(roomId, zoneId, duration_s),
       { method: "POST", body: JSON.stringify({ duration_s }) },
     ),
 
   upsertTimer: (roomId: string, program: TimerProgram) =>
-    req<{ timer: TimerProgram }>(`/api/rooms/${roomId}/timers`, {
-      method: "POST",
-      body: JSON.stringify(program),
-    }),
+    req<{ timer: TimerProgram }>(
+      `/api/rooms/${roomId}/timers`,
+      () => demoApi.upsertTimer(roomId, program),
+      { method: "POST", body: JSON.stringify(program) },
+    ),
 
   deleteTimer: (roomId: string, timerId: string) =>
-    req<{ deleted: boolean }>(`/api/rooms/${roomId}/timers/${timerId}`, {
-      method: "DELETE",
-    }),
+    req<{ deleted: boolean }>(
+      `/api/rooms/${roomId}/timers/${timerId}`,
+      () => demoApi.deleteTimer(roomId, timerId),
+      { method: "DELETE" },
+    ),
 
   projectedTimers: (roomId: string) =>
-    req<{ intents: PlannedIntent[] }>(`/api/rooms/${roomId}/timers/projected`),
+    req<{ intents: PlannedIntent[] }>(
+      `/api/rooms/${roomId}/timers/projected`,
+      () => demoApi.projectedTimers(roomId),
+    ),
 
   savePlan: (roomId: string, plan: GrowPlan) =>
-    req<{ plan: GrowPlan }>(`/api/rooms/${roomId}/plan`, {
-      method: "PUT",
-      body: JSON.stringify(plan),
-    }),
+    req<{ plan: GrowPlan }>(
+      `/api/rooms/${roomId}/plan`,
+      () => demoApi.savePlan(roomId, plan),
+      { method: "PUT", body: JSON.stringify(plan) },
+    ),
 
   applyPlanStage: (roomId: string, stage_name: string) =>
     req<{ room: Room; zones_updated: number }>(
       `/api/rooms/${roomId}/plan/apply-stage`,
+      () => demoApi.applyPlanStage(roomId, stage_name),
       { method: "POST", body: JSON.stringify({ stage_name }) },
     ),
 
   runDose: (roomId: string, pumpId: string, dose_ml: number) =>
     req<{ room: Room; dosed_ml: number }>(
       `/api/rooms/${roomId}/dosing/${pumpId}/dose`,
+      () => demoApi.runDose(roomId, pumpId, dose_ml),
       { method: "POST", body: JSON.stringify({ dose_ml }) },
     ),
 
   listShots: (roomId?: string, limit = 100) => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (roomId) qs.set("room_id", roomId);
-    return req<{ shots: ShotEvent[] }>(`/api/shots?${qs}`);
+    return req<{ shots: ShotEvent[] }>(`/api/shots?${qs}`, () =>
+      demoApi.listShots(roomId, limit),
+    );
   },
 
   listRuns: (roomId?: string) => {
     const qs = roomId ? `?room_id=${encodeURIComponent(roomId)}` : "";
-    return req<{ runs: GrowRun[] }>(`/api/runs${qs}`);
+    return req<{ runs: GrowRun[] }>(`/api/runs${qs}`, () =>
+      demoApi.listRuns(roomId),
+    );
   },
 
   saveRun: (body: {
@@ -190,76 +249,110 @@ export const api = {
     cultivar: string;
     notes?: string;
   }) =>
-    req<{ run: GrowRun }>("/api/runs", {
+    req<{ run: GrowRun }>("/api/runs", () => demoApi.saveRun(body), {
       method: "POST",
       body: JSON.stringify(body),
     }),
 
   listAlerts: (onlyActive = false) =>
-    req<{ alerts: AlertRecord[] }>(`/api/alerts?only_active=${onlyActive}`),
+    req<{ alerts: AlertRecord[] }>(
+      `/api/alerts?only_active=${onlyActive}`,
+      () => demoApi.listAlerts(onlyActive),
+    ),
 
   dismissAlert: (alertId: string) =>
-    req<{ dismissed: boolean }>(`/api/alerts/${alertId}/dismiss`, {
-      method: "POST",
-    }),
+    req<{ dismissed: boolean }>(
+      `/api/alerts/${alertId}/dismiss`,
+      () => demoApi.dismissAlert(alertId),
+      { method: "POST" },
+    ),
 
-  listAlertRules: () => req<{ rules: AlertRule[] }>("/api/alert-rules"),
+  listAlertRules: () =>
+    req<{ rules: AlertRule[] }>("/api/alert-rules", () =>
+      demoApi.listAlertRules(),
+    ),
 
   upsertAlertRule: (rule: AlertRule) =>
-    req<{ rule: AlertRule }>("/api/alert-rules", {
-      method: "POST",
-      body: JSON.stringify(rule),
-    }),
+    req<{ rule: AlertRule }>(
+      "/api/alert-rules",
+      () => demoApi.upsertAlertRule(rule),
+      { method: "POST", body: JSON.stringify(rule) },
+    ),
 
   deleteAlertRule: (ruleId: string) =>
-    req<{ deleted: boolean }>(`/api/alert-rules/${ruleId}`, {
-      method: "DELETE",
-    }),
+    req<{ deleted: boolean }>(
+      `/api/alert-rules/${ruleId}`,
+      () => demoApi.deleteAlertRule(ruleId),
+      { method: "DELETE" },
+    ),
 
-  errorCodes: () => req<{ codes: ErrorCodeInfo[] }>("/api/error-codes"),
+  errorCodes: () =>
+    req<{ codes: ErrorCodeInfo[] }>("/api/error-codes", () =>
+      demoApi.errorCodes(),
+    ),
 
-  listChanges: () => req<{ changes: ChangeLogEntry[] }>("/api/changes"),
+  listChanges: () =>
+    req<{ changes: ChangeLogEntry[] }>("/api/changes", () =>
+      demoApi.listChanges(),
+    ),
 
   revertChange: (changeId: string) =>
-    req<{ change: ChangeLogEntry }>(`/api/changes/${changeId}/revert`, {
-      method: "POST",
-    }),
+    req<{ change: ChangeLogEntry }>(
+      `/api/changes/${changeId}/revert`,
+      () => demoApi.revertChange(changeId),
+      { method: "POST" },
+    ),
 
-  getSettings: () => req<{ settings: AppSettings }>("/api/settings"),
+  getSettings: () =>
+    req<{ settings: AppSettings }>("/api/settings", () =>
+      demoApi.getSettings(),
+    ),
 
   saveSettings: (
     body: Partial<AppSettings> & { ha_token?: string; ai_api_key?: string },
   ) =>
-    req<{ settings: AppSettings }>("/api/settings", {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
+    req<{ settings: AppSettings }>(
+      "/api/settings",
+      () => demoApi.saveSettings(body),
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
 
   searchHaEntities: (q: string, domain?: string) => {
     const qs = new URLSearchParams({ q });
     if (domain) qs.set("domain", domain);
-    return req<{ entities: HaEntity[] }>(`/api/ha/entities?${qs}`);
+    return req<{ entities: HaEntity[] }>(`/api/ha/entities?${qs}`, () =>
+      demoApi.searchHaEntities(q),
+    );
   },
 
   testHaConnection: (ha_url: string, ha_token?: string) =>
-    req<{ connected: boolean }>("/api/ha/test", {
-      method: "POST",
-      body: JSON.stringify({ ha_url, ha_token }),
-    }),
+    req<{ connected: boolean }>(
+      "/api/ha/test",
+      () => demoApi.testHaConnection(),
+      { method: "POST", body: JSON.stringify({ ha_url, ha_token }) },
+    ),
 
   watchdogBlueprint: () =>
-    req<{ filename: string; yaml: string }>("/api/ha/blueprint"),
+    req<{ filename: string; yaml: string }>("/api/ha/blueprint", () =>
+      demoApi.watchdogBlueprint(),
+    ),
 
   demoStep: (minutes = 30) =>
-    req<{ stepped_minutes: number }>("/api/demo/step", {
-      method: "POST",
-      body: JSON.stringify({ minutes }),
-    }),
+    req<{ stepped_minutes: number }>(
+      "/api/demo/step",
+      () => demoApi.demoStep(minutes),
+      { method: "POST", body: JSON.stringify({ minutes }) },
+    ),
 
   demoToggleLights: (roomId: string) =>
-    req<{ lights_on: boolean }>(`/api/demo/toggle-lights/${roomId}`, {
+    req<{ lights_on: boolean }>(
+      `/api/demo/toggle-lights/${roomId}`,
+      () => demoApi.demoToggleLights(roomId),
+      { method: "POST" },
+    ),
+
+  demoReset: () =>
+    req<{ reset: boolean }>("/api/demo/reset", () => demoApi.demoReset(), {
       method: "POST",
     }),
-
-  demoReset: () => req<{ reset: boolean }>("/api/demo/reset", { method: "POST" }),
 };

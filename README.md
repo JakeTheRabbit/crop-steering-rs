@@ -2,6 +2,51 @@
 
 A production-hardened, standalone Rust rewrite of **Crop Steering** — precision substrate irrigation for Home Assistant grow rooms, packaged into a single fast binary with an embedded **shadcn/ui** dashboard and a zero-dependency Home Assistant dead-man watchdog blueprint.
 
+**[Launch Live Interactive Demo](https://jaketherabbit.github.io/crop-steering-rs/)** · **[Walkthrough Videos](#video-walkthroughs)** · **[Screenshots](#screenshot-gallery)** · **[Quick Start](#quick-start)**
+
+![Crop Steering Overview Dashboard (Dark Mode)](docs/media/01-overview-dark.png)
+
+---
+
+## Video Walkthroughs
+
+### 1. Live Overview, Simulator Step, Room Advisor, 24h VWC/EC Chart & Theme Switch
+> [Download / watch full 720p MP4](docs/media/walkthrough-overview.mp4)
+
+![Overview and Zone Detail Walkthrough](docs/media/walkthrough-overview.gif)
+
+### 2. Targets Diff Review, Grow Plan, 2-Point Calibration, Dryback Analytics & CS-617 Watchdog
+> [Download / watch full 720p MP4](docs/media/walkthrough-operations.mp4)
+
+![Operations, Calibration, Analytics, and Settings Walkthrough](docs/media/walkthrough-operations.gif)
+
+---
+
+## Screenshot Gallery
+
+### Light Mode Overview
+![Overview Light Mode](docs/media/02-overview-light.png)
+
+### Zone Detail · 24h VWC & Pore EC Curve, Why / Next Action & Safety Guard Chain
+![Zone Detail 24h Curve and Guard Chain](docs/media/03-zone-detail.png)
+
+### Draft → Diff Review → Apply Watering Targets
+![Watering Targets Diff Review Modal](docs/media/04-targets-review.png)
+
+### Stage-Based Grow Plan (Athena Rockwool · 9-Week Flower)
+![Grow Plan Stage Cards](docs/media/05-grow-plan.png)
+
+### Two-Point Feed pH / EC & Dosing Pump Calibration
+![Two-Point Probe and Pump Calibration](docs/media/06-dosing-calibration.png)
+
+### 24-Hour Dryback Analytics & Vmax Plateau Detection
+![Dryback Analytics and Vmax Confidence](docs/media/07-history-analytics.png)
+
+### Home Assistant Connection & External CS-617 Dead-Man Watchdog Blueprint
+![Home Assistant Settings and Watchdog Blueprint](docs/media/08-settings-watchdog.png)
+
+---
+
 ## Why It Beats the Original
 
 - **Single binary, ~90% smaller codebase** — Replaces two synchronized Python runtimes, duplicated generated modules, and a Node MCP server with one compiled Rust binary (`crop-steering`) + one Rust MCP binary (`crop-steering-mcp`) backed by bundled SQLite.
@@ -14,6 +59,8 @@ A production-hardened, standalone Rust rewrite of **Crop Steering** — precisio
   - **Priority queue & live execution** — Orders Rescue > Steering > Timer > Manual shots respecting pump capacity (`capacity_ok`), executes real `TimerProgram`s with SQLite fire deduplication, and runs real HA dosing pumps (`number.*` + `button.*`) with 600s overrun protection (`CS-801`).
 - **Optional Read-Only AI Advisor** — Built-in deterministic agronomy advisor out of the box, plus optional Anthropic API integration inside a strict daily call budget (`CS-706`/`CS-708`). Never operates pumps, valves, or plans.
 - **Clean shadcn/ui Dashboard (`web/`)** — Light/dark mode, `Ctrl+K` quick jump, floating zone cards, interactive 24h VWC/EC charts, Draft → Diff Review → Apply targets, Grow Plan & Timers, Tank/Dosing + 2-Point Probe & Pump Calibration, Dryback Analytics + Multi-Run Comparison + Reversible Change Log, Custom Alert Rules, and one-click HA Blueprint copy.
+
+---
 
 ## Quick Start
 

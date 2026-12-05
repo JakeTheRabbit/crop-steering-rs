@@ -1,0 +1,1011 @@
+import type {
+  AiAdvisoryReport,
+  AlertRecord,
+  AlertRule,
+  AppSettings,
+  ChangeLogEntry,
+  DosingPump,
+  ErrorCodeInfo,
+  GrowPlan,
+  GrowRun,
+  HaEntity,
+  OverviewResponse,
+  PlannedIntent,
+  Room,
+  RoomBundle,
+  ShotEvent,
+  SubstrateProfile,
+  TelemetrySample,
+  TimerProgram,
+  TwoPointCalibration,
+  Zone,
+  ZoneAnalyticsRow,
+  ZoneDetailResponse,
+  ZoneParams,
+} from "./types";
+
+const BLUEPRINT_YAML = `blueprint:
+  name: Crop Steering External Dead-Man Watchdog (CS-617)
+  description: Independent Home Assistant second guard for crop-steering-rs.
+  domain: automation
+  input:
+    watchdog_helper:
+      name: Active Shot Watchdog Helper
+      selector:
+        entity:
+          domain: input_text
+    pump_switch:
+      name: Irrigation Pump Switch
+      default: ""
+      selector:
+        entity:
+          domain: [switch, input_boolean]
+    mainline_valve:
+      name: Main-Line Valve
+      default: ""
+      selector:
+        entity:
+          domain: [switch, valve, input_boolean]
+    zone_valves:
+      name: Zone Valves in this Room
+      selector:
+        entity:
+          multiple: true
+          domain: [switch, valve, input_boolean]
+    grace_seconds:
+      name: Grace Margin (seconds)
+      default: 60
+      selector:
+        number: { min: 15, max: 300, unit_of_measurement: s }
+mode: restart
+trigger:
+  - platform: state
+    entity_id: !input watchdog_helper
+condition:
+  - condition: template
+    value_template: "{{ trigger.to_state.state not in ['', 'unknown', 'unavailable'] }}"
+action:
+  - delay:
+      seconds: "{{ ((trigger.to_state.state | from_json({})).get('duration_s', 300) | int) + (grace_seconds | int) }}"
+  - service: homeassistant.turn_off
+    target:
+      entity_id: !input zone_valves
+  - service: homeassistant.turn_off
+    target:
+      entity_id: !input mainline_valve
+  - service: homeassistant.turn_off
+    target:
+      entity_id: !input pump_switch
+  - service: persistent_notification.create
+    data:
+      title: "Crop Steering Dead-Man Watchdog Triggered (CS-617)"
+      message: "Controller did not close shot in time. Home Assistant closed all valves and pump."`;
+
+const ERROR_CODES: ErrorCodeInfo[] = [
+  { code: "CS-101", category: "Probes", title: "Flat moisture reading", severity: "warning", summary: "Moisture reading unchanged for >20 passes; probe may be out of cube or stuck.", action: "Check probe seating and integration history." },
+  { code: "CS-102", category: "Probes", title: "Probe with no reading", severity: "warning", summary: "Probe unavailable; zone copies closest healthy sibling or uses 90m blind timer.", action: "Check sensor power and HA entity." },
+  { code: "CS-203", category: "Shots held", title: "Invalid maximum shot length", severity: "critical", summary: "Room max shot duration is invalid (<5s); controller refuses to fire fail-closed.", action: "Set valid max_shot_duration_s >= 5." },
+  { code: "CS-206", category: "Shots held", title: "EC too high, zone held", severity: "warning", summary: "Pore EC exceeded limit and feed cannot dilute (or table backed up).", action: "Lower feed tank EC or check drainage." },
+  { code: "CS-207", category: "Shots held", title: "Dry zone, all shots blocked", severity: "critical", summary: "Zone VWC dropped below rescue floor while shots are blocked.", action: "Inspect kill switch, feed bands, tank level, and fault latch." },
+  { code: "CS-301", category: "Pumps & valves", title: "Hardware fault latch", severity: "critical", summary: "A pump or valve failed readback; room latched OFF until verified.", action: "Verify hardware is physically OFF, fix switch, clear latch." },
+  { code: "CS-308", category: "Pumps & valves", title: "Interrupted shot, hardware on", severity: "critical", summary: "Controller restarted with an active shot still ON; forced OFF and latched.", action: "Verify room plumbing and clear CS-301 latch." },
+  { code: "CS-310", category: "Pumps & valves", title: "Table drain blocked", severity: "critical", summary: "Moisture rose without irrigation — table drainage appears backed up.", action: "Inspect drain lines and sump immediately." },
+  { code: "CS-316", category: "Pumps & valves", title: "Waste valve not closed", severity: "warning", summary: "Tank waste valve reads open; irrigation held.", action: "Close waste valve." },
+  { code: "CS-317", category: "Pumps & valves", title: "Pump runs with every valve shut", severity: "warning", summary: "Pump reads ON while all zone valves are closed.", action: "Check pump relay and pressure switch." },
+  { code: "CS-318", category: "Pumps & valves", title: "Less water than expected", severity: "warning", summary: "Flow meter recorded <80% of commanded litres.", action: "Check filter, pump prime, or manual shutoff valve." },
+  { code: "CS-503", category: "Zone comparisons", title: "Probe unit not accepted", severity: "warning", summary: "Probe reported ppm/ppt instead of native EC and was excluded.", action: "Switch probe to mS/cm or µS/cm." },
+  { code: "CS-617", category: "Watchdog", title: "External HA watchdog closed shot", severity: "critical", summary: "Home Assistant dead-man blueprint closed valves after controller silence.", action: "Inspect controller logs and hardware before clearing." },
+  { code: "CS-801", category: "Dosing", title: "Dosing pump overrun", severity: "critical", summary: "Requested dose exceeded 600s safety runtime limit.", action: "Check pump calibration and recipe volume." },
+  { code: "CS-808", category: "Dosing", title: "Batch mix outside band", severity: "warning", summary: "Feed tank pH or EC is outside configured safety band.", action: "Correct feed mix before watering." },
+  { code: "CS-901", category: "Reservoir & feed", title: "Tank at minimum level", severity: "critical", summary: "Feed tank reached minimum level; irrigation held to protect pump.", action: "Refill feed reservoir." },
+];
+
+function defaultParams(substrate: SubstrateProfile): ZoneParams {
+  const isRockwool = substrate === "rockwool";
+  return {
+    p1_target: isRockwool ? 70 : 60,
+    p2_threshold: isRockwool ? 64 : 55,
+    p2_shot_size: isRockwool ? 3.5 : 5.0,
+    p1_initial: 2.0,
+    p1_incr: 0.5,
+    p1_max_shots: 6,
+    p1_time_between_min: 15,
+    dryback_target: isRockwool ? 18 : 35,
+    p0_max_wait_min: 120,
+    ec_target_p0: 3.5,
+    ec_target_p1: 4.5,
+    ec_target_p2: isRockwool ? 5.0 : 3.2,
+    p3_emergency_floor: isRockwool ? 40 : 30,
+    p3_emergency_shot: 2.0,
+    max_daily_volume: 24,
+    field_capacity: isRockwool ? 75 : 65,
+    max_ec: 9.0,
+    stacking_on: false,
+    watchdog_hours: 3.0,
+    p2_min_interval_min: 10,
+    min_daily_volume: 4.0,
+    p1_min_shots: 3,
+    drown_ceiling: 90,
+    min_floor_finish_h: 3.0,
+    p3_time_between_min: 10,
+    p1_rise_pts: 0.5,
+    p1_max_extra_shots: 3,
+    p1_stall_shots: 2,
+    p1_stall_band: 1.5,
+    p0_additional_dryback: 0,
+    p2_time_between_min: 0,
+    p3_hold: false,
+    p3_dryback_target: null,
+    ec_settle_min: isRockwool ? 45 : 60,
+    p0_ec_flush_ratio: 2.5,
+    p0_ec_flush_shot: 10,
+    ec_adjust_up: [[1.5, 2.0], [1.2, 1.5], [1.0, 1.2]],
+    ec_adjust_down: [[0.5, 0.5], [0.8, 0.7]],
+    p0_min_wait_min: 0,
+    p0_stall_exit: false,
+    ec_flush_target: 0,
+    p2_dilute_ratio: 1.2,
+    p2_mode: "moisture",
+    p2_timed_interval_min: 60,
+    p2_timed_shot_size: 0,
+    p2_timed_first_h: 0,
+    p2_end_h_before_off: 0,
+  };
+}
+
+interface DemoState {
+  rooms: RoomBundle[];
+  telemetry: Record<string, TelemetrySample[]>;
+  shots: ShotEvent[];
+  alerts: AlertRecord[];
+  rules: AlertRule[];
+  runs: GrowRun[];
+  changes: ChangeLogEntry[];
+  settings: AppSettings;
+}
+
+function buildInitialState(): DemoState {
+  const now = Date.now();
+  const isoAgo = (mins: number) => new Date(now - mins * 60_000).toISOString();
+
+  const flowerRoom: Room = {
+    id: "flower-1",
+    name: "Flower Room 1",
+    active: true,
+    watering_enabled: true,
+    hardware_fault_latch: null,
+    dosing_hold: false,
+    substrate: "rockwool",
+    steering_mode: "vegetative",
+    grow_stage: "Bulk",
+    grow_day: 34,
+    grow_total_days: 63,
+    lights_on_hour: 6,
+    lights_off_hour: 18,
+    max_shot_duration_s: 300,
+    pump_prime_s: 2,
+    main_line_lead_s: 1,
+    feed_ph_min: 5.5,
+    feed_ph_max: 6.3,
+    feed_ec_min: 1.8,
+    feed_ec_max: 3.4,
+    tank_min_pct: 15,
+    max_concurrent_zones: 1,
+    max_flow_lph: 240,
+    hardware: {
+      pump_entity: "switch.f1_irrigation_pump",
+      main_line_entity: "switch.f1_mainline_valve",
+      waste_valve_entity: "switch.f1_waste_valve",
+      feed_ec_entity: "sensor.f1_feed_ec",
+      feed_ph_entity: "sensor.f1_feed_ph",
+      tank_level_entity: "sensor.f1_tank_level",
+      flow_meter_entity: "sensor.f1_flow_meter",
+      lights_entity: "light.f1_canopy",
+      air_temp_entity: "sensor.f1_air_temp",
+      humidity_entity: "sensor.f1_humidity",
+      external_hold_entities: [],
+      watchdog_helper_entity: "input_text.f1_active_shot",
+    },
+    env: {
+      air_temp_c: 25.6,
+      humidity_pct: 60.5,
+      vpd_kpa: 1.29,
+      feed_ec: 2.65,
+      feed_ph: 5.88,
+      tank_level_pct: 76.0,
+      tank_litres: 304.0,
+      tank_capacity_l: 400,
+      lights_on: true,
+    },
+    last_heartbeat: isoAgo(0),
+  };
+
+  const flowerZones: Zone[] = [
+    [1, "Table A · Permanent Marker", 66.2, 4.9, "P2", 7.2, 6, 18],
+    [2, "Table B · Permanent Marker", 65.1, 5.4, "P2", 6.8, 5, 32],
+    [3, "Table C · Zoap", 64.4, 6.3, "P2", 5.9, 5, 48],
+    [4, "Table D · Cap Junky", 68.1, 4.5, "P1", 4.1, 3, 12],
+  ].map(([id, name, vwc, ec, phase, daily, shots, minSince]) => {
+    const p = defaultParams("rockwool");
+    return {
+      id: id as number,
+      room_id: "flower-1",
+      name: name as string,
+      enabled: true,
+      manual_override: false,
+      irrigation_mode: "steering",
+      plant_count: 16,
+      substrate_l_per_plant: 4,
+      drippers_per_plant: 2,
+      dripper_flow_lph: 1.2,
+      valve_entity: `switch.f1_zone_${id}_valve`,
+      probes: [
+        { entity_id: `sensor.f1_z${id}_teros_1_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) + 0.3, healthy: true, note: null },
+        { entity_id: `sensor.f1_z${id}_teros_2_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) - 0.3, healthy: true, note: null },
+        { entity_id: `sensor.f1_z${id}_teros_1_ec`, kind: "ec", offset: 0, last_value: ec as number, healthy: true, note: null },
+      ],
+      params: p,
+      live: {
+        phase: phase as "P1" | "P2",
+        vwc: vwc as number,
+        ec: ec as number,
+        ec_settled: ec as number,
+        root_temp_c: 21.4 + (id as number) * 0.2,
+        peak_vwc: 70.8,
+        dryback_pct: Number((((70.8 - (vwc as number)) / 70.8) * 100).toFixed(1)),
+        dryback_rate: 1.45,
+        daily_vol_l: daily as number,
+        shot_count_today: shots as number,
+        p1_shot_count: 3,
+        p1_reached: phase === "P2",
+        p1_extra_shots: phase === "P2" ? 1 : 0,
+        phase_minutes: 95,
+        minutes_since_shot: minSince as number,
+        last_shot_at: isoAgo(minSince as number),
+        safety: "safe",
+        status_label: phase === "P1" ? "Ramping" : "Optimal",
+        last_reason: phase === "P1" ? "P1 ramp VWC 68<70" : "Holding in optimal P2 steering band",
+        blocked_by: null,
+        blind_fallback_zone: null,
+        waiting_for: [
+          { rule: "p2_topup", shot: true, metric: "vwc", op: "<", value: p.p2_threshold, now: vwc as number, summary: `Top-up shot if VWC drops below ${p.p2_threshold}%` },
+          { rule: "p2_dilute", shot: true, metric: "ec", op: ">", value: Number((p.ec_target_p2 * p.p2_dilute_ratio).toFixed(1)), now: ec as number, summary: `Dilute flush if pore EC exceeds ${(p.ec_target_p2 * p.p2_dilute_ratio).toFixed(1)} mS/cm` },
+          { rule: "lights_off", shot: false, to: "P3", in_min: 330, summary: "Enter P3 overnight dryback before lights off" },
+        ],
+        next_shot_pct: 3.5,
+        next_shot_l: 2.24,
+        next_shot_s: 210,
+        valve_open: false,
+        backed_up: false,
+        last_suggestion: {
+          field_capacity: 74.0,
+          p1_target: 69.5,
+          p2_threshold: 64.5,
+          confidence: 0.86,
+          detected_vmax: 70.0,
+          rationale: "Detected wet-up plateau Vmax 70.0% (86% confidence). Bounded step (±1.0 pts/day) suggests FC 74.0%, P1 69.5%, P2 64.5%.",
+          changed: true,
+        },
+      },
+    };
+  });
+
+  const vegRoom: Room = {
+    id: "veg-1",
+    name: "Veg Room 1",
+    active: true,
+    watering_enabled: true,
+    hardware_fault_latch: null,
+    dosing_hold: false,
+    substrate: "coco",
+    steering_mode: "vegetative",
+    grow_stage: "Veg",
+    grow_day: 14,
+    grow_total_days: 21,
+    lights_on_hour: 4,
+    lights_off_hour: 22,
+    max_shot_duration_s: 240,
+    pump_prime_s: 2,
+    main_line_lead_s: 1,
+    feed_ph_min: 5.6,
+    feed_ph_max: 6.2,
+    feed_ec_min: 1.5,
+    feed_ec_max: 2.8,
+    tank_min_pct: 15,
+    max_concurrent_zones: 1,
+    max_flow_lph: 180,
+    hardware: {
+      pump_entity: "switch.v1_irrigation_pump",
+      main_line_entity: null,
+      waste_valve_entity: null,
+      feed_ec_entity: "sensor.v1_feed_ec",
+      feed_ph_entity: "sensor.v1_feed_ph",
+      tank_level_entity: "sensor.v1_tank_level",
+      flow_meter_entity: null,
+      lights_entity: "light.v1_canopy",
+      air_temp_entity: "sensor.v1_air_temp",
+      humidity_entity: "sensor.v1_humidity",
+      external_hold_entities: [],
+    },
+    env: {
+      air_temp_c: 26.4,
+      humidity_pct: 68.0,
+      vpd_kpa: 1.1,
+      feed_ec: 2.1,
+      feed_ph: 5.95,
+      tank_level_pct: 84.0,
+      tank_litres: 252.0,
+      tank_capacity_l: 300,
+      lights_on: true,
+    },
+    last_heartbeat: isoAgo(0),
+  };
+
+  const vegZones: Zone[] = [
+    [1, "Bench 1 · Mothers", 57.5, 3.1, "steering"],
+    [2, "Bench 2 · Clones & Teen", 59.2, 2.8, "timer"],
+  ].map(([id, name, vwc, ec, mode]) => ({
+    id: id as number,
+    room_id: "veg-1",
+    name: name as string,
+    enabled: true,
+    manual_override: false,
+    irrigation_mode: mode as "steering" | "timer",
+    plant_count: 12,
+    substrate_l_per_plant: 7.5,
+    drippers_per_plant: 2,
+    dripper_flow_lph: 1.2,
+    valve_entity: `switch.v1_zone_${id}_valve`,
+    probes: [{ entity_id: `sensor.v1_z${id}_vwc`, kind: "vwc", offset: 0, last_value: vwc as number, healthy: true, note: null }],
+    params: defaultParams("coco"),
+    live: {
+      phase: "P2",
+      vwc: vwc as number,
+      ec: ec as number,
+      ec_settled: ec as number,
+      root_temp_c: 22.1,
+      peak_vwc: 62.0,
+      dryback_pct: 7.3,
+      dryback_rate: 1.1,
+      daily_vol_l: 4.2,
+      shot_count_today: 3,
+      p1_shot_count: 2,
+      p1_reached: true,
+      p1_extra_shots: 1,
+      phase_minutes: 140,
+      minutes_since_shot: 42,
+      last_shot_at: isoAgo(42),
+      safety: "safe",
+      status_label: "Optimal",
+      last_reason: "Optimal coco maintenance band",
+      blocked_by: null,
+      blind_fallback_zone: null,
+      waiting_for: [{ rule: "p2_topup", shot: true, metric: "vwc", op: "<", value: 55, now: vwc as number, summary: "Top-up shot if VWC drops below 55%" }],
+      next_shot_pct: 5.0,
+      next_shot_l: 4.5,
+      next_shot_s: 180,
+      valve_open: false,
+      backed_up: false,
+    },
+  }));
+
+  const telemetry: Record<string, TelemetrySample[]> = {};
+  for (const b of [
+    { room: flowerRoom, zones: flowerZones },
+    { room: vegRoom, zones: vegZones },
+  ]) {
+    for (const z of b.zones) {
+      const list: TelemetrySample[] = [];
+      for (let i = 71; i >= 0; i--) {
+        const hourOffset = (72 - i) / 3;
+        let phase: "P0" | "P1" | "P2" | "P3" = "P2";
+        let lightsOn = true;
+        let vwc = z.live.vwc ?? 60;
+        let ec = z.live.ec ?? 4.5;
+        if (hourOffset < 9) {
+          phase = "P3";
+          lightsOn = false;
+          vwc = Math.max(52, 70 - hourOffset * 1.9);
+          ec = ec + 0.5 - hourOffset * 0.04;
+        } else if (hourOffset < 11) {
+          phase = "P0";
+          vwc = 52.5 - (hourOffset - 9) * 1.2;
+          ec = ec + 0.3;
+        } else if (hourOffset < 14) {
+          phase = "P1";
+          const prog = (hourOffset - 11) / 3;
+          vwc = 50.5 + prog * 20;
+          ec = ec + 0.4 - prog * 0.5;
+        } else {
+          const saw = Math.sin(hourOffset * 1.7 + z.id) * 2.3;
+          vwc = Math.min(71, Math.max(58, vwc + saw));
+          ec = ec - saw * 0.08;
+        }
+        list.push({
+          id: 72 - i,
+          room_id: b.room.id,
+          zone_id: z.id,
+          at: isoAgo(i * 20),
+          vwc: Number(vwc.toFixed(1)),
+          ec: Number(ec.toFixed(2)),
+          feed_ec: b.room.env.feed_ec,
+          phase,
+          lights_on: lightsOn,
+        });
+      }
+      telemetry[`${b.room.id}:${z.id}`] = list;
+    }
+  }
+
+  const shots: ShotEvent[] = flowerZones.flatMap((z) =>
+    [0, 1, 2, 3].map((idx) => ({
+      id: `shot-${z.id}-${idx}`,
+      room_id: "flower-1",
+      zone_id: z.id,
+      zone_name: z.name,
+      at: isoAgo(z.live.minutes_since_shot + idx * 52),
+      phase: idx >= 2 ? "P1" : "P2",
+      kind: idx >= 2 ? "p1_ramp" : "p2_topup",
+      status: "completed",
+      reason: idx >= 2 ? `P1 ramp shot #${4 - idx}` : "P2 top-up VWC < 64%",
+      size_pct: idx >= 2 ? 2.5 : 3.5,
+      duration_s: idx >= 2 ? 135 : 210,
+      commanded_l: idx >= 2 ? 1.45 : 2.24,
+      metered_l: idx >= 2 ? 1.43 : 2.21,
+      flow_verdict: "ok",
+      vwc_before: Number(((z.live.vwc ?? 64) - 2.3).toFixed(1)),
+      vwc_after: Number(((z.live.vwc ?? 64) + 1.1).toFixed(1)),
+      ec_before: z.live.ec,
+    })),
+  );
+  shots.sort((a, b) => b.at.localeCompare(a.at));
+
+  return {
+    rooms: [
+      {
+        room: flowerRoom,
+        zones: flowerZones,
+        timers: [],
+        plan: {
+          id: "plan-flower-1",
+          room_id: "flower-1",
+          name: "Athena Rockwool · 9-Week Flower",
+          substrate: "rockwool",
+          armed: true,
+          stages: [
+            { name: "Transition / Stretch", start_day: 1, end_day: 21, steering: "generative", p1_target: 68, p2_threshold: 58, dryback_target: 35, ec_target_p2: 5.8, p2_shot_size: 2.0 },
+            { name: "Bulk", start_day: 22, end_day: 49, steering: "vegetative", p1_target: 70, p2_threshold: 64, dryback_target: 18, ec_target_p2: 5.0, p2_shot_size: 3.5 },
+            { name: "Ripen / Finish", start_day: 50, end_day: 63, steering: "generative", p1_target: 66, p2_threshold: 58, dryback_target: 35, ec_target_p2: 3.6, p2_shot_size: 3.0 },
+          ],
+          updated_at: isoAgo(120),
+        },
+        dosing_pumps: [
+          { id: "dose-f1-a", room_id: "flower-1", name: "Pump 1 · Core", product: "Athena Pro Core", volume_entity: "number.dose_f1_a_ml", start_entity: "button.dose_f1_a_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 14.5, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-b", room_id: "flower-1", name: "Pump 2 · Bloom", product: "Athena Pro Bloom", volume_entity: "number.dose_f1_b_ml", start_entity: "button.dose_f1_b_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 11.2, stock_capacity_l: 20, target_ml_per_100l: 200, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-bal", room_id: "flower-1", name: "Pump 3 · Balance", product: "Athena Balance (pH Up)", volume_entity: "number.dose_f1_bal_ml", start_entity: "button.dose_f1_bal_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 17.8, stock_capacity_l: 20, target_ml_per_100l: 45, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-cln", room_id: "flower-1", name: "Pump 4 · Cleanse", product: "Athena Cleanse", volume_entity: "number.dose_f1_cln_ml", start_entity: "button.dose_f1_cln_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 16.0, stock_capacity_l: 20, target_ml_per_100l: 25, last_dose_at: isoAgo(300) },
+        ],
+      },
+      {
+        room: vegRoom,
+        zones: vegZones,
+        timers: [
+          { id: "timer-veg-clones", room_id: "veg-1", name: "Teen Bench · Lights-on 4x", kind: "simple", zones: [2], duration_s: 45, active: true, window: { kind: "lights_on" }, frequency_per_day: 4 },
+        ],
+        plan: null,
+        dosing_pumps: [],
+      },
+    ],
+    telemetry,
+    shots,
+    alerts: [
+      {
+        id: "alert-1",
+        code: "CS-206",
+        severity: "warning",
+        room_id: "flower-1",
+        zone_id: 3,
+        title: "Pore EC elevated on Table C · Zoap",
+        message: "Pore EC is 6.3 mS/cm (above P2 target 5.0 mS/cm). Next top-up automatically scales +50% to dilute.",
+        active: true,
+        created_at: isoAgo(25),
+        resolved_at: null,
+      },
+    ],
+    rules: [
+      { id: "rule-high-ec", name: "High Pore EC Warning", enabled: true, room_id: "flower-1", metric: "ec_high", threshold: 6.5, severity: "warning", cooldown_min: 30, notify_target: "notify.mobile_app_head_grower", last_fired_at: null },
+      { id: "rule-tank-low", name: "Low Feed Reservoir Alert", enabled: true, room_id: null, metric: "tank_low", threshold: 25, severity: "critical", cooldown_min: 15, notify_target: "notify.mobile_app_head_grower", last_fired_at: null },
+    ],
+    runs: [
+      { id: "run-2026-08", room_id: "flower-1", name: "Batch #14 · Permanent Marker (Baseline)", cultivar: "Permanent Marker", substrate: "rockwool", started_at: isoAgo(110 * 1440), ended_at: isoAgo(47 * 1440), total_days: 63, avg_vwc: 64.2, avg_ec: 5.3, avg_dryback_pct: 22.8, total_water_l: 1480, notes: "Strong generative stack in weeks 1-3, smooth bulk runoff 12%." },
+      { id: "run-2026-11", room_id: "flower-1", name: "Batch #15 · Current Run (In Progress)", cultivar: "Permanent Marker / Zoap", substrate: "rockwool", started_at: isoAgo(34 * 1440), ended_at: null, total_days: 34, avg_vwc: 65.4, avg_ec: 5.1, avg_dryback_pct: 19.6, total_water_l: 792, notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup." },
+    ],
+    changes: [],
+    settings: {
+      demo_mode: true,
+      ha_url: "http://homeassistant.local:8123",
+      ha_token_configured: false,
+      poll_interval_s: 15,
+      unit_volume: "L",
+      webhook_url: "",
+      ai_enabled: false,
+      ai_api_url: "https://api.anthropic.com/v1/messages",
+      ai_model: "claude-sonnet-4-20250514",
+      ai_daily_budget_calls: 25,
+      ai_calls_today: 0,
+      ai_key_configured: false,
+    },
+  };
+}
+
+let state: DemoState = buildInitialState();
+
+function findBundle(roomId: string): RoomBundle {
+  const b = state.rooms.find((r) => r.room.id === roomId);
+  if (!b) throw new Error(`Room ${roomId} not found`);
+  return b;
+}
+
+export const demoApi = {
+  async overview(): Promise<OverviewResponse> {
+    return {
+      demo_mode: true,
+      safety: {
+        status: "safe",
+        unsafe_count: 0,
+        warning_count: state.alerts.filter((a) => a.active).length,
+        safe_count: state.rooms.reduce((acc, b) => acc + b.zones.length, 0),
+      },
+      rooms: structuredClone(state.rooms),
+      active_alerts: structuredClone(state.alerts.filter((a) => a.active)),
+      recent_shots: structuredClone(state.shots.slice(0, 20)),
+    };
+  },
+
+  async createRoom(body: { name: string; substrate: SubstrateProfile; zones: number }): Promise<{ room: Room; zones_created: number }> {
+    const id = body.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || `room-${Date.now()}`;
+    const room: Room = {
+      ...structuredClone(state.rooms[0].room),
+      id,
+      name: body.name,
+      watering_enabled: false,
+      substrate: body.substrate,
+      grow_stage: "Veg",
+      grow_day: 1,
+    };
+    const zones: Zone[] = Array.from({ length: Math.max(1, Math.min(24, body.zones)) }, (_, idx) => ({
+      ...structuredClone(state.rooms[0].zones[0]),
+      id: idx + 1,
+      room_id: id,
+      name: `Zone ${idx + 1}`,
+      params: defaultParams(body.substrate),
+    }));
+    state.rooms.push({ room, zones, timers: [], plan: null, dosing_pumps: [] });
+    return { room: structuredClone(room), zones_created: zones.length };
+  },
+
+  async patchRoom(roomId: string, body: Partial<Room>): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    Object.assign(b.room, body);
+    return { room: structuredClone(b.room) };
+  },
+
+  async stopRoom(roomId: string): Promise<{ room: Room; stopped: boolean }> {
+    const b = findBundle(roomId);
+    b.room.watering_enabled = false;
+    b.zones.forEach((z) => {
+      z.live.valve_open = false;
+      z.live.blocked_by = "Watering disabled (room kill switch is off)";
+    });
+    return { room: structuredClone(b.room), stopped: true };
+  },
+
+  async clearFault(roomId: string): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    b.room.hardware_fault_latch = null;
+    return { room: structuredClone(b.room) };
+  },
+
+  async roomAnalytics(roomId: string): Promise<{ room_id: string; zones: ZoneAnalyticsRow[] }> {
+    const b = findBundle(roomId);
+    return {
+      room_id: roomId,
+      zones: b.zones.map((z) => ({
+        zone_id: z.id,
+        zone_name: z.name,
+        daily_vol_l: z.live.daily_vol_l,
+        ml_per_plant: Math.round((z.live.daily_vol_l * 1000) / Math.max(1, z.plant_count)),
+        stats: {
+          avg_overnight_dryback_pct: 21.4,
+          avg_daytime_dryback_rate_pph: z.live.dryback_rate,
+          min_vwc: 51.2,
+          max_vwc: z.live.peak_vwc,
+          avg_ec: z.live.ec,
+          sample_count: 72,
+        },
+        suggestion: z.live.last_suggestion ?? null,
+      })),
+    };
+  },
+
+  async aiAdvise(roomId: string): Promise<{ report: AiAdvisoryReport }> {
+    const b = findBundle(roomId);
+    return {
+      report: {
+        source: "deterministic_advisor",
+        room_id: roomId,
+        summary: `${b.room.name} (${b.room.grow_stage} · Day ${b.room.grow_day}/${b.room.grow_total_days}) — ${b.zones.length} zones analyzed cleanly in browser demo mode.`,
+        observations: [
+          ...b.zones
+            .filter((z) => (z.live.ec ?? 0) > z.params.ec_target_p2 * 1.15)
+            .map((z) => `${z.name}: pore EC ${z.live.ec?.toFixed(2)} mS/cm is above P2 target (${z.params.ec_target_p2.toFixed(1)}).`),
+          `Feed tank is healthy at ${b.room.env.tank_level_pct?.toFixed(0)}% (${b.room.env.feed_ec?.toFixed(2)} mS / pH ${b.room.env.feed_ph?.toFixed(2)}).`,
+        ],
+        recommendations: [
+          "Table C · Zoap: monitor runoff EC; next P2 top-up automatically scales +50% to dilute.",
+          "Vmax plateau confidence is 86% across Flower 1 — review bounded ±1.0 pt setpoint suggestion in Quick Edit.",
+        ],
+        calls_used_today: state.settings.ai_calls_today,
+        daily_budget: state.settings.ai_daily_budget_calls,
+      },
+    };
+  },
+
+  async calibrateFeed(
+    _roomId: string,
+    body: { probe: "ph" | "ec"; low_reference: number; low_measured: number; high_reference: number; high_measured: number },
+  ): Promise<{ calibration: TwoPointCalibration; saved: boolean }> {
+    const denom = body.high_measured - body.low_measured;
+    const slope = Math.abs(denom) > 1e-4 ? (body.high_reference - body.low_reference) / denom : 1;
+    const offset = body.low_reference - slope * body.low_measured;
+    const valid = Math.abs(denom) > 1e-4 && slope >= 0.75 && slope <= 1.25;
+    return {
+      saved: valid,
+      calibration: {
+        ...body,
+        slope: Number(slope.toFixed(4)),
+        offset: Number(offset.toFixed(4)),
+        valid,
+        note: valid
+          ? `Healthy slope (${(slope * 100).toFixed(1)}% efficiency). Apply y = ${slope.toFixed(4)}x ${offset >= 0 ? "+" : ""}${offset.toFixed(4)}.`
+          : "Slope outside healthy [0.75, 1.25] range — inspect probe.",
+      },
+    };
+  },
+
+  async calibratePump(roomId: string, pumpId: string, measured_ml: number, run_seconds: number): Promise<{ pump: DosingPump; calibrated_ml_per_s: number }> {
+    const b = findBundle(roomId);
+    const p = b.dosing_pumps.find((x) => x.id === pumpId);
+    if (!p) throw new Error("Pump not found");
+    const rate = Number((measured_ml / Math.max(2, run_seconds)).toFixed(3));
+    p.calibrated_ml_per_s = rate;
+    return { pump: structuredClone(p), calibrated_ml_per_s: rate };
+  },
+
+  async zoneDetail(roomId: string, zoneId: number): Promise<ZoneDetailResponse> {
+    const b = findBundle(roomId);
+    const zone = b.zones.find((z) => z.id === zoneId);
+    if (!zone) throw new Error("Zone not found");
+    return {
+      room: structuredClone(b.room),
+      zone: structuredClone(zone),
+      telemetry: structuredClone(state.telemetry[`${roomId}:${zoneId}`] ?? []),
+      shots: structuredClone(state.shots.filter((s) => s.room_id === roomId && s.zone_id === zoneId)),
+      gate_report: {
+        allowed: b.room.watering_enabled && zone.enabled && !zone.manual_override && !b.room.hardware_fault_latch,
+        blocked_by: !b.room.watering_enabled ? "Watering disabled (room kill switch is off)" : null,
+        code: null,
+        checks: [
+          { key: "room_active", passed: b.room.active, code: null, message: null },
+          { key: "hardware_fault_latch", passed: !b.room.hardware_fault_latch, code: null, message: null },
+          { key: "dosing_hold", passed: !b.room.dosing_hold, code: null, message: null },
+          { key: "kill_switch", passed: b.room.watering_enabled, code: null, message: null },
+          { key: "zone_enabled", passed: zone.enabled, code: null, message: null },
+          { key: "manual_override", passed: !zone.manual_override, code: null, message: null },
+          { key: "valve_mapped", passed: Boolean(zone.valve_entity), code: null, message: null },
+          { key: "waste_valve", passed: true, code: null, message: null },
+          { key: "tank_level", passed: true, code: null, message: null },
+          { key: "feed_band", passed: true, code: null, message: null },
+          { key: "max_shot_cap", passed: b.room.max_shot_duration_s >= 5, code: null, message: null },
+        ],
+      },
+    };
+  },
+
+  async patchZoneParams(roomId: string, zoneId: number, params: ZoneParams): Promise<{ zone: Zone; warnings: string[] }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    const before = JSON.stringify(z.params);
+    z.params = structuredClone(params);
+    state.changes.unshift({
+      id: `chg-${Date.now()}`,
+      room_id: roomId,
+      zone_id: zoneId,
+      actor: "operator",
+      summary: `Updated targets for ${z.name}`,
+      entity_type: "zone_params",
+      before_json: before,
+      after_json: JSON.stringify(z.params),
+      reverted: false,
+      created_at: new Date().toISOString(),
+    });
+    return { zone: structuredClone(z), warnings: [] };
+  },
+
+  async patchZoneControls(roomId: string, zoneId: number, body: Partial<Zone>): Promise<{ zone: Zone }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    Object.assign(z, body);
+    return { zone: structuredClone(z) };
+  },
+
+  async runTestShot(roomId: string, zoneId: number, duration_s: number): Promise<{ shot: ShotEvent }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    const cmdL = Number(((duration_s * z.plant_count * z.drippers_per_plant * z.dripper_flow_lph) / 3600).toFixed(2));
+    const before = z.live.vwc ?? 60;
+    const after = Math.min(z.params.field_capacity, Number((before + 1.2).toFixed(1)));
+    z.live.vwc = after;
+    z.live.daily_vol_l = Number((z.live.daily_vol_l + cmdL).toFixed(2));
+    z.live.shot_count_today += 1;
+    z.live.minutes_since_shot = 0;
+    const shot: ShotEvent = {
+      id: `test-${Date.now()}`,
+      room_id: roomId,
+      zone_id: zoneId,
+      zone_name: z.name,
+      at: new Date().toISOString(),
+      phase: z.live.phase,
+      kind: "test_shot",
+      status: "test",
+      reason: `Manual test shot (${duration_s}s)`,
+      size_pct: Number(((cmdL / (z.plant_count * z.substrate_l_per_plant)) * 100).toFixed(1)),
+      duration_s,
+      commanded_l: cmdL,
+      metered_l: Number((cmdL * 0.99).toFixed(2)),
+      flow_verdict: "ok",
+      vwc_before: before,
+      vwc_after: after,
+      ec_before: z.live.ec,
+    };
+    state.shots.unshift(shot);
+    return { shot };
+  },
+
+  async upsertTimer(roomId: string, program: TimerProgram): Promise<{ timer: TimerProgram }> {
+    const b = findBundle(roomId);
+    const next = { ...program, id: program.id || `timer-${Date.now()}`, room_id: roomId };
+    b.timers = [...b.timers.filter((t) => t.id !== next.id), next];
+    return { timer: next };
+  },
+
+  async deleteTimer(roomId: string, timerId: string): Promise<{ deleted: boolean }> {
+    const b = findBundle(roomId);
+    b.timers = b.timers.filter((t) => t.id !== timerId);
+    return { deleted: true };
+  },
+
+  async projectedTimers(roomId: string): Promise<{ intents: PlannedIntent[] }> {
+    const b = findBundle(roomId);
+    const intents: PlannedIntent[] = [];
+    const now = Date.now();
+    for (const t of b.timers) {
+      const freq = t.frequency_per_day ?? 4;
+      for (let i = 0; i < freq; i++) {
+        for (const z of t.zones) {
+          intents.push({
+            program_id: t.id,
+            program_name: t.name,
+            zone_id: z,
+            at: new Date(now + (i + 1) * 3 * 3600_000).toISOString(),
+            duration_s: t.duration_s,
+          });
+        }
+      }
+    }
+    return { intents };
+  },
+
+  async savePlan(roomId: string, plan: GrowPlan): Promise<{ plan: GrowPlan }> {
+    const b = findBundle(roomId);
+    b.plan = structuredClone(plan);
+    return { plan: structuredClone(plan) };
+  },
+
+  async applyPlanStage(roomId: string, stage_name: string): Promise<{ room: Room; zones_updated: number }> {
+    const b = findBundle(roomId);
+    const stage = b.plan?.stages.find((s) => s.name === stage_name);
+    if (!stage) throw new Error("Stage not found");
+    b.room.grow_stage = stage.name;
+    b.room.steering_mode = stage.steering;
+    for (const z of b.zones) {
+      z.params.p1_target = stage.p1_target;
+      z.params.p2_threshold = stage.p2_threshold;
+      z.params.dryback_target = stage.dryback_target;
+      z.params.ec_target_p2 = stage.ec_target_p2;
+      z.params.p2_shot_size = stage.p2_shot_size;
+    }
+    return { room: structuredClone(b.room), zones_updated: b.zones.length };
+  },
+
+  async runDose(roomId: string, pumpId: string, dose_ml: number): Promise<{ room: Room; dosed_ml: number }> {
+    const b = findBundle(roomId);
+    const p = b.dosing_pumps.find((x) => x.id === pumpId);
+    if (!p) throw new Error("Pump not found");
+    p.stock_remaining_l = Math.max(0, Number((p.stock_remaining_l - dose_ml / 1000).toFixed(2)));
+    p.last_dose_at = new Date().toISOString();
+    if (p.product.toLowerCase().includes("balance") && b.room.env.feed_ph) {
+      b.room.env.feed_ph = Number(Math.min(6.4, b.room.env.feed_ph + 0.08).toFixed(2));
+    } else if (b.room.env.feed_ec) {
+      b.room.env.feed_ec = Number(Math.min(3.8, b.room.env.feed_ec + (dose_ml / 1000) * 0.3).toFixed(2));
+    }
+    return { room: structuredClone(b.room), dosed_ml: dose_ml };
+  },
+
+  async listShots(roomId?: string, limit = 100): Promise<{ shots: ShotEvent[] }> {
+    const filtered = roomId ? state.shots.filter((s) => s.room_id === roomId) : state.shots;
+    return { shots: structuredClone(filtered.slice(0, limit)) };
+  },
+
+  async listRuns(roomId?: string): Promise<{ runs: GrowRun[] }> {
+    const filtered = roomId ? state.runs.filter((r) => r.room_id === roomId) : state.runs;
+    return { runs: structuredClone(filtered) };
+  },
+
+  async saveRun(body: { room_id: string; name: string; cultivar: string; notes?: string }): Promise<{ run: GrowRun }> {
+    const b = findBundle(body.room_id);
+    const run: GrowRun = {
+      id: `run-${Date.now()}`,
+      room_id: b.room.id,
+      name: body.name,
+      cultivar: body.cultivar,
+      substrate: b.room.substrate,
+      started_at: new Date(Date.now() - b.room.grow_day * 86400_000).toISOString(),
+      ended_at: new Date().toISOString(),
+      total_days: b.room.grow_day,
+      avg_vwc: 65.1,
+      avg_ec: 5.0,
+      avg_dryback_pct: 20.1,
+      total_water_l: 810,
+      notes: body.notes ?? "",
+    };
+    state.runs.unshift(run);
+    return { run };
+  },
+
+  async listAlerts(onlyActive = false): Promise<{ alerts: AlertRecord[] }> {
+    return { alerts: structuredClone(onlyActive ? state.alerts.filter((a) => a.active) : state.alerts) };
+  },
+
+  async dismissAlert(alertId: string): Promise<{ dismissed: boolean }> {
+    const a = state.alerts.find((x) => x.id === alertId);
+    if (a) {
+      a.active = false;
+      a.resolved_at = new Date().toISOString();
+    }
+    return { dismissed: Boolean(a) };
+  },
+
+  async listAlertRules(): Promise<{ rules: AlertRule[] }> {
+    return { rules: structuredClone(state.rules) };
+  },
+
+  async upsertAlertRule(rule: AlertRule): Promise<{ rule: AlertRule }> {
+    const next = { ...rule, id: rule.id || `rule-${Date.now()}` };
+    state.rules = [...state.rules.filter((r) => r.id !== next.id), next];
+    return { rule: next };
+  },
+
+  async deleteAlertRule(ruleId: string): Promise<{ deleted: boolean }> {
+    state.rules = state.rules.filter((r) => r.id !== ruleId);
+    return { deleted: true };
+  },
+
+  async errorCodes(): Promise<{ codes: ErrorCodeInfo[] }> {
+    return { codes: ERROR_CODES };
+  },
+
+  async listChanges(): Promise<{ changes: ChangeLogEntry[] }> {
+    return { changes: structuredClone(state.changes) };
+  },
+
+  async revertChange(changeId: string): Promise<{ change: ChangeLogEntry }> {
+    const chg = state.changes.find((c) => c.id === changeId);
+    if (!chg) throw new Error("Change not found");
+    if (!chg.reverted && chg.room_id && chg.zone_id) {
+      const b = findBundle(chg.room_id);
+      const z = b.zones.find((x) => x.id === chg.zone_id);
+      if (z) z.params = JSON.parse(chg.before_json);
+      chg.reverted = true;
+    }
+    return { change: structuredClone(chg) };
+  },
+
+  async getSettings(): Promise<{ settings: AppSettings }> {
+    return { settings: structuredClone(state.settings) };
+  },
+
+  async saveSettings(body: Partial<AppSettings>): Promise<{ settings: AppSettings }> {
+    Object.assign(state.settings, body);
+    return { settings: structuredClone(state.settings) };
+  },
+
+  async searchHaEntities(q: string): Promise<{ entities: HaEntity[] }> {
+    const all: HaEntity[] = [
+      { entity_id: "switch.f1_irrigation_pump", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Main Pump", last_changed: null },
+      { entity_id: "switch.f1_mainline_valve", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Main Line Valve", last_changed: null },
+      { entity_id: "switch.f1_zone_1_valve", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Zone 1 Solenoid", last_changed: null },
+      { entity_id: "sensor.f1_feed_ec", state: "2.65", unit_of_measurement: "mS/cm", friendly_name: "Flower 1 Feed EC", last_changed: null },
+      { entity_id: "sensor.f1_feed_ph", state: "5.88", unit_of_measurement: "pH", friendly_name: "Flower 1 Feed pH", last_changed: null },
+      { entity_id: "sensor.f1_tank_level", state: "76.0", unit_of_measurement: "%", friendly_name: "Flower 1 Tank Level", last_changed: null },
+      { entity_id: "input_text.f1_active_shot", state: "", unit_of_measurement: null, friendly_name: "Flower 1 CS-617 Watchdog Helper", last_changed: null },
+    ];
+    const s = q.trim().toLowerCase();
+    return { entities: s ? all.filter((e) => e.entity_id.includes(s) || (e.friendly_name ?? "").toLowerCase().includes(s)) : all };
+  },
+
+  async testHaConnection(): Promise<{ connected: boolean }> {
+    return { connected: false };
+  },
+
+  async watchdogBlueprint(): Promise<{ filename: string; yaml: string }> {
+    return { filename: "crop_steering_watchdog.yaml", yaml: BLUEPRINT_YAML };
+  },
+
+  async demoStep(minutes = 30): Promise<{ stepped_minutes: number }> {
+    for (const b of state.rooms) {
+      for (const z of b.zones) {
+        if (z.live.vwc !== null) {
+          const drop = (b.room.env.lights_on ? 1.5 : 0.75) * (minutes / 60);
+          z.live.vwc = Number(Math.max(30, z.live.vwc - drop).toFixed(1));
+          z.live.dryback_pct = Number(Math.max(0, ((z.live.peak_vwc - z.live.vwc) / z.live.peak_vwc) * 100).toFixed(1));
+          z.live.minutes_since_shot += minutes;
+          if (b.room.watering_enabled && z.enabled && z.live.vwc < z.params.p2_threshold) {
+            const before = z.live.vwc;
+            z.live.vwc = Number(Math.min(z.params.field_capacity, z.live.vwc + 3.0).toFixed(1));
+            z.live.daily_vol_l = Number((z.live.daily_vol_l + 2.24).toFixed(2));
+            z.live.shot_count_today += 1;
+            z.live.minutes_since_shot = 0;
+            state.shots.unshift({
+              id: `sim-${Date.now()}-${z.id}`,
+              room_id: b.room.id,
+              zone_id: z.id,
+              zone_name: z.name,
+              at: new Date().toISOString(),
+              phase: z.live.phase,
+              kind: "p2_topup",
+              status: "completed",
+              reason: `P2 top-up VWC ${before.toFixed(1)}<${z.params.p2_threshold}`,
+              size_pct: z.params.p2_shot_size,
+              duration_s: 210,
+              commanded_l: 2.24,
+              metered_l: 2.22,
+              flow_verdict: "ok",
+              vwc_before: before,
+              vwc_after: z.live.vwc,
+              ec_before: z.live.ec,
+            });
+          }
+        }
+      }
+    }
+    return { stepped_minutes: minutes };
+  },
+
+  async demoToggleLights(roomId: string): Promise<{ lights_on: boolean }> {
+    const b = findBundle(roomId);
+    b.room.env.lights_on = !b.room.env.lights_on;
+    for (const z of b.zones) {
+      z.live.phase = b.room.env.lights_on ? "P0" : "P3";
+    }
+    return { lights_on: b.room.env.lights_on };
+  },
+
+  async demoReset(): Promise<{ reset: boolean }> {
+    state = buildInitialState();
+    return { reset: true };
+  },
+};
