@@ -8,7 +8,7 @@ import {
   FlaskConical,
   History,
   LayoutDashboard,
-  Menu,
+  LayoutGrid,
   Moon,
   OctagonX,
   Search,
@@ -17,6 +17,7 @@ import {
   Smartphone,
   Sprout,
   Sun,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -164,24 +165,26 @@ export function App() {
   const navItems: {
     id: NavPage;
     label: string;
+    mobileLabel: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }[] = [
-    { id: "overview", label: "Overview", icon: LayoutDashboard },
-    { id: "targets", label: "Targets", icon: Sliders },
-    { id: "twin", label: "Digital Twin & Radar", icon: FlaskConical },
-    { id: "floor", label: "Floor Mode", icon: Smartphone },
-    { id: "plan", label: "Grow Plan & Timers", icon: CalendarClock },
-    { id: "dosing", label: "Dosing & Tank", icon: Beaker },
-    { id: "ai", label: "AI Control", icon: Bot },
-    { id: "history", label: "History & Analytics", icon: History },
+    { id: "overview", label: "Overview", mobileLabel: "Overview", icon: LayoutDashboard },
+    { id: "targets", label: "Targets", mobileLabel: "Targets", icon: Sliders },
+    { id: "twin", label: "Digital Twin & Radar", mobileLabel: "Digital Twin", icon: FlaskConical },
+    { id: "floor", label: "Floor Mode", mobileLabel: "Floor Mode", icon: Smartphone },
+    { id: "plan", label: "Grow Plan & Timers", mobileLabel: "Grow Plan", icon: CalendarClock },
+    { id: "dosing", label: "Dosing & Tank", mobileLabel: "Dosing", icon: Beaker },
+    { id: "ai", label: "AI Control", mobileLabel: "AI Control", icon: Bot },
+    { id: "history", label: "History & Analytics", mobileLabel: "History", icon: History },
     {
       id: "alerts",
       label: "Alerts & Codes",
+      mobileLabel: "Alerts",
       icon: AlertTriangle,
       badge: overview?.active_alerts.length ?? 0,
     },
-    { id: "settings", label: "Settings", icon: Settings },
+    { id: "settings", label: "Settings", mobileLabel: "Settings", icon: Settings },
   ];
 
   // Command palette entries
@@ -252,6 +255,24 @@ export function App() {
       notify(e instanceof Error ? e.message : "Failed to update watering switch");
     }
   }
+
+  const primaryMobileNav: {
+    id: NavPage;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: "overview", label: "Overview", icon: LayoutDashboard },
+    { id: "floor", label: "Floor", icon: Smartphone },
+    { id: "twin", label: "Twin", icon: FlaskConical },
+    { id: "ai", label: "AI", icon: Bot },
+  ];
+
+  const secondaryMobileNav = navItems.filter(
+    (item) => !primaryMobileNav.some((p) => p.id === item.id),
+  );
+  const isSecondaryActive =
+    !activeZone && secondaryMobileNav.some((item) => item.id === page);
+  const activeAlertsCount = overview?.active_alerts.length ?? 0;
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
@@ -329,21 +350,51 @@ export function App() {
 
       {/* Main Column */}
       <div className="flex flex-1 flex-col min-w-0">
-        {/* Top Safety Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b bg-background/95 backdrop-blur px-4 lg:px-6">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="lg:hidden"
-              onClick={() => setMobileMenu(!mobileMenu)}
-            >
-              <Menu className="h-5 w-5" />
-            </Button>
+        {/* Top Safety Bar (Mobile-First Compact) */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b bg-background/95 backdrop-blur px-3 sm:px-4 lg:px-6">
+          <div className="flex items-center gap-2 min-w-0">
+            {/* Mobile Brand Mark + Compact Room Switcher */}
+            <div className="flex lg:hidden items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveZone(null);
+                  setPage("overview");
+                  setMobileMenu(false);
+                }}
+                aria-label="Crop Steering Home"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground cursor-pointer"
+              >
+                <Sprout className="h-4 w-4" />
+              </button>
+              <select
+                value={selectedRoomId}
+                onChange={(e) => {
+                  setSelectedRoomId(e.target.value);
+                  setActiveZone(null);
+                }}
+                aria-label="Select Room"
+                className="h-8 max-w-[138px] sm:max-w-[180px] truncate rounded-md border border-input bg-background px-2 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="all">
+                  All Rooms ({overview?.rooms.length ?? 0})
+                </option>
+                {overview?.rooms.map((b) => (
+                  <option key={b.room.id} value={b.room.id}>
+                    {b.room.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {overview?.demo_mode ? (
-              <Badge variant="info">Demo Simulator</Badge>
+              <Badge variant="info" className="hidden sm:inline-flex">
+                Demo Simulator
+              </Badge>
             ) : (
-              <Badge variant="success">Live Home Assistant</Badge>
+              <Badge variant="success" className="hidden sm:inline-flex">
+                Live Home Assistant
+              </Badge>
             )}
             <Button
               variant="outline"
@@ -373,14 +424,16 @@ export function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {activeBundle && (
               <>
-                <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
-                  <span className="hidden sm:inline text-xs font-medium text-muted-foreground">
+                <div className="flex items-center gap-1.5 sm:gap-2 rounded-md border px-2 py-1">
+                  <span className="hidden md:inline text-xs font-medium text-muted-foreground">
                     {activeBundle.room.name}:
                   </span>
-                  <span className="text-xs font-medium">Watering</span>
+                  <span className="text-[11px] sm:text-xs font-medium">
+                    Water
+                  </span>
                   <Switch
                     checked={activeBundle.room.watering_enabled}
                     onCheckedChange={(next) =>
@@ -396,7 +449,9 @@ export function App() {
                 <Button
                   variant="destructive"
                   size="sm"
+                  className="h-8 px-2.5 sm:px-3"
                   onClick={() => setStopConfirmRoom(activeBundle.room.id)}
+                  aria-label="Stop All Hardware"
                 >
                   <OctagonX className="h-4 w-4" />
                   <span className="hidden sm:inline">Stop All</span>
@@ -407,6 +462,7 @@ export function App() {
             <Button
               variant="ghost"
               size="icon"
+              className="h-8 w-8 sm:h-9 sm:w-9"
               onClick={() => setDark(!dark)}
               aria-label="Toggle theme"
             >
@@ -419,46 +475,8 @@ export function App() {
           </div>
         </header>
 
-        {/* Mobile Nav Drawer */}
-        {mobileMenu && (
-          <div className="lg:hidden border-b bg-card p-3 space-y-2">
-            <select
-              value={selectedRoomId}
-              onChange={(e) => {
-                setSelectedRoomId(e.target.value);
-                setActiveZone(null);
-              }}
-              className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
-            >
-              <option value="all">All Rooms</option>
-              {overview?.rooms.map((b) => (
-                <option key={b.room.id} value={b.room.id}>
-                  {b.room.name}
-                </option>
-              ))}
-            </select>
-            <div className="grid grid-cols-2 gap-1.5">
-              {navItems.map((item) => (
-                <Button
-                  key={item.id}
-                  variant={page === item.id ? "secondary" : "ghost"}
-                  size="sm"
-                  className="justify-start"
-                  onClick={() => {
-                    setActiveZone(null);
-                    setPage(item.id);
-                    setMobileMenu(false);
-                  }}
-                >
-                  {item.label}
-                </Button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Page Content */}
-        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto">
+        {/* Page Content (mobile-first padding + clearance for bottom nav bar) */}
+        <main className="flex-1 px-3 py-4 pb-24 sm:px-4 lg:p-6 lg:pb-6 max-w-7xl w-full mx-auto">
           {error ? (
             <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 text-sm text-destructive">
               <strong>Connection error:</strong> {error}
@@ -546,9 +564,170 @@ export function App() {
         </main>
       </div>
 
-      {/* Toast Notification */}
+      {/* Mobile Slide-Up Bottom Sheet ("More" Menu) */}
+      {mobileMenu && (
+        <div className="fixed inset-0 z-40 lg:hidden flex flex-col justify-end">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileMenu(false)}
+            className="flex-1 bg-black/55 backdrop-blur-[2px]"
+          />
+          <div className="rounded-t-2xl border-t bg-card px-4 pt-2.5 pb-24 shadow-2xl space-y-3.5">
+            <div className="mx-auto h-1 w-10 rounded-full bg-muted-foreground/30" />
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold tracking-tight">
+                All Controls & Pages
+              </span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8"
+                onClick={() => setMobileMenu(false)}
+                aria-label="Close menu"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            {/* Quick Mobile Actions */}
+            <div className="flex gap-2">
+              {overview?.demo_mode && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="flex-1 h-10 text-xs"
+                  onClick={async () => {
+                    await api.demoStep(30);
+                    notify("Simulated +30m grow time");
+                    setMobileMenu(false);
+                    refresh();
+                  }}
+                >
+                  <FastForward className="h-3.5 w-3.5" /> Step +30m
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                className="flex-1 h-10 text-xs"
+                onClick={() => {
+                  setMobileMenu(false);
+                  setCmdQuery("");
+                  setCmdOpen(true);
+                }}
+              >
+                <Search className="h-3.5 w-3.5" /> Quick Jump
+              </Button>
+            </div>
+
+            {/* Secondary Pages Grid */}
+            <div className="grid grid-cols-2 gap-2">
+              {secondaryMobileNav.map((item) => {
+                const Icon = item.icon;
+                const active = !activeZone && page === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveZone(null);
+                      setPage(item.id);
+                      setMobileMenu(false);
+                    }}
+                    className={cn(
+                      "flex items-center gap-2.5 rounded-xl border px-3.5 py-3 text-left text-sm font-medium transition-colors cursor-pointer",
+                      active
+                        ? "border-primary bg-primary/10 text-foreground"
+                        : "bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="flex-1 truncate">{item.mobileLabel}</span>
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                        {item.badge}
+                      </Badge>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile-First Fixed Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile Bottom Navigation"
+        className="fixed bottom-0 inset-x-0 z-50 lg:hidden border-t bg-background/95 backdrop-blur-md safe-bottom"
+      >
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto px-1">
+          {primaryMobileNav.map((item) => {
+            const Icon = item.icon;
+            const active = !activeZone && page === item.id && !mobileMenu;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveZone(null);
+                  setPage(item.id);
+                  setMobileMenu(false);
+                }}
+                className={cn(
+                  "flex flex-col items-center justify-center gap-1 rounded-lg transition-colors cursor-pointer",
+                  active
+                    ? "text-foreground font-semibold"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <div
+                  className={cn(
+                    "flex h-7 w-12 items-center justify-center rounded-full transition-colors",
+                    active ? "bg-primary/15 text-primary" : "",
+                  )}
+                >
+                  <Icon className="h-4 w-4" />
+                </div>
+                <span className="text-[11px] leading-none">{item.label}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setMobileMenu((o) => !o)}
+            className={cn(
+              "relative flex flex-col items-center justify-center gap-1 rounded-lg transition-colors cursor-pointer",
+              mobileMenu || isSecondaryActive
+                ? "text-foreground font-semibold"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <div
+              className={cn(
+                "relative flex h-7 w-12 items-center justify-center rounded-full transition-colors",
+                mobileMenu || isSecondaryActive
+                  ? "bg-primary/15 text-primary"
+                  : "",
+              )}
+            >
+              <LayoutGrid className="h-4 w-4" />
+              {activeAlertsCount > 0 && (
+                <span className="absolute -top-0.5 right-2 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-zinc-950 tabular-nums">
+                  {activeAlertsCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] leading-none">More</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Toast Notification (lifted above bottom bar on mobile) */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium shadow-lg">
+        <div className="fixed bottom-20 left-3 right-3 sm:left-auto sm:right-4 lg:bottom-4 z-50 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium shadow-lg">
           {toast}
         </div>
       )}

@@ -120,23 +120,24 @@ export function OverviewPage({
 
   return (
     <div className="space-y-6">
-      {/* System Summary Strip */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      {/* System Summary Strip (2x2 on mobile, 4-up on desktop) */}
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
         <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-medium text-muted-foreground">
+          <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
                 System Safety
               </p>
-              <p className="mt-1 text-xl font-semibold capitalize">
+              <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold capitalize">
                 {overview.safety.status}
               </p>
-              <p className="text-xs text-muted-foreground tabular-nums">
+              <p className="text-[11px] sm:text-xs text-muted-foreground tabular-nums truncate">
                 {overview.safety.safe_count} safe · {overview.safety.warning_count}{" "}
-                warn · {overview.safety.unsafe_count} unsafe
+                warn
               </p>
             </div>
             <Badge
+              className="hidden sm:inline-flex"
               variant={
                 overview.safety.status === "safe"
                   ? "success"
@@ -151,58 +152,58 @@ export function OverviewPage({
         </Card>
 
         <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-medium text-muted-foreground">
-                Active Rooms & Zones
+          <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
+                Rooms & Zones
               </p>
-              <p className="mt-1 text-xl font-semibold tabular-nums">
-                {overview.rooms.length} rooms ·{" "}
+              <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
+                {overview.rooms.length} ·{" "}
                 {overview.rooms.reduce((a, b) => a + b.zones.length, 0)} zones
               </p>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-[11px] sm:text-xs text-muted-foreground truncate">
                 {overview.rooms.filter((r) => r.room.watering_enabled).length}{" "}
-                watering enabled
+                active
               </p>
             </div>
-            <Activity className="h-5 w-5 text-muted-foreground" />
+            <Activity className="h-4 w-4 sm:h-5 sm:w-5 shrink-0 text-muted-foreground" />
           </CardContent>
         </Card>
 
         <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-medium text-muted-foreground">
-                Water Delivered Today
+          <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
+                Water Today
               </p>
-              <p className="mt-1 text-xl font-semibold tabular-nums">
+              <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
                 {overview.rooms
                   .flatMap((r) => r.zones)
                   .reduce((sum, z) => sum + z.live.daily_vol_l, 0)
                   .toFixed(1)}{" "}
                 L
               </p>
-              <p className="text-xs text-muted-foreground tabular-nums">
+              <p className="text-[11px] sm:text-xs text-muted-foreground tabular-nums truncate">
                 {overview.rooms
                   .flatMap((r) => r.zones)
                   .reduce((sum, z) => sum + z.live.shot_count_today, 0)}{" "}
-                shots today
+                shots
               </p>
             </div>
-            <Droplets className="h-5 w-5 text-sky-500" />
+            <Droplets className="h-4 w-4 sm:h-5 sm:w-5 shrink-0 text-sky-500" />
           </CardContent>
         </Card>
 
         <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs font-medium text-muted-foreground">
+          <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
                 Open Alerts
               </p>
-              <p className="mt-1 text-xl font-semibold tabular-nums">
+              <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
                 {overview.active_alerts.length}
               </p>
-              <p className="text-xs text-muted-foreground truncate max-w-44">
+              <p className="text-[11px] sm:text-xs text-muted-foreground truncate">
                 {overview.active_alerts[0]?.code
                   ? `${overview.active_alerts[0].code} · ${overview.active_alerts[0].title}`
                   : "All clear"}
@@ -211,8 +212,8 @@ export function OverviewPage({
             <AlertTriangle
               className={
                 overview.active_alerts.length > 0
-                  ? "h-5 w-5 text-amber-500"
-                  : "h-5 w-5 text-muted-foreground"
+                  ? "h-4 w-4 sm:h-5 sm:w-5 shrink-0 text-amber-500"
+                  : "h-4 w-4 sm:h-5 sm:w-5 shrink-0 text-muted-foreground"
               }
             />
           </CardContent>

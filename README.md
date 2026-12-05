@@ -76,10 +76,15 @@
 
 ---
 
-### 4. Mobile "Walk-the-Room" Floor Mode · Guided Catch Test & Runoff Spot-Checks
+### 4. Mobile-First Bottom Navigation & "Walk-the-Room" Floor Mode
+- **Native Mobile-First Navigation**: Fixed bottom navigation bar (`Overview`, `Floor`, `Twin`, `AI`, `More`) with safe-area padding, a slide-up **All Controls & Pages** bottom sheet, a compact 1-tap Room Switcher + Watering / Stop All header, and zero horizontal overflow on phone screens.
 - Built for phones and tablets right next to the tables, with **Copy Bench QR Link** (`?page=floor&room=flower-1&zone=1`) so scanning a bench QR sticker lands straight on that zone.
 - **Guided 15s / 30s / 60s Emitter Catch Test**: Trigger a readback-verified shot from the bench, enter the mL caught from 1 dripper, immediately see true **L/h**, **% variance vs. spec**, and `OK / CLOGGED / OVERSIZED` diagnosis, and apply the measured flow directly to zone sizing in 1 click (logged to Audit History).
 - **Handheld Runoff Spot-Check Logger**: Record manual Bluelab/tray runoff pH, EC, and runoff % — automatically computes **Inline vs. Manual Probe Drift** and feeds discrepancies (`≥0.70 mS`) straight into the Plant Stress Radar.
+
+| Mobile Bottom Nav & 2×2 KPIs | Slide-Up "More" Bottom Sheet |
+| :---: | :---: |
+| ![Mobile Bottom Navigation](docs/media/14-mobile-bottom-nav.png) | ![Mobile Slide-Up Bottom Sheet](docs/media/15-mobile-more-sheet.png) |
 
 ![Floor Mode Catch Test and Runoff Spot-Checks](docs/media/11-floor-mode.png)
 

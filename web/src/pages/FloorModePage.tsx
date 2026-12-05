@@ -185,8 +185,8 @@ export function FloorModePage({
         </Button>
       </div>
 
-      {/* Big Thumb-Friendly Zone Strip */}
-      <div className="flex flex-wrap gap-2">
+      {/* Big Thumb-Friendly Zone Strip (horizontal swipe on mobile) */}
+      <div className="flex overflow-x-auto lg:flex-wrap gap-2 pb-1 -mx-1 px-1 snap-x">
         {bundle.zones.map((z) => {
           const active = z.id === zone.id;
           return (
@@ -197,7 +197,7 @@ export function FloorModePage({
                 setZoneId(z.id);
                 setCatchResult(null);
               }}
-              className={`flex items-center gap-2.5 rounded-xl border px-4 py-3 text-left transition-colors cursor-pointer ${
+              className={`flex shrink-0 snap-start items-center gap-2.5 rounded-xl border px-3.5 py-2.5 sm:px-4 sm:py-3 text-left transition-colors cursor-pointer ${
                 active
                   ? "border-primary bg-primary/10 text-foreground"
                   : "bg-card hover:bg-accent/60 text-muted-foreground"

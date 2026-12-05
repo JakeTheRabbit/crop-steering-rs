@@ -38,14 +38,14 @@ export function TabsList({
   onChange: (value: string) => void;
 }) {
   return (
-    <div className="inline-flex h-9 items-center rounded-lg bg-muted p-1 text-muted-foreground">
+    <div className="inline-flex max-w-full overflow-x-auto h-9 items-center rounded-lg bg-muted p-1 text-muted-foreground">
       {items.map((item) => (
         <button
           key={item.value}
           type="button"
           onClick={() => onChange(item.value)}
           className={cn(
-            "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-sm font-medium transition-all cursor-pointer",
+            "inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-md px-3 py-1 text-sm font-medium transition-all cursor-pointer",
             value === item.value
               ? "bg-background text-foreground shadow-xs"
               : "hover:text-foreground",
