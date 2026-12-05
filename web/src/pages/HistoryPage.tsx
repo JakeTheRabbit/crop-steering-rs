@@ -1,5 +1,5 @@
 import * as React from "react";
-import { BarChart3, BookmarkPlus, RotateCcw } from "lucide-react";
+import { Award, BarChart3, BookmarkPlus, RotateCcw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -77,6 +77,16 @@ export function HistoryPage({
       onRefresh();
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "Revert failed");
+    }
+  }
+
+  async function markGolden(runId: string, name: string) {
+    try {
+      await api.setGoldenRun(runId);
+      onNotify(`Pinned "${name}" as Golden Reference Run for Ghost Overlay`);
+      load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to set Golden Run");
     }
   }
 
@@ -252,13 +262,22 @@ export function HistoryPage({
         <div className="space-y-4">
           <div className="grid gap-4 md:grid-cols-2">
             {runs.map((r) => (
-              <Card key={r.id}>
+              <Card key={r.id} className={r.is_golden ? "border-purple-500/50" : ""}>
                 <CardHeader className="pb-3">
                   <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="text-base">{r.name}</CardTitle>
-                    <Badge variant="outline" className="capitalize">
-                      {r.substrate}
-                    </Badge>
+                    <CardTitle className="text-base flex items-center gap-2">
+                      {r.name}
+                    </CardTitle>
+                    <div className="flex items-center gap-1.5">
+                      {r.is_golden && (
+                        <Badge variant="info">
+                          <Award className="h-3 w-3" /> Golden
+                        </Badge>
+                      )}
+                      <Badge variant="outline" className="capitalize">
+                        {r.substrate}
+                      </Badge>
+                    </div>
                   </div>
                   <CardDescription>
                     {r.cultivar} · {r.total_days} days
@@ -286,6 +305,23 @@ export function HistoryPage({
                   {r.notes && (
                     <p className="text-xs text-muted-foreground">{r.notes}</p>
                   )}
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[11px] text-muted-foreground">
+                      {r.reference_curve && r.reference_curve.length > 0
+                        ? `${r.reference_curve.length}-pt 24h ghost curve saved`
+                        : "Captures live 24h curve when pinned"}
+                    </span>
+                    {!r.is_golden && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => markGolden(r.id, r.name)}
+                      >
+                        <Award className="h-3.5 w-3.5" /> Set as Golden
+                      </Button>
+                    )}
+                  </div>
                 </CardContent>
               </Card>
             ))}

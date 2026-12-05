@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Calendar, Clock, Plus, Sparkles, Trash2 } from "lucide-react";
+import { Calendar, Clock, Download, Plus, Sparkles, Trash2, Upload } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,7 +12,12 @@ import {
 import { Input, Label } from "@/components/ui/input";
 import { TabsList } from "@/components/ui/progress";
 import { api } from "@/lib/api";
-import type { OverviewResponse, PlannedIntent, TimerProgram } from "@/lib/types";
+import type {
+  GrowPlan,
+  OverviewResponse,
+  PlannedIntent,
+  TimerProgram,
+} from "@/lib/types";
 import { fmtTime } from "@/lib/utils";
 
 interface PlanTimersPageProps {
@@ -47,7 +52,58 @@ export function PlanTimersPage({
       .catch(() => setProjected([]));
   }, [bundle?.room.id, bundle?.timers.length]);
 
+  const fileRef = React.useRef<HTMLInputElement | null>(null);
+
   if (!bundle) return null;
+
+  function exportRecipeJson() {
+    if (!bundle.plan) return;
+    const payload = {
+      schema: "crop-steering-recipe/v1",
+      exported_at: new Date().toISOString(),
+      name: bundle.plan.name,
+      substrate: bundle.plan.substrate,
+      stages: bundle.plan.stages,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${bundle.plan.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.recipe.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify(`Exported "${bundle.plan.name}" Cultivar Steering Recipe JSON`);
+  }
+
+  async function importRecipeFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      if (!Array.isArray(parsed.stages) || parsed.stages.length === 0) {
+        throw new Error("Recipe JSON must include a non-empty 'stages' array");
+      }
+      const nextPlan: GrowPlan = {
+        id: bundle.plan?.id ?? "",
+        room_id: bundle.room.id,
+        name: String(parsed.name || file.name.replace(/\.json$/i, "")),
+        substrate: parsed.substrate ?? bundle.room.substrate,
+        armed: false,
+        stages: parsed.stages,
+        updated_at: new Date().toISOString(),
+      };
+      await api.savePlan(bundle.room.id, nextPlan);
+      onNotify(`Imported recipe "${nextPlan.name}" (${nextPlan.stages.length} stages)`);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Invalid recipe JSON");
+    } finally {
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  }
 
   async function applyStage(stageName: string) {
     try {
@@ -127,9 +183,34 @@ export function PlanTimersPage({
                         (Day {bundle.room.grow_day} / {bundle.room.grow_total_days})
                       </CardDescription>
                     </div>
-                    <Badge variant={bundle.plan.armed ? "success" : "secondary"}>
-                      {bundle.plan.armed ? "Armed" : "Draft"}
-                    </Badge>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant={bundle.plan.armed ? "success" : "secondary"}>
+                        {bundle.plan.armed ? "Armed" : "Draft"}
+                      </Badge>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={exportRecipeJson}
+                      >
+                        <Download className="h-3.5 w-3.5" /> Export Recipe JSON
+                      </Button>
+                      <input
+                        ref={fileRef}
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={importRecipeFile}
+                      />
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => fileRef.current?.click()}
+                      >
+                        <Upload className="h-3.5 w-3.5" /> Import Recipe
+                      </Button>
+                    </div>
                   </div>
                 </CardHeader>
               </Card>

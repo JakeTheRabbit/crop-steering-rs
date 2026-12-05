@@ -10,8 +10,8 @@ use crop_steering_engine::{
 use crop_steering_store::Store;
 use crop_steering_store::models::{
     AiDecision, AiPowers, AlertRule, DosingPump, GrowPlan, GrowPlanStage, GrowRun,
-    HardwareMapping, IrrigationMode, Room, RoomEnvironment, ShotEvent, Zone, ZoneLiveState,
-    ZoneProbeMapping,
+    HardwareMapping, IrrigationMode, Room, RoomEnvironment, ShotEvent, SpotCheckRecord, Zone,
+    ZoneLiveState, ZoneProbeMapping,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -511,11 +511,35 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         })?;
     }
 
-    // Historical Grow Runs for Run Comparison
+    // Build a clean 72-point 24h Golden Batch reference curve (HH:MM, vwc, ec)
+    let golden_curve: Vec<(String, f64, f64)> = (0..72)
+        .map(|i| {
+            let t = now - Duration::minutes((71 - i) * 20);
+            let hour_offset = i as f64 / 3.0;
+            let (g_vwc, g_ec) = if hour_offset < 9.0 {
+                ((70.2 - hour_offset * 1.95).max(52.4), 5.15 - hour_offset * 0.03)
+            } else if hour_offset < 11.0 {
+                (52.4 - (hour_offset - 9.0) * 1.1, 5.2)
+            } else if hour_offset < 14.0 {
+                let prog = (hour_offset - 11.0) / 3.0;
+                (50.2 + prog * 19.8, 5.25 - prog * 0.35)
+            } else {
+                let saw = ((hour_offset * 1.65).sin()) * 1.8;
+                ((66.8 + saw).clamp(61.0, 70.5), 4.95 - saw * 0.06)
+            };
+            (
+                t.format("%H:%M").to_string(),
+                (g_vwc * 10.0).round() / 10.0,
+                (g_ec * 100.0).round() / 100.0,
+            )
+        })
+        .collect();
+
+    // Historical Grow Runs for Run Comparison & Golden Ghost Overlay
     store.upsert_run(&GrowRun {
         id: "run-2026-08".into(),
         room_id: flower.id.clone(),
-        name: "Batch #14 · Permanent Marker (Baseline)".into(),
+        name: "Batch #14 · Permanent Marker (Golden Baseline)".into(),
         cultivar: "Permanent Marker".into(),
         substrate: SubstrateProfile::Rockwool,
         started_at: now - Duration::days(110),
@@ -526,6 +550,8 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         avg_dryback_pct: 22.8,
         total_water_l: 1480.0,
         notes: "Strong generative stack in weeks 1-3, smooth bulk runoff 12%.".into(),
+        is_golden: true,
+        reference_curve: golden_curve,
     })?;
     store.upsert_run(&GrowRun {
         id: "run-2026-11".into(),
@@ -541,6 +567,36 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         avg_dryback_pct: 19.6,
         total_water_l: 792.0,
         notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup.".into(),
+        is_golden: false,
+        reference_curve: vec![],
+    })?;
+
+    // Seed manual handheld runoff spot-checks for Floor Mode & Radar drift verification
+    store.record_spot_check(&SpotCheckRecord {
+        id: "spot-f1-z1".into(),
+        room_id: flower.id.clone(),
+        zone_id: 1,
+        zone_name: "Table A · Permanent Marker".into(),
+        at: now - Duration::hours(3),
+        runoff_ph: Some(5.95),
+        runoff_ec: Some(4.85),
+        runoff_pct: Some(11.5),
+        inline_ec_at_time: Some(4.90),
+        drift_ec: Some(0.05),
+        note: "Clean runoff, Teros probe matches Bluelab pen within 0.05 mS.".into(),
+    })?;
+    store.record_spot_check(&SpotCheckRecord {
+        id: "spot-f1-z3".into(),
+        room_id: flower.id.clone(),
+        zone_id: 3,
+        zone_name: "Table C · Zoap".into(),
+        at: now - Duration::hours(2),
+        runoff_ph: Some(5.72),
+        runoff_ec: Some(5.40),
+        runoff_pct: Some(8.0),
+        inline_ec_at_time: Some(6.30),
+        drift_ec: Some(0.90),
+        note: "Handheld reads 0.90 mS lower than inline probe — check pin seating on slab.".into(),
     })?;
 
     // ---- Room 2: Veg Room 1 (Coco, 2 Zones) ----

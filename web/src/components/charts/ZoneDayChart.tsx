@@ -15,16 +15,35 @@ import { fmtTime } from "@/lib/utils";
 interface ZoneDayChartProps {
   zone: Zone;
   telemetry: TelemetrySample[];
+  goldenCurve?: [string, number, number][];
+  showGolden?: boolean;
 }
 
-export function ZoneDayChart({ zone, telemetry }: ZoneDayChartProps) {
-  const data = telemetry.map((t) => ({
-    time: fmtTime(t.at),
-    vwc: t.vwc,
-    ec: t.ec,
-    phase: t.phase,
-    lightsOn: t.lights_on,
-  }));
+export function ZoneDayChart({
+  zone,
+  telemetry,
+  goldenCurve,
+  showGolden = false,
+}: ZoneDayChartProps) {
+  const data = telemetry.map((t, idx) => {
+    const gPt =
+      showGolden && goldenCurve && goldenCurve.length > 0
+        ? goldenCurve[
+            Math.min(
+              goldenCurve.length - 1,
+              Math.round((idx / Math.max(1, telemetry.length - 1)) * (goldenCurve.length - 1)),
+            )
+          ]
+        : null;
+    return {
+      time: fmtTime(t.at),
+      vwc: t.vwc,
+      ec: t.ec,
+      goldenVwc: gPt ? gPt[1] : undefined,
+      phase: t.phase,
+      lightsOn: t.lights_on,
+    };
+  });
 
   if (data.length === 0) {
     return (
@@ -120,6 +139,18 @@ export function ZoneDayChart({ zone, telemetry }: ZoneDayChartProps) {
             strokeDasharray="2 4"
           />
 
+          {showGolden && goldenCurve && goldenCurve.length > 0 && (
+            <Line
+              yAxisId="vwc"
+              type="monotone"
+              dataKey="goldenVwc"
+              name="Golden Run VWC (%)"
+              stroke="#a855f7"
+              strokeDasharray="5 4"
+              strokeWidth={1.8}
+              dot={false}
+            />
+          )}
           <Line
             yAxisId="vwc"
             type="monotone"

@@ -27,8 +27,8 @@ A production-hardened, standalone Rust rewrite of **Crop Steering** — precisio
 ### Light Mode Overview
 ![Overview Light Mode](docs/media/02-overview-light.png)
 
-### Zone Detail · 24h VWC & Pore EC Curve, Why / Next Action & Safety Guard Chain
-![Zone Detail 24h Curve and Guard Chain](docs/media/03-zone-detail.png)
+### Zone Detail · 24h VWC & Pore EC Curve, Golden-Run Ghost Overlay & Health Radar
+![Zone Detail 24h Curve, Golden Ghost Overlay and Health Radar](docs/media/03-zone-detail.png)
 
 ### Draft → Diff Review → Apply Watering Targets
 ![Watering Targets Diff Review Modal](docs/media/04-targets-review.png)
@@ -48,12 +48,22 @@ A production-hardened, standalone Rust rewrite of **Crop Steering** — precisio
 ### Full AI Control · 8 Judges, Granular Powers, Dry Run & Decision Ledger
 ![Full AI Control Decision Ledger and Powers](docs/media/09-ai-control.png)
 
+### Instant "What-If" Digital Twin Backtester & Plant Stress / Mass-Balance Radar
+![Digital Twin Backtester and Plant Stress Radar](docs/media/10-digital-twin.png)
+
+### Mobile "Walk-the-Room" Floor Mode · 30s Emitter Catch Test & Runoff Spot-Checks
+![Floor Mode Catch Test and Runoff Spot-Checks](docs/media/11-floor-mode.png)
+
 ---
 
 ## Why It Beats the Original
 
 - **Single binary, ~90% smaller codebase** — Replaces two synchronized Python runtimes, duplicated generated modules, and a Node MCP server with one compiled Rust binary (`crop-steering`) + one Rust MCP binary (`crop-steering-mcp`) backed by bundled SQLite.
-- **Full P0–P3 Engine Parity (`crates/engine`)** — Pure zero-I/O Rust port verified by 35 unit & parity tests: P0 dryback/timeout/min-wait/stall-exit/EC-flush, P1 ramp + settled plateau/stall detection, P2 moisture/timed/timed-guarded + EC PID/dilute/rescue/flush-goal, predictive P3 + overnight hold, watchdog over budget, paced guaranteed min-daily floor, canonical unit conversion (refusing `ppm`/`ppt`), multi-probe outlier-resistant fusion, Vmax auto-setpoint learner, 2-point pH/EC & pump calibration, and `CS-1xx`–`CS-9xx` catalog.
+- **Full P0–P3 Engine Parity (`crates/engine`)** — Pure zero-I/O Rust port verified by 42 unit, parity, and safety tests: P0 dryback/timeout/min-wait/stall-exit/EC-flush, P1 ramp + settled plateau/stall detection, P2 moisture/timed/timed-guarded + EC PID/dilute/rescue/flush-goal, predictive P3 + overnight hold, watchdog over budget, paced guaranteed min-daily floor, canonical unit conversion (refusing `ppm`/`ppt`), multi-probe outlier-resistant fusion, Vmax auto-setpoint learner, 2-point pH/EC & pump calibration, and `CS-1xx`–`CS-9xx` catalog.
+- **Instant "What-If" Digital Twin & Strategy Backtester (`crates/engine/src/twin.rs`)** — Replay the last 24h of real room telemetry through the exact pure Rust `decide()` engine in `<5 ms`, overlay Actual vs. Simulated VWC/EC/shots, compare daily water, mL/plant, overnight dryback, and safety guardrails (daily cap, rescue floor, EC flush) side-by-side, and promote validated targets to live zones with 1-click audit revert.
+- **Plant Stress, Hardware Anomaly & Salt Mass-Balance Radar (`crates/engine/src/radar.rs`)** — 0–100 per-zone Health Score combining biological & plumbing detectors: stomatal closure / root-zone stress under high VPD, overnight weeping solenoids (VWC creeping up with zero shots), hydrophobic channeling / low shot uptake, pore EC stacking velocity, inline vs. handheld probe drift, and a virtual runoff % + salt mass-balance (`g/day` in/out/net) estimator.
+- **Golden-Run Ghost Overlay & Cultivar "Steering DNA"** — Pin any winning harvest batch as a room's **Golden Run** to overlay its 24h VWC curve as a translucent ghost band on live Zone Detail charts with a live drift pill, and export/import portable Grow Plan Recipe JSON files between rooms or growers.
+- **Mobile "Walk-the-Room" Floor Mode (`FloorModePage`)** — Thumb-friendly bench companion with QR/URL deep-links (`?page=floor&room=...&zone=...`), guided 15/30/60s **Emitter Catch Tests** (true L/h calculation, clogged/oversized detection, and 1-click zone flow sizing update), and **Handheld Runoff Spot-Checks** that automatically feed probe-drift checks into the Radar.
 - **Production Safety Hardening (`crates/controller`)**:
   - **Startup crash recovery (`CS-308` / `CS-309`)** — Persists every active shot to SQLite *before* opening hardware; on restart, checks and forces OFF any interrupted valves/mainline/pump and latches the room fault.
   - **External HA Dead-Man Watchdog (`CS-617`)** — Ships [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) so Home Assistant independently closes valves → mainline → pump if the controller ever loses power or crashes mid-shot — with zero Python custom component maintenance.

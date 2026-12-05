@@ -411,6 +411,27 @@ pub struct GrowRun {
     pub avg_dryback_pct: f64,
     pub total_water_l: f64,
     pub notes: String,
+    #[serde(default)]
+    pub is_golden: bool,
+    /// 24h reference curve `(HH:MM, vwc, ec)` for Golden-Run ghost overlay.
+    #[serde(default)]
+    pub reference_curve: Vec<(String, f64, f64)>,
+}
+
+/// Manual handheld runoff & probe spot-check logged from Floor Mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotCheckRecord {
+    pub id: String,
+    pub room_id: String,
+    pub zone_id: u32,
+    pub zone_name: String,
+    pub at: DateTime<Utc>,
+    pub runoff_ph: Option<f64>,
+    pub runoff_ec: Option<f64>,
+    pub runoff_pct: Option<f64>,
+    pub inline_ec_at_time: Option<f64>,
+    pub drift_ec: Option<f64>,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

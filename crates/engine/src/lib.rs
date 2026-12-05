@@ -11,8 +11,10 @@ pub mod flow;
 pub mod fusion;
 pub mod guards;
 pub mod learner;
+pub mod radar;
 pub mod shot_length;
 pub mod timers;
+pub mod twin;
 pub mod types;
 pub mod units;
 pub mod validation;
@@ -32,10 +34,15 @@ pub use learner::{
     DrybackStats, SetpointSuggestion, TwoPointCalibration, analyze_dryback,
     compute_pump_calibration, compute_two_point_calibration, suggest_setpoints,
 };
+pub use radar::{
+    CatchTestResult, MassBalanceEstimate, RadarFinding, RadarSeverity, ZoneHealthRadar,
+    analyze_zone_radar, evaluate_catch_test,
+};
 pub use shot_length::{DEFAULT_MAX_SHOT_S, MIN_SHOT_S, raw_seconds, shot_seconds, valid_cap};
 pub use timers::{
     PlannedIntent, TimerKind, TimerProgram, TimerWindow, project_intents, validate_program,
 };
+pub use twin::{TwinPoint, TwinResult, TwinSampleInput, TwinSummary, simulate_what_if};
 pub use types::{
     Decision, P2Mode, Phase, Reason, ReasonKind, SafetyLabel, SteeringMode, SubstrateProfile,
     SystemSafetySummary, WaitingCondition, ZoneParams, ZoneSnapshot,

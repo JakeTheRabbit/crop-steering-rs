@@ -7,8 +7,9 @@ use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use crop_steering_controller::{Controller, ai, safety};
 use crop_steering_engine::{
-    SteeringMode, SubstrateProfile, TimerProgram, ZoneParams, analyze_dryback,
-    compute_pump_calibration, compute_two_point_calibration, error_code_catalog, project_intents,
+    SteeringMode, SubstrateProfile, TimerProgram, TwinSampleInput, ZoneHealthRadar, ZoneParams,
+    analyze_dryback, analyze_zone_radar, compute_pump_calibration, compute_two_point_calibration,
+    error_code_catalog, evaluate_catch_test, project_intents, simulate_what_if,
     system_safety_status, validate_params, validate_program,
 };
 use crop_steering_ha::HardwareBackend;
@@ -16,7 +17,7 @@ use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
     AiPowers, AlertRule, AppSettings, ChangeLogEntry, GrowPlan, GrowRun, HardwareMapping,
-    IrrigationMode, Room, RoomBundle, RoomEnvironment, Zone, ZoneLiveState,
+    IrrigationMode, Room, RoomBundle, RoomEnvironment, SpotCheckRecord, Zone, ZoneLiveState,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rooms/{room_id}/stop", post(stop_room))
         .route("/api/rooms/{room_id}/clear-fault", post(clear_fault))
         .route("/api/rooms/{room_id}/analytics", get(room_analytics))
+        .route("/api/rooms/{room_id}/radar", get(room_radar))
+        .route("/api/rooms/{room_id}/spot-checks", get(list_spot_checks))
         .route("/api/rooms/{room_id}/ai-advise", post(ai_advise))
         .route("/api/rooms/{room_id}/ai/run", post(ai_run_cycle))
         .route("/api/rooms/{room_id}/ai/powers", patch(patch_ai_powers))
@@ -58,6 +61,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/decisions", get(list_ai_decisions))
         .route("/api/rooms/{room_id}/calibrate/feed", post(calibrate_feed))
         .route("/api/rooms/{room_id}/zones/{zone_id}", get(get_zone_detail))
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/simulate",
+            post(simulate_zone),
+        )
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/spot-checks",
+            post(record_spot_check),
+        )
+        .route(
+            "/api/rooms/{room_id}/zones/{zone_id}/catch-test",
+            post(run_catch_test),
+        )
         .route(
             "/api/rooms/{room_id}/zones/{zone_id}/params",
             patch(patch_zone_params),
@@ -82,6 +97,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/shots", get(list_shots))
         .route("/api/runs", get(list_runs).post(save_run))
+        .route("/api/runs/{run_id}/golden", post(set_golden_run))
         .route("/api/alerts", get(list_alerts))
         .route("/api/alerts/{alert_id}/dismiss", post(dismiss_alert))
         .route("/api/alert-rules", get(list_alert_rules).post(upsert_alert_rule))
@@ -637,13 +653,23 @@ async fn get_zone_detail(
         .map_err(internal)?;
     let gate_report =
         safety::evaluate_guards(&room, &zone, st.controller.backend.as_ref(), false).await;
+    let golden_run = st
+        .controller
+        .store
+        .list_runs(Some(&room_id))
+        .map_err(internal)?
+        .into_iter()
+        .find(|r| r.is_golden);
+    let radar = compute_zone_radar_helper(&st, &room, &zone).map_err(internal)?;
 
     Ok(Json(json!({
         "room": room,
         "zone": zone,
         "telemetry": telemetry,
         "shots": shots,
-        "gate_report": gate_report
+        "gate_report": gate_report,
+        "golden_run": golden_run,
+        "radar": radar
     })))
 }
 
@@ -947,6 +973,23 @@ async fn save_run(State(st): State<AppState>, Json(body): Json<SaveRunBody>) -> 
         }
     };
     let total_water = zones.iter().map(|z| z.live.daily_vol_l).sum::<f64>() * (room.grow_day.max(1) as f64);
+    let reference_curve: Vec<(String, f64, f64)> = if let Some(first_zone) = zones.first() {
+        st.controller
+            .store
+            .list_telemetry(&room.id, first_zone.id, 24)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                Some((
+                    s.at.format("%H:%M").to_string(),
+                    s.vwc?,
+                    s.ec.unwrap_or(0.0),
+                ))
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     let run = GrowRun {
         id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
         room_id: room.id,
@@ -961,9 +1004,324 @@ async fn save_run(State(st): State<AppState>, Json(body): Json<SaveRunBody>) -> 
         avg_dryback_pct: avg(&dbs),
         total_water_l: (total_water * 10.0).round() / 10.0,
         notes: body.notes.unwrap_or_default(),
+        is_golden: false,
+        reference_curve,
     };
     st.controller.store.upsert_run(&run).map_err(internal)?;
     Ok(Json(json!({ "run": run })))
+}
+
+async fn set_golden_run(
+    State(st): State<AppState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Value> {
+    let Some(mut run) = st
+        .controller
+        .store
+        .set_golden_run(&run_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Grow run not found"));
+    };
+    // Backfill reference curve from room's primary zone if run had no saved curve
+    if run.reference_curve.is_empty()
+        && let Ok(zones) = st.controller.store.list_zones(&run.room_id)
+        && let Some(z) = zones.first()
+    {
+        let curve: Vec<(String, f64, f64)> = st
+            .controller
+            .store
+            .list_telemetry(&run.room_id, z.id, 24)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                Some((
+                    s.at.format("%H:%M").to_string(),
+                    s.vwc?,
+                    s.ec.unwrap_or(0.0),
+                ))
+            })
+            .collect();
+        if !curve.is_empty() {
+            run.reference_curve = curve;
+            st.controller.store.upsert_run(&run).map_err(internal)?;
+        }
+    }
+    Ok(Json(json!({ "run": run })))
+}
+
+// ---- Digital Twin, Plant Stress Radar & Floor Mode ----
+
+fn compute_zone_radar_helper(
+    st: &AppState,
+    room: &Room,
+    zone: &Zone,
+) -> anyhow::Result<ZoneHealthRadar> {
+    let samples = st.controller.store.list_telemetry(&room.id, zone.id, 24)?;
+    let dark_vwc: Vec<f64> = samples
+        .iter()
+        .filter(|s| !s.lights_on)
+        .filter_map(|s| s.vwc)
+        .collect();
+    let shots = st
+        .controller
+        .store
+        .list_shots(Some(&room.id), Some(zone.id), 25)?;
+    let dark_shots_count = shots
+        .iter()
+        .filter(|s| s.phase == crop_steering_engine::Phase::P3 && s.status == "completed")
+        .count() as u32;
+    let shot_gains: Vec<(f64, f64)> = shots
+        .iter()
+        .filter(|s| s.status == "completed")
+        .filter_map(|s| Some((s.size_pct, s.vwc_after? - s.vwc_before?)))
+        .collect();
+    let last_manual_ec = st
+        .controller
+        .store
+        .list_spot_checks(Some(&room.id), Some(zone.id), 1)?
+        .into_iter()
+        .next()
+        .and_then(|sc| sc.runoff_ec);
+
+    Ok(analyze_zone_radar(
+        zone.id,
+        &zone.name,
+        room.env.lights_on,
+        room.env.vpd_kpa,
+        zone.live.dryback_rate,
+        &dark_vwc,
+        dark_shots_count,
+        &shot_gains,
+        zone.live.daily_vol_l,
+        zone.total_substrate_l(),
+        room.env.feed_ec,
+        zone.live.ec,
+        zone.params.ec_target_p2,
+        last_manual_ec,
+    ))
+}
+
+async fn room_radar(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let zones = st.controller.store.list_zones(&room_id).map_err(internal)?;
+    let mut radars = Vec::with_capacity(zones.len());
+    for z in &zones {
+        radars.push(compute_zone_radar_helper(&st, &room, z).map_err(internal)?);
+    }
+    let avg_score = if radars.is_empty() {
+        100
+    } else {
+        (radars.iter().map(|r| r.health_score as f64).sum::<f64>() / radars.len() as f64).round()
+            as u32
+    };
+    Ok(Json(json!({
+        "room_id": room_id,
+        "room_health_score": avg_score,
+        "zones": radars
+    })))
+}
+
+async fn simulate_zone(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(proposed): Json<ZoneParams>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let Some(zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+
+    let telemetry = st
+        .controller
+        .store
+        .list_telemetry(&room_id, zone_id, 24)
+        .map_err(internal)?;
+
+    let (samples, step_min): (Vec<TwinSampleInput>, f64) = if telemetry.len() >= 12 {
+        let step = if telemetry.len() >= 2 {
+            let span_min = (telemetry.last().unwrap().at - telemetry.first().unwrap().at)
+                .num_minutes()
+                .max(60) as f64;
+            (span_min / (telemetry.len() - 1) as f64).clamp(5.0, 60.0)
+        } else {
+            20.0
+        };
+        let list = telemetry
+            .iter()
+            .map(|t| TwinSampleInput {
+                label: t.at.format("%H:%M").to_string(),
+                actual_vwc: t.vwc,
+                actual_ec: t.ec,
+                lights_on: t.lights_on,
+            })
+            .collect();
+        (list, step)
+    } else {
+        let base_vwc = zone.live.vwc.unwrap_or(zone.params.p1_target);
+        let base_ec = zone.live.ec.unwrap_or(zone.params.ec_target_p2);
+        let list = (0..72)
+            .map(|i| {
+                let h = (i * 20) as f64 / 60.0;
+                TwinSampleInput {
+                    label: format!("{:02}:{:02}", (i * 20 / 60) % 24, (i * 20) % 60),
+                    actual_vwc: Some(base_vwc),
+                    actual_ec: Some(base_ec),
+                    lights_on: h >= room.lights_on_hour && h < room.lights_off_hour,
+                }
+            })
+            .collect();
+        (list, 20.0)
+    };
+
+    let result = simulate_what_if(
+        &samples,
+        &zone.params,
+        &proposed,
+        zone.total_substrate_l(),
+        zone.flow_lps(),
+        zone.plant_count,
+        room.max_shot_duration_s,
+        room.env.feed_ec.unwrap_or(2.4),
+        step_min,
+    );
+
+    Ok(Json(json!({
+        "room_id": room_id,
+        "zone_id": zone_id,
+        "zone_name": zone.name,
+        "result": result
+    })))
+}
+
+async fn list_spot_checks(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let checks = st
+        .controller
+        .store
+        .list_spot_checks(Some(&room_id), None, 50)
+        .map_err(internal)?;
+    Ok(Json(json!({ "spot_checks": checks })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordSpotCheckBody {
+    runoff_ph: Option<f64>,
+    runoff_ec: Option<f64>,
+    runoff_pct: Option<f64>,
+    note: Option<String>,
+}
+
+async fn record_spot_check(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(body): Json<RecordSpotCheckBody>,
+) -> ApiResult<Value> {
+    let Some(zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+    let inline_ec = zone.live.ec;
+    let drift_ec = match (inline_ec, body.runoff_ec) {
+        (Some(inl), Some(man)) => Some(((inl - man) * 100.0).round() / 100.0),
+        _ => None,
+    };
+    let rec = SpotCheckRecord {
+        id: format!("spot-{}", &Uuid::new_v4().to_string()[..8]),
+        room_id,
+        zone_id,
+        zone_name: zone.name,
+        at: Utc::now(),
+        runoff_ph: body.runoff_ph,
+        runoff_ec: body.runoff_ec,
+        runoff_pct: body.runoff_pct,
+        inline_ec_at_time: inline_ec,
+        drift_ec,
+        note: body.note.unwrap_or_default(),
+    };
+    st.controller
+        .store
+        .record_spot_check(&rec)
+        .map_err(internal)?;
+    Ok(Json(json!({ "spot_check": rec })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CatchTestBody {
+    measured_ml: f64,
+    duration_s: u64,
+    #[serde(default)]
+    apply_to_zone: bool,
+}
+
+async fn run_catch_test(
+    State(st): State<AppState>,
+    Path((room_id, zone_id)): Path<(String, u32)>,
+    Json(body): Json<CatchTestBody>,
+) -> ApiResult<Value> {
+    let Some(mut zone) = st
+        .controller
+        .store
+        .get_zone(&room_id, zone_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Zone not found"));
+    };
+    let Some(result) = evaluate_catch_test(body.measured_ml, body.duration_s, zone.dripper_flow_lph)
+    else {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Enter a positive measured volume (mL) and duration >= 5s",
+        ));
+    };
+
+    let mut applied = false;
+    if body.apply_to_zone && result.actual_lph >= 0.2 && result.actual_lph <= 25.0 {
+        let before = json!({ "dripper_flow_lph": zone.dripper_flow_lph }).to_string();
+        zone.dripper_flow_lph = result.actual_lph;
+        let after = json!({ "dripper_flow_lph": zone.dripper_flow_lph }).to_string();
+        st.controller.store.upsert_zone(&zone).map_err(internal)?;
+        let _ = st.controller.store.record_change(&ChangeLogEntry {
+            id: Uuid::new_v4().to_string(),
+            room_id: Some(room_id),
+            zone_id: Some(zone_id),
+            actor: "floor-catch-test".into(),
+            summary: format!(
+                "Updated {} dripper flow to {:.2} L/h from 30s catch test ({:.0} mL)",
+                zone.name, result.actual_lph, body.measured_ml
+            ),
+            entity_type: "zone_hardware".into(),
+            before_json: before,
+            after_json: after,
+            reverted: false,
+            created_at: Utc::now(),
+        });
+        applied = true;
+    }
+
+    Ok(Json(json!({
+        "result": result,
+        "applied": applied,
+        "zone": zone
+    })))
 }
 
 #[derive(Debug, Deserialize)]

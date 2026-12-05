@@ -7,6 +7,7 @@ import type {
   AlertRecord,
   AlertRule,
   AppSettings,
+  CatchTestResult,
   ChangeLogEntry,
   DosingPump,
   ErrorCodeInfo,
@@ -15,16 +16,22 @@ import type {
   HaEntity,
   OverviewResponse,
   PlannedIntent,
+  RadarFinding,
   Room,
   RoomBundle,
   ShotEvent,
+  SpotCheckRecord,
   SubstrateProfile,
   TelemetrySample,
   TimerProgram,
+  TwinPoint,
+  TwinResult,
+  TwinSummary,
   TwoPointCalibration,
   Zone,
   ZoneAnalyticsRow,
   ZoneDetailResponse,
+  ZoneHealthRadar,
   ZoneParams,
 } from "./types";
 
@@ -166,6 +173,7 @@ interface DemoState {
   runs: GrowRun[];
   changes: ChangeLogEntry[];
   aiDecisions: AiDecision[];
+  spotChecks: SpotCheckRecord[];
   settings: AppSettings;
 }
 
@@ -533,8 +541,90 @@ function buildInitialState(): DemoState {
       { id: "rule-tank-low", name: "Low Feed Reservoir Alert", enabled: true, room_id: null, metric: "tank_low", threshold: 25, severity: "critical", cooldown_min: 15, notify_target: "notify.mobile_app_head_grower", last_fired_at: null },
     ],
     runs: [
-      { id: "run-2026-08", room_id: "flower-1", name: "Batch #14 · Permanent Marker (Baseline)", cultivar: "Permanent Marker", substrate: "rockwool", started_at: isoAgo(110 * 1440), ended_at: isoAgo(47 * 1440), total_days: 63, avg_vwc: 64.2, avg_ec: 5.3, avg_dryback_pct: 22.8, total_water_l: 1480, notes: "Strong generative stack in weeks 1-3, smooth bulk runoff 12%." },
-      { id: "run-2026-11", room_id: "flower-1", name: "Batch #15 · Current Run (In Progress)", cultivar: "Permanent Marker / Zoap", substrate: "rockwool", started_at: isoAgo(34 * 1440), ended_at: null, total_days: 34, avg_vwc: 65.4, avg_ec: 5.1, avg_dryback_pct: 19.6, total_water_l: 792, notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup." },
+      {
+        id: "run-2026-08",
+        room_id: "flower-1",
+        name: "Batch #14 · Permanent Marker (Golden Baseline)",
+        cultivar: "Permanent Marker",
+        substrate: "rockwool",
+        started_at: isoAgo(110 * 1440),
+        ended_at: isoAgo(47 * 1440),
+        total_days: 63,
+        avg_vwc: 64.2,
+        avg_ec: 5.3,
+        avg_dryback_pct: 22.8,
+        total_water_l: 1480,
+        notes: "Strong generative stack in weeks 1-3, smooth bulk runoff 12%.",
+        is_golden: true,
+        reference_curve: Array.from({ length: 72 }, (_, i) => {
+          const d = new Date(now - (71 - i) * 20 * 60_000);
+          const lbl = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+          const h = i / 3;
+          let gVwc = 66.8;
+          let gEc = 4.95;
+          if (h < 9) {
+            gVwc = Math.max(52.4, 70.2 - h * 1.95);
+            gEc = 5.15 - h * 0.03;
+          } else if (h < 11) {
+            gVwc = 52.4 - (h - 9) * 1.1;
+            gEc = 5.2;
+          } else if (h < 14) {
+            const p = (h - 11) / 3;
+            gVwc = 50.2 + p * 19.8;
+            gEc = 5.25 - p * 0.35;
+          } else {
+            const saw = Math.sin(h * 1.65) * 1.8;
+            gVwc = Math.min(70.5, Math.max(61.0, 66.8 + saw));
+            gEc = 4.95 - saw * 0.06;
+          }
+          return [lbl, Number(gVwc.toFixed(1)), Number(gEc.toFixed(2))] as [string, number, number];
+        }),
+      },
+      {
+        id: "run-2026-11",
+        room_id: "flower-1",
+        name: "Batch #15 · Current Run (In Progress)",
+        cultivar: "Permanent Marker / Zoap",
+        substrate: "rockwool",
+        started_at: isoAgo(34 * 1440),
+        ended_at: null,
+        total_days: 34,
+        avg_vwc: 65.4,
+        avg_ec: 5.1,
+        avg_dryback_pct: 19.6,
+        total_water_l: 792,
+        notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup.",
+        is_golden: false,
+        reference_curve: [],
+      },
+    ],
+    spotChecks: [
+      {
+        id: "spot-f1-z1",
+        room_id: "flower-1",
+        zone_id: 1,
+        zone_name: "Table A · Permanent Marker",
+        at: isoAgo(180),
+        runoff_ph: 5.95,
+        runoff_ec: 4.85,
+        runoff_pct: 11.5,
+        inline_ec_at_time: 4.9,
+        drift_ec: 0.05,
+        note: "Clean runoff, Teros probe matches Bluelab pen within 0.05 mS.",
+      },
+      {
+        id: "spot-f1-z3",
+        room_id: "flower-1",
+        zone_id: 3,
+        zone_name: "Table C · Zoap",
+        at: isoAgo(120),
+        runoff_ph: 5.72,
+        runoff_ec: 5.4,
+        runoff_pct: 8.0,
+        inline_ec_at_time: 6.3,
+        drift_ec: 0.9,
+        note: "Handheld reads 0.90 mS lower than inline probe — check pin seating on slab.",
+      },
     ],
     changes: [],
     aiDecisions: [
@@ -625,6 +715,170 @@ function findBundle(roomId: string): RoomBundle {
   return b;
 }
 
+function computeDemoRadar(b: RoomBundle, z: Zone): ZoneHealthRadar {
+  const findings: RadarFinding[] = [];
+  let score = 100;
+  const vpd = b.room.env.vpd_kpa ?? 1.25;
+  if (b.room.env.lights_on && vpd >= 1.15 && z.live.dryback_rate > 0 && z.live.dryback_rate < 0.35) {
+    score -= 28;
+    findings.push({
+      kind: "stomatal_stress",
+      severity: "critical",
+      title: "Possible Stomatal Closure / Root Stress",
+      detail: `VPD is ${vpd.toFixed(2)} kPa under lights, but VWC uptake dropped to ${z.live.dryback_rate.toFixed(2)} pts/h.`,
+    });
+  }
+  if ((z.live.ec ?? 0) > z.params.ec_target_p2 * 1.2) {
+    score -= 15;
+    findings.push({
+      kind: "salt_velocity",
+      severity: "watch",
+      title: "Pore EC Stacking Above Band",
+      detail: `Pore EC ${z.live.ec?.toFixed(2)} mS/cm is ${Math.round(((z.live.ec ?? 0) / z.params.ec_target_p2 - 1) * 100)}% above target (${z.params.ec_target_p2.toFixed(1)} mS/cm).`,
+    });
+  }
+  const lastCheck = state.spotChecks.find((s) => s.room_id === b.room.id && s.zone_id === z.id);
+  if (lastCheck?.runoff_ec != null && z.live.ec != null && Math.abs(z.live.ec - lastCheck.runoff_ec) >= 0.7) {
+    score -= 12;
+    findings.push({
+      kind: "probe_drift",
+      severity: "watch",
+      title: "Inline vs Handheld EC Drift",
+      detail: `Inline probe (${z.live.ec.toFixed(2)} mS) differs by ${(z.live.ec - lastCheck.runoff_ec) >= 0 ? "+" : ""}${(z.live.ec - lastCheck.runoff_ec).toFixed(2)} mS from manual check (${lastCheck.runoff_ec.toFixed(2)} mS).`,
+    });
+  }
+  const subTotal = Math.max(1, z.plant_count * z.substrate_l_per_plant);
+  const fEc = b.room.env.feed_ec ?? 2.4;
+  const pEc = z.live.ec ?? fEc * 1.6;
+  const estRunoff = Number(Math.max(0, Math.min(40, (z.live.daily_vol_l / subTotal) * 100 - 12)).toFixed(1));
+  const runoffL = z.live.daily_vol_l * (estRunoff / 100);
+  const saltIn = Number((z.live.daily_vol_l * fEc * 0.64).toFixed(1));
+  const saltOut = Number((runoffL * pEc * 0.64).toFixed(1));
+  const netSalt = Number((saltIn - saltOut).toFixed(1));
+  return {
+    zone_id: z.id,
+    zone_name: z.name,
+    health_score: Math.max(0, Math.min(100, score)),
+    status: findings.some((f) => f.severity === "critical")
+      ? "critical"
+      : findings.length > 0
+        ? "watch"
+        : "healthy",
+    findings,
+    mass_balance: {
+      estimated_runoff_pct: estRunoff,
+      salt_in_g_est: saltIn,
+      salt_out_g_est: saltOut,
+      net_salt_balance_g: netSalt,
+      status: netSalt > 3.5 ? "stacking" : netSalt < -2.0 ? "leaching" : "balanced",
+    },
+  };
+}
+
+function runDemoTwinPass(
+  samples: TelemetrySample[],
+  p: ZoneParams,
+  subL: number,
+  plantCount: number,
+  feedEc: number,
+): { trace: { vwc: number; ec: number; phase: "P0" | "P1" | "P2" | "P3"; shotL: number }[]; summary: TwinSummary } {
+  let vwc = samples[0]?.vwc ?? p.p1_target;
+  let ec = samples[0]?.ec ?? p.ec_target_p2;
+  let phase: "P0" | "P1" | "P2" | "P3" = samples[0]?.lights_on ? "P0" : "P3";
+  let prevLights = samples[0]?.lights_on ?? false;
+  let peak = vwc;
+  let darkPeak = vwc;
+  let darkMin = vwc;
+  let dailyVol = 0;
+  let shots = 0;
+  let hitCap = false;
+  let hitRescue = false;
+  let triggeredFlush = false;
+  const trace = [];
+  for (const s of samples) {
+    if (s.lights_on && !prevLights) {
+      dailyVol = 0;
+      peak = vwc;
+      phase = "P0";
+    }
+    prevLights = s.lights_on;
+    const drop = s.lights_on ? 0.5 : 0.28;
+    vwc = Math.max(15, vwc - drop);
+    ec = Math.min(14, ec + drop * 0.045);
+    if (!s.lights_on) {
+      phase = "P3";
+      darkPeak = Math.max(darkPeak, vwc);
+      darkMin = Math.min(darkMin, vwc);
+    } else if (phase === "P3") {
+      phase = "P0";
+    }
+    const db = peak > 0 ? ((peak - vwc) / peak) * 100 : 0;
+    let shotPct = 0;
+    if (phase === "P0" && (db >= p.dryback_target || vwc < p.p2_threshold - 4)) {
+      phase = "P1";
+      shotPct = p.p1_initial;
+    } else if (phase === "P1") {
+      if (vwc >= Math.min(p.p1_target, p.field_capacity)) {
+        phase = "P2";
+      } else {
+        shotPct = p.p1_initial + p.p1_incr;
+      }
+    } else if (phase === "P2") {
+      if (vwc <= p.p2_threshold) {
+        shotPct = p.p2_shot_size;
+        if (ec > p.ec_target_p2 * 1.2) {
+          shotPct *= 1.35;
+          triggeredFlush = true;
+        }
+      }
+    } else if (phase === "P3" && vwc <= p.p3_emergency_floor) {
+      shotPct = p.p3_emergency_shot;
+      hitRescue = true;
+    }
+    let shotL = 0;
+    if (shotPct > 0) {
+      const candL = (shotPct / 100) * subL;
+      if (dailyVol + candL > p.max_daily_volume && !hitRescue) {
+        hitCap = true;
+      } else {
+        shotL = candL;
+        dailyVol += shotL;
+        shots += 1;
+        const headroom = Math.max(0, p.field_capacity - vwc);
+        vwc = Math.min(p.field_capacity + 0.8, vwc + Math.min(shotPct * 0.92, headroom + 0.6));
+        peak = Math.max(peak, vwc);
+        ec = Math.max(feedEc, ec - (ec - feedEc) * (shotPct / 100) * 1.45);
+      }
+    }
+    trace.push({
+      vwc: Number(vwc.toFixed(1)),
+      ec: Number(ec.toFixed(2)),
+      phase,
+      shotL: Number(shotL.toFixed(2)),
+    });
+  }
+  const warnings: string[] = [];
+  if (hitCap) warnings.push("Simulated schedule hit max_daily_volume cap.");
+  if (hitRescue) warnings.push("Simulated schedule dropped to P3 emergency rescue floor.");
+  if (triggeredFlush) warnings.push("Simulated schedule triggered EC dilution/flush shots.");
+  const overnightDb = darkPeak > 0 ? Number((((darkPeak - darkMin) / darkPeak) * 100).toFixed(1)) : 0;
+  return {
+    trace,
+    summary: {
+      sim_shots: shots,
+      sim_daily_vol_l: Number(dailyVol.toFixed(2)),
+      sim_ml_per_plant: Math.round((dailyVol * 1000) / Math.max(1, plantCount)),
+      sim_overnight_dryback_pct: overnightDb,
+      sim_end_vwc: Number(vwc.toFixed(1)),
+      sim_end_ec: Number(ec.toFixed(2)),
+      hit_daily_cap: hitCap,
+      hit_rescue_floor: hitRescue,
+      triggered_ec_flush: triggeredFlush,
+      warnings,
+    },
+  };
+}
+
 export const demoApi = {
   async overview(): Promise<OverviewResponse> {
     return {
@@ -705,6 +959,129 @@ export const demoApi = {
         suggestion: z.live.last_suggestion ?? null,
       })),
     };
+  },
+
+  async roomRadar(roomId: string): Promise<{ room_id: string; room_health_score: number; zones: ZoneHealthRadar[] }> {
+    const b = findBundle(roomId);
+    const zones = b.zones.map((z) => computeDemoRadar(b, z));
+    const avg = zones.length ? Math.round(zones.reduce((a, r) => a + r.health_score, 0) / zones.length) : 100;
+    return { room_id: roomId, room_health_score: avg, zones };
+  },
+
+  async simulateZone(
+    roomId: string,
+    zoneId: number,
+    proposed: ZoneParams,
+  ): Promise<{ room_id: string; zone_id: number; zone_name: string; result: TwinResult }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    const samples = state.telemetry[`${roomId}:${zoneId}`] ?? [];
+    const subL = z.plant_count * z.substrate_l_per_plant;
+    const feedEc = b.room.env.feed_ec ?? 2.4;
+    const baseRun = runDemoTwinPass(samples, z.params, subL, z.plant_count, feedEc);
+    const propRun = runDemoTwinPass(samples, proposed, subL, z.plant_count, feedEc);
+    const points: TwinPoint[] = samples.map((s, i) => {
+      const d = new Date(s.at);
+      return {
+        step_index: i,
+        label: `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`,
+        lights_on: s.lights_on,
+        actual_vwc: s.vwc,
+        actual_ec: s.ec,
+        sim_vwc: propRun.trace[i].vwc,
+        sim_ec: propRun.trace[i].ec,
+        sim_phase: propRun.trace[i].phase,
+        sim_shot_l: propRun.trace[i].shotL,
+      };
+    });
+    return {
+      room_id: roomId,
+      zone_id: zoneId,
+      zone_name: z.name,
+      result: { points, baseline: baseRun.summary, proposed: propRun.summary },
+    };
+  },
+
+  async listSpotChecks(roomId: string): Promise<{ spot_checks: SpotCheckRecord[] }> {
+    return {
+      spot_checks: structuredClone(state.spotChecks.filter((s) => s.room_id === roomId)),
+    };
+  },
+
+  async recordSpotCheck(
+    roomId: string,
+    zoneId: number,
+    body: { runoff_ph?: number | null; runoff_ec?: number | null; runoff_pct?: number | null; note?: string },
+  ): Promise<{ spot_check: SpotCheckRecord }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    const inlineEc = z.live.ec;
+    const driftEc = inlineEc != null && body.runoff_ec != null ? Number((inlineEc - body.runoff_ec).toFixed(2)) : null;
+    const rec: SpotCheckRecord = {
+      id: `spot-${Date.now()}`,
+      room_id: roomId,
+      zone_id: zoneId,
+      zone_name: z.name,
+      at: new Date().toISOString(),
+      runoff_ph: body.runoff_ph ?? null,
+      runoff_ec: body.runoff_ec ?? null,
+      runoff_pct: body.runoff_pct ?? null,
+      inline_ec_at_time: inlineEc,
+      drift_ec: driftEc,
+      note: body.note ?? "",
+    };
+    state.spotChecks.unshift(rec);
+    return { spot_check: structuredClone(rec) };
+  },
+
+  async runCatchTest(
+    roomId: string,
+    zoneId: number,
+    body: { measured_ml: number; duration_s: number; apply_to_zone?: boolean },
+  ): Promise<{ result: CatchTestResult; applied: boolean; zone: Zone }> {
+    const b = findBundle(roomId);
+    const z = b.zones.find((x) => x.id === zoneId);
+    if (!z) throw new Error("Zone not found");
+    const actual = Number(((body.measured_ml / 1000) / (Math.max(5, body.duration_s) / 3600)).toFixed(2));
+    const variance = Number((((actual - z.dripper_flow_lph) / Math.max(0.1, z.dripper_flow_lph)) * 100).toFixed(1));
+    const status = variance < -15 ? "clogged" : variance > 15 ? "oversized" : "ok";
+    const note =
+      status === "clogged"
+        ? `Emitter delivering ${Math.abs(variance).toFixed(0)}% LESS than spec (${actual} vs ${z.dripper_flow_lph} L/h) — check filter or clogged dripper.`
+        : status === "oversized"
+          ? `Emitter delivering ${variance.toFixed(0)}% MORE than spec (${actual} vs ${z.dripper_flow_lph} L/h) — update zone dripper flow rate.`
+          : `Emitter flow ${actual} L/h is within ±15% of configured ${z.dripper_flow_lph} L/h spec.`;
+    let applied = false;
+    if (body.apply_to_zone) {
+      z.dripper_flow_lph = actual;
+      applied = true;
+    }
+    return {
+      result: {
+        measured_ml: body.measured_ml,
+        duration_s: body.duration_s,
+        actual_lph: actual,
+        configured_lph: z.dripper_flow_lph,
+        variance_pct: variance,
+        status,
+        note,
+      },
+      applied,
+      zone: structuredClone(z),
+    };
+  },
+
+  async setGoldenRun(runId: string): Promise<{ run: GrowRun }> {
+    const target = state.runs.find((r) => r.id === runId);
+    if (!target) throw new Error("Run not found");
+    for (const r of state.runs) {
+      if (r.room_id === target.room_id) {
+        r.is_golden = r.id === runId;
+      }
+    }
+    return { run: structuredClone(target) };
   },
 
   async aiAdvise(roomId: string): Promise<{ report: AiAdvisoryReport }> {
@@ -967,11 +1344,14 @@ export const demoApi = {
     const b = findBundle(roomId);
     const zone = b.zones.find((z) => z.id === zoneId);
     if (!zone) throw new Error("Zone not found");
+    const goldenRun = state.runs.find((r) => r.room_id === roomId && r.is_golden) ?? null;
     return {
       room: structuredClone(b.room),
       zone: structuredClone(zone),
       telemetry: structuredClone(state.telemetry[`${roomId}:${zoneId}`] ?? []),
       shots: structuredClone(state.shots.filter((s) => s.room_id === roomId && s.zone_id === zoneId)),
+      golden_run: goldenRun ? structuredClone(goldenRun) : null,
+      radar: computeDemoRadar(b, zone),
       gate_report: {
         allowed: b.room.watering_enabled && zone.enabled && !zone.manual_override && !b.room.hardware_fault_latch,
         blocked_by: !b.room.watering_enabled ? "Watering disabled (room kill switch is off)" : null,

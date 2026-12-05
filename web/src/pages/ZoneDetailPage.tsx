@@ -1,9 +1,12 @@
 import * as React from "react";
 import {
+  Activity,
   ArrowLeft,
+  Award,
   CheckCircle2,
   Droplets,
   Play,
+  Radar,
   ShieldAlert,
   ShieldCheck,
   XCircle,
@@ -43,6 +46,7 @@ export function ZoneDetailPage({
   const [testDialogOpen, setTestDialogOpen] = React.useState(false);
   const [testSeconds, setTestSeconds] = React.useState(30);
   const [firing, setFiring] = React.useState(false);
+  const [showGolden, setShowGolden] = React.useState(true);
 
   const load = React.useCallback(async () => {
     try {
@@ -65,7 +69,14 @@ export function ZoneDetailPage({
     );
   }
 
-  const { room, zone, telemetry, shots, gate_report } = detail;
+  const { room, zone, telemetry, shots, gate_report, golden_run, radar } = detail;
+  const goldenCurve = golden_run?.reference_curve ?? [];
+  const goldenLatestVwc =
+    goldenCurve.length > 0 ? goldenCurve[goldenCurve.length - 1][1] : null;
+  const goldenDrift =
+    zone.live.vwc !== null && goldenLatestVwc !== null
+      ? Number((zone.live.vwc - goldenLatestVwc).toFixed(1))
+      : null;
 
   async function toggleControl(patch: {
     enabled?: boolean;
@@ -176,20 +187,106 @@ export function ZoneDetailPage({
         </Card>
       </div>
 
+      {/* Inline Plant Stress Radar & Mass-Balance Strip */}
+      {radar && (
+        <Card>
+          <CardContent className="p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <Radar className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-semibold">Zone Health Radar</p>
+                  <Badge
+                    variant={
+                      radar.status === "healthy"
+                        ? "success"
+                        : radar.status === "watch"
+                          ? "warning"
+                          : "destructive"
+                    }
+                    className="tabular-nums"
+                  >
+                    {radar.health_score} / 100
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {radar.findings.length === 0
+                    ? "No stomatal stress, weeping valve, channeling, or probe drift detected."
+                    : radar.findings.map((f) => f.title).join(" · ")}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+              <div>
+                <span className="text-muted-foreground block">Est. Runoff</span>
+                <strong>{radar.mass_balance.estimated_runoff_pct.toFixed(1)}%</strong>
+              </div>
+              <div>
+                <span className="text-muted-foreground block">Salt In / Out</span>
+                <strong>
+                  {radar.mass_balance.salt_in_g_est}g / {radar.mass_balance.salt_out_g_est}g
+                </strong>
+              </div>
+              <div>
+                <span className="text-muted-foreground block">Mass Balance</span>
+                <Badge variant="outline" className="capitalize">
+                  <Activity className="h-3 w-3 mr-1" />
+                  {radar.mass_balance.net_salt_balance_g >= 0 ? "+" : ""}
+                  {radar.mass_balance.net_salt_balance_g}g ({radar.mass_balance.status})
+                </Badge>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* 24h Day Chart */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">
-            24-Hour VWC & Pore EC Curve
-          </CardTitle>
-          <CardDescription>
-            Shaded green band shows P2 maintenance range ({zone.params.p2_threshold}%
-            – {zone.params.p1_target}%). Dashed red line is field capacity (
-            {zone.params.field_capacity}%).
-          </CardDescription>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base">
+                24-Hour VWC & Pore EC Curve
+              </CardTitle>
+              <CardDescription>
+                Shaded green band shows P2 maintenance range ({zone.params.p2_threshold}%
+                – {zone.params.p1_target}%). Dashed red line is field capacity (
+                {zone.params.field_capacity}%).
+              </CardDescription>
+            </div>
+            {golden_run && goldenCurve.length > 0 && (
+              <div className="flex items-center gap-2">
+                {showGolden && goldenDrift !== null && (
+                  <Badge
+                    variant={Math.abs(goldenDrift) <= 2.5 ? "success" : "warning"}
+                    className="tabular-nums"
+                  >
+                    <Award className="h-3 w-3" />
+                    {goldenDrift >= 0 ? `+${goldenDrift}` : goldenDrift}% vs Golden
+                  </Badge>
+                )}
+                <Button
+                  size="sm"
+                  variant={showGolden ? "secondary" : "outline"}
+                  className="h-7 text-xs"
+                  onClick={() => setShowGolden((s) => !s)}
+                >
+                  <Award className="h-3.5 w-3.5 text-purple-500" />
+                  {showGolden ? "Golden Ghost: ON" : "Overlay Golden Run"}
+                </Button>
+              </div>
+            )}
+          </div>
         </CardHeader>
         <CardContent>
-          <ZoneDayChart zone={zone} telemetry={telemetry} />
+          <ZoneDayChart
+            zone={zone}
+            telemetry={telemetry}
+            goldenCurve={goldenCurve}
+            showGolden={showGolden}
+          />
         </CardContent>
       </Card>
 

@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{AlertSeverity, FlowVerdict, Phase, TimerProgram, ZoneParams};
 use models::{
     ActiveShotRecord, AiDecision, AlertRecord, AlertRule, AppSettings, ChangeLogEntry, DosingPump,
-    GrowPlan, GrowRun, Room, ShotEvent, TelemetrySample, Zone,
+    GrowPlan, GrowRun, Room, ShotEvent, SpotCheckRecord, TelemetrySample, Zone,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -136,6 +136,14 @@ impl Store {
                 data_json TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_ai_decisions_room_at ON ai_decisions(room_id, at DESC);
+            CREATE TABLE IF NOT EXISTS spot_checks (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                zone_id INTEGER NOT NULL,
+                at TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_spot_checks_room_at ON spot_checks(room_id, at DESC);
             "#,
         )?;
         Ok(())
@@ -641,6 +649,78 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_golden_run(&self, run_id: &str) -> Result<Option<GrowRun>> {
+        let all = self.list_runs(None)?;
+        let Some(target) = all.iter().find(|r| r.id == run_id).cloned() else {
+            return Ok(None);
+        };
+        let mut updated_target = None;
+        for mut r in all {
+            if r.room_id == target.room_id {
+                let should_be_golden = r.id == run_id;
+                if r.is_golden != should_be_golden {
+                    r.is_golden = should_be_golden;
+                    self.upsert_run(&r)?;
+                }
+                if should_be_golden {
+                    updated_target = Some(r);
+                }
+            }
+        }
+        Ok(updated_target.or(Some(target)))
+    }
+
+    // ---- Floor Mode Spot Checks ----
+    pub fn record_spot_check(&self, rec: &SpotCheckRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT INTO spot_checks (id, room_id, zone_id, at, data_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![rec.id, rec.room_id, rec.zone_id, rec.at.to_rfc3339(), json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_spot_checks(
+        &self,
+        room_id: Option<&str>,
+        zone_id: Option<u32>,
+        limit: usize,
+    ) -> Result<Vec<SpotCheckRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<String> = match (room_id, zone_id) {
+            (Some(r), Some(z)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM spot_checks WHERE room_id = ?1 AND zone_id = ?2 ORDER BY at DESC LIMIT ?3",
+                )?;
+                let res = stmt
+                    .query_map(params![r, z, limit as i64], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                res
+            }
+            (Some(r), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM spot_checks WHERE room_id = ?1 ORDER BY at DESC LIMIT ?2",
+                )?;
+                let res = stmt
+                    .query_map(params![r, limit as i64], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                res
+            }
+            _ => {
+                let mut stmt =
+                    conn.prepare("SELECT data_json FROM spot_checks ORDER BY at DESC LIMIT ?1")?;
+                let res = stmt
+                    .query_map(params![limit as i64], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                res
+            }
+        };
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse spot check"))
+            .collect()
+    }
+
     // ---- Timers ----
     pub fn list_timers(&self, room_id: &str) -> Result<Vec<TimerProgram>> {
         let conn = self.conn.lock().unwrap();
@@ -828,7 +908,7 @@ impl Store {
              DELETE FROM timer_programs; DELETE FROM timer_fires;
              DELETE FROM grow_plans; DELETE FROM grow_runs;
              DELETE FROM dosing_pumps; DELETE FROM change_log;
-             DELETE FROM ai_decisions;",
+             DELETE FROM ai_decisions; DELETE FROM spot_checks;",
         )?;
         Ok(())
     }

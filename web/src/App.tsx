@@ -5,6 +5,7 @@ import {
   Bot,
   CalendarClock,
   FastForward,
+  FlaskConical,
   History,
   LayoutDashboard,
   Menu,
@@ -13,6 +14,7 @@ import {
   Search,
   Settings,
   Sliders,
+  Smartphone,
   Sprout,
   Sun,
 } from "lucide-react";
@@ -27,16 +29,20 @@ import { cn } from "@/lib/utils";
 import { AiControlPage } from "@/pages/AiControlPage";
 import { AlertsPage } from "@/pages/AlertsPage";
 import { DosingPage } from "@/pages/DosingPage";
+import { FloorModePage } from "@/pages/FloorModePage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { PlanTimersPage } from "@/pages/PlanTimersPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { TargetsPage } from "@/pages/TargetsPage";
+import { TwinLabPage } from "@/pages/TwinLabPage";
 import { ZoneDetailPage } from "@/pages/ZoneDetailPage";
 
 type NavPage =
   | "overview"
   | "targets"
+  | "twin"
+  | "floor"
   | "plan"
   | "dosing"
   | "ai"
@@ -45,10 +51,37 @@ type NavPage =
   | "settings";
 
 export function App() {
+  const initialSearch = React.useMemo(
+    () => new URLSearchParams(window.location.search),
+    [],
+  );
   const [overview, setOverview] = React.useState<OverviewResponse | null>(null);
   const [error, setError] = React.useState<string | null>(null);
-  const [page, setPage] = React.useState<NavPage>("overview");
-  const [selectedRoomId, setSelectedRoomId] = React.useState<string | "all">("all");
+  const [page, setPage] = React.useState<NavPage>(() => {
+    const p = initialSearch.get("page");
+    if (
+      p === "overview" ||
+      p === "targets" ||
+      p === "twin" ||
+      p === "floor" ||
+      p === "plan" ||
+      p === "dosing" ||
+      p === "ai" ||
+      p === "history" ||
+      p === "alerts" ||
+      p === "settings"
+    ) {
+      return p;
+    }
+    return "overview";
+  });
+  const [selectedRoomId, setSelectedRoomId] = React.useState<string | "all">(
+    () => initialSearch.get("room") || "all",
+  );
+  const initialFloorZoneId = React.useMemo(() => {
+    const z = Number(initialSearch.get("zone"));
+    return Number.isFinite(z) && z > 0 ? z : null;
+  }, [initialSearch]);
   const [activeZone, setActiveZone] = React.useState<{
     roomId: string;
     zoneId: number;
@@ -136,6 +169,8 @@ export function App() {
   }[] = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "targets", label: "Targets", icon: Sliders },
+    { id: "twin", label: "Digital Twin & Radar", icon: FlaskConical },
+    { id: "floor", label: "Floor Mode", icon: Smartphone },
     { id: "plan", label: "Grow Plan & Timers", icon: CalendarClock },
     { id: "dosing", label: "Dosing & Tank", icon: Beaker },
     { id: "ai", label: "AI Control", icon: Bot },
@@ -453,6 +488,21 @@ export function App() {
             <TargetsPage
               overview={overview}
               selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "twin" ? (
+            <TwinLabPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "floor" ? (
+            <FloorModePage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              initialZoneId={initialFloorZoneId}
               onRefresh={refresh}
               onNotify={notify}
             />

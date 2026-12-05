@@ -347,6 +347,89 @@ export interface GrowRun {
   avg_dryback_pct: number;
   total_water_l: number;
   notes: string;
+  is_golden?: boolean;
+  reference_curve?: [string, number, number][];
+}
+
+export interface TwinPoint {
+  step_index: number;
+  label: string;
+  lights_on: boolean;
+  actual_vwc: number | null;
+  actual_ec: number | null;
+  sim_vwc: number;
+  sim_ec: number;
+  sim_phase: Phase;
+  sim_shot_l: number;
+}
+
+export interface TwinSummary {
+  sim_shots: number;
+  sim_daily_vol_l: number;
+  sim_ml_per_plant: number;
+  sim_overnight_dryback_pct: number;
+  sim_end_vwc: number;
+  sim_end_ec: number;
+  hit_daily_cap: boolean;
+  hit_rescue_floor: boolean;
+  triggered_ec_flush: boolean;
+  warnings: string[];
+}
+
+export interface TwinResult {
+  points: TwinPoint[];
+  baseline: TwinSummary;
+  proposed: TwinSummary;
+}
+
+export type RadarSeverity = "healthy" | "watch" | "critical";
+
+export interface RadarFinding {
+  kind: string;
+  severity: RadarSeverity;
+  title: string;
+  detail: string;
+}
+
+export interface MassBalanceEstimate {
+  estimated_runoff_pct: number;
+  salt_in_g_est: number;
+  salt_out_g_est: number;
+  net_salt_balance_g: number;
+  status: "stacking" | "balanced" | "leaching" | string;
+}
+
+export interface ZoneHealthRadar {
+  zone_id: number;
+  zone_name: string;
+  health_score: number;
+  status: RadarSeverity;
+  findings: RadarFinding[];
+  mass_balance: MassBalanceEstimate;
+}
+
+export interface CatchTestResult {
+  measured_ml: number;
+  duration_s: number;
+  actual_lph: number;
+  configured_lph: number;
+  variance_pct: number;
+  status: "ok" | "clogged" | "oversized" | string;
+  note: string;
+}
+
+export interface SpotCheckRecord {
+  id: string;
+  room_id: string;
+  zone_id: number;
+  zone_name: string;
+  at: string;
+  runoff_ph: number | null;
+  runoff_ec: number | null;
+  runoff_pct: number | null;
+  inline_ec_at_time: number | null;
+  drift_ec: number | null;
+  note: string;
 }
 
 export interface DrybackStats {
@@ -494,6 +577,8 @@ export interface ZoneDetailResponse {
   telemetry: TelemetrySample[];
   shots: ShotEvent[];
   gate_report: GateReport;
+  golden_run?: GrowRun | null;
+  radar?: ZoneHealthRadar | null;
 }
 
 export interface AppSettings {

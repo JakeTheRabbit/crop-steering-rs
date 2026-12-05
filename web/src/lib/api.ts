@@ -8,6 +8,7 @@ import type {
   AlertRecord,
   AlertRule,
   AppSettings,
+  CatchTestResult,
   ChangeLogEntry,
   DosingPump,
   ErrorCodeInfo,
@@ -18,12 +19,15 @@ import type {
   PlannedIntent,
   Room,
   ShotEvent,
+  SpotCheckRecord,
   SubstrateProfile,
   TimerProgram,
+  TwinResult,
   TwoPointCalibration,
   Zone,
   ZoneAnalyticsRow,
   ZoneDetailResponse,
+  ZoneHealthRadar,
   ZoneParams,
 } from "./types";
 
@@ -110,6 +114,65 @@ export const api = {
     req<{ room_id: string; zones: ZoneAnalyticsRow[] }>(
       `/api/rooms/${roomId}/analytics`,
       () => demoApi.roomAnalytics(roomId),
+    ),
+
+  roomRadar: (roomId: string) =>
+    req<{
+      room_id: string;
+      room_health_score: number;
+      zones: ZoneHealthRadar[];
+    }>(`/api/rooms/${roomId}/radar`, () => demoApi.roomRadar(roomId)),
+
+  simulateZone: (roomId: string, zoneId: number, proposed: ZoneParams) =>
+    req<{
+      room_id: string;
+      zone_id: number;
+      zone_name: string;
+      result: TwinResult;
+    }>(
+      `/api/rooms/${roomId}/zones/${zoneId}/simulate`,
+      () => demoApi.simulateZone(roomId, zoneId, proposed),
+      { method: "POST", body: JSON.stringify(proposed) },
+    ),
+
+  listSpotChecks: (roomId: string) =>
+    req<{ spot_checks: SpotCheckRecord[] }>(
+      `/api/rooms/${roomId}/spot-checks`,
+      () => demoApi.listSpotChecks(roomId),
+    ),
+
+  recordSpotCheck: (
+    roomId: string,
+    zoneId: number,
+    body: {
+      runoff_ph?: number | null;
+      runoff_ec?: number | null;
+      runoff_pct?: number | null;
+      note?: string;
+    },
+  ) =>
+    req<{ spot_check: SpotCheckRecord }>(
+      `/api/rooms/${roomId}/zones/${zoneId}/spot-checks`,
+      () => demoApi.recordSpotCheck(roomId, zoneId, body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  runCatchTest: (
+    roomId: string,
+    zoneId: number,
+    body: { measured_ml: number; duration_s: number; apply_to_zone?: boolean },
+  ) =>
+    req<{ result: CatchTestResult; applied: boolean; zone: Zone }>(
+      `/api/rooms/${roomId}/zones/${zoneId}/catch-test`,
+      () => demoApi.runCatchTest(roomId, zoneId, body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  setGoldenRun: (runId: string) =>
+    req<{ run: GrowRun }>(
+      `/api/runs/${runId}/golden`,
+      () => demoApi.setGoldenRun(runId),
+      { method: "POST" },
     ),
 
   aiAdvise: (roomId: string) =>
