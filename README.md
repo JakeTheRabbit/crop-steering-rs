@@ -182,6 +182,16 @@
 
 ---
 
+### 15. Tap-Anywhere In-Situ Metric Inspectors · Multi-Timeline Graphs (`1h → 1m` + Custom) & Live Controls
+- **Every Metric & Sensor Card Is Tappable**: Tap any card on **Climate** (all 10 environmental sensors), **Dosing** (Reservoir Level, Feed EC, Feed pH, every Stock Pump), **Overview** (KPIs & Room Hero pills), or **Zone Detail** (VWC, Pore EC, Water Today, Next Shot) to open a contextual slide-up bottom sheet (mobile) or analytical modal (desktop).
+- **Interactive Multi-Timeline Graph Picker**: Switch any metric instantly between **`1h` · `2h` · `8h` · `24h` · `48h` · `72h` · `1w` · `2w` · `1m` · `Custom` (From/To date & time + quick spans)** with live **Min / Avg / Max / % In Band** summary stats, visual **Optimal Range Band Gauge**, agronomic tooltips, **Expand / Compact** wide graph mode, and **in-situ controls** (safety bands, CS-901 cutoff, PID targets, dimmers, fan sliders, and 1-tap calibration/dosing shortcuts).
+
+| Mobile In-Situ Feed EC Inspector (`72h`) | Wide Climate Timeline Graph (`1w` · Expanded) |
+| :---: | :---: |
+| ![Mobile In-Situ Metric Inspector](docs/media/18-insitu-inspector.png) | ![Climate Timeline Graph](docs/media/19-climate-timeline-graph.png) |
+
+---
+
 ## Video Walkthroughs
 
 ### 1. Live Overview, Simulator Step, Room Advisor, 24h VWC/EC Chart & Theme Switch

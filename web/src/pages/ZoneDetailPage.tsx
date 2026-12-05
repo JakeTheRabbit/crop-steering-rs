@@ -23,9 +23,16 @@ import {
 } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
+import {
+  InspectorTrendChart,
+  MetricInspector,
+  RangeBandGraphic,
+  TAPPABLE_CARD_CLS,
+  TapHint,
+} from "@/components/ui/metric-inspector";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
-import type { ZoneDetailResponse } from "@/lib/types";
+import type { ZoneDetailResponse, ZoneParams } from "@/lib/types";
 import { fmtRelativeMin, fmtTime } from "@/lib/utils";
 
 interface ZoneDetailPageProps {
@@ -47,6 +54,29 @@ export function ZoneDetailPage({
   const [testSeconds, setTestSeconds] = React.useState(30);
   const [firing, setFiring] = React.useState(false);
   const [showGolden, setShowGolden] = React.useState(true);
+  const [kpiSheet, setKpiSheet] = React.useState<null | "vwc" | "ec" | "water" | "shot">(null);
+  const [paramDraft, setParamDraft] = React.useState<ZoneParams | null>(null);
+  const [savingParam, setSavingParam] = React.useState(false);
+
+  function openKpi(kind: "vwc" | "ec" | "water" | "shot") {
+    if (detail) setParamDraft(structuredClone(detail.zone.params));
+    setKpiSheet(kind);
+  }
+
+  async function saveInlineParams(label: string) {
+    if (!paramDraft) return;
+    setSavingParam(true);
+    try {
+      await api.patchZoneParams(roomId, zoneId, paramDraft);
+      onNotify(`Saved ${label} (reversible in Audit Log)`);
+      setKpiSheet(null);
+      load();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "Failed to save parameters");
+    } finally {
+      setSavingParam(false);
+    }
+  }
 
   const load = React.useCallback(async () => {
     try {
@@ -136,52 +166,88 @@ export function ZoneDetailPage({
         </Button>
       </div>
 
-      {/* KPI Row */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground">Moisture (VWC)</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">
+      {/* KPI Row (Every KPI card is tappable for visual band + in-situ editing!) */}
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => openKpi("vwc")}
+          onKeyDown={(e) => e.key === "Enter" && openKpi("vwc")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
+          <CardContent className="p-3.5 sm:p-4">
+            <p className="text-xs text-muted-foreground flex items-center justify-between">
+              <span>Moisture (VWC)</span>
+              <TapHint />
+            </p>
+            <p className="mt-1 text-xl sm:text-2xl font-semibold tabular-nums">
               {zone.live.vwc?.toFixed(1) ?? "—"}%
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
-              Peak {zone.live.peak_vwc.toFixed(1)}% · Dryback{" "}
+              Peak {zone.live.peak_vwc.toFixed(1)}% · DB{" "}
               {zone.live.dryback_pct.toFixed(1)}%
             </p>
           </CardContent>
         </Card>
-        <Card>
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground">Pore EC</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">
-              {zone.live.ec?.toFixed(2) ?? "—"} mS/cm
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => openKpi("ec")}
+          onKeyDown={(e) => e.key === "Enter" && openKpi("ec")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
+          <CardContent className="p-3.5 sm:p-4">
+            <p className="text-xs text-muted-foreground flex items-center justify-between">
+              <span>Pore EC</span>
+              <TapHint />
+            </p>
+            <p className="mt-1 text-xl sm:text-2xl font-semibold tabular-nums">
+              {zone.live.ec?.toFixed(2) ?? "—"} mS
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
               Target {zone.params.ec_target_p2.toFixed(1)} · Max{" "}
-              {zone.params.max_ec.toFixed(1)} mS/cm
+              {zone.params.max_ec.toFixed(1)}
             </p>
           </CardContent>
         </Card>
-        <Card>
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground">Water Today</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => openKpi("water")}
+          onKeyDown={(e) => e.key === "Enter" && openKpi("water")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
+          <CardContent className="p-3.5 sm:p-4">
+            <p className="text-xs text-muted-foreground flex items-center justify-between">
+              <span>Water Today</span>
+              <TapHint />
+            </p>
+            <p className="mt-1 text-xl sm:text-2xl font-semibold tabular-nums">
               {zone.live.daily_vol_l.toFixed(2)} L
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
-              {zone.live.shot_count_today} shots · Last{" "}
+              {zone.live.shot_count_today} shots ·{" "}
               {fmtRelativeMin(zone.live.minutes_since_shot)}
             </p>
           </CardContent>
         </Card>
-        <Card>
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground">Next Routine Shot</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => openKpi("shot")}
+          onKeyDown={(e) => e.key === "Enter" && openKpi("shot")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
+          <CardContent className="p-3.5 sm:p-4">
+            <p className="text-xs text-muted-foreground flex items-center justify-between">
+              <span>Next Routine Shot</span>
+              <TapHint />
+            </p>
+            <p className="mt-1 text-xl sm:text-2xl font-semibold tabular-nums">
               {zone.live.next_shot_l.toFixed(2)} L
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
-              {zone.live.next_shot_pct}% substrate · {zone.live.next_shot_s}s
+              {zone.live.next_shot_pct}% · {zone.live.next_shot_s}s
             </p>
           </CardContent>
         </Card>
@@ -478,6 +544,223 @@ export function ZoneDetailPage({
           </CardContent>
         </Card>
       </div>
+
+      {/* In-Situ Zone KPI Inspectors */}
+      {paramDraft && (
+        <>
+          <MetricInspector
+            open={kpiSheet === "vwc"}
+            onOpenChange={(o) => !o && setKpiSheet(null)}
+            title={`Moisture Steering Band · ${zone.name}`}
+            subtitle={`Phase ${zone.live.phase} · Peak ${zone.live.peak_vwc.toFixed(1)}% · Dryback ${zone.live.dryback_pct.toFixed(1)}%`}
+            liveValue={`${zone.live.vwc?.toFixed(1) ?? "—"}%`}
+            tooltip="P1 ramps substrate up to P1 Target, P2 holds VWC above Re-water Threshold, and P0 waits for Dryback Target before starting morning shots."
+            footer={
+              <Button size="sm" disabled={savingParam} onClick={() => saveInlineParams("VWC targets")}>
+                Save VWC Targets
+              </Button>
+            }
+          >
+            <RangeBandGraphic
+              value={zone.live.vwc}
+              domainMin={20}
+              domainMax={85}
+              bandMin={paramDraft.p2_threshold}
+              bandMax={paramDraft.p1_target}
+              target={paramDraft.p1_target}
+              unit="%"
+              lowLabel={`Re-water ${paramDraft.p2_threshold}%`}
+              highLabel={`P1 Target ${paramDraft.p1_target}%`}
+            />
+            <InspectorTrendChart
+              key={`vwc-${zone.id}`}
+              title="Moisture (VWC) History"
+              rawPoints={telemetry
+                .filter((t) => t.vwc !== null)
+                .map((t) => ({ ts: new Date(t.at).getTime(), value: t.vwc as number }))}
+              seriesSpec={{
+                current: zone.live.vwc ?? paramDraft.p1_target,
+                amplitude: Math.max(4, paramDraft.dryback_target * 0.55),
+                seedOffset: zone.id + 1.1,
+                minClamp: 20,
+                maxClamp: 85,
+                decimals: 1,
+                mode: "diurnal",
+              }}
+              unit="%"
+              color="#3b82f6"
+              bandMin={paramDraft.p2_threshold}
+              bandMax={paramDraft.p1_target}
+              target={paramDraft.p1_target}
+              domain={[20, 85]}
+            />
+            <div className="grid grid-cols-2 gap-3 pt-1 border-t">
+              <div className="space-y-1">
+                <Label className="text-xs">P1 Target (%)</Label>
+                <Input type="number" step={0.5} value={paramDraft.p1_target} onChange={(e) => setParamDraft({ ...paramDraft, p1_target: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">P2 Re-water (%)</Label>
+                <Input type="number" step={0.5} value={paramDraft.p2_threshold} onChange={(e) => setParamDraft({ ...paramDraft, p2_threshold: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">Dryback Target (%)</Label>
+                <Input type="number" step={1} value={paramDraft.dryback_target} onChange={(e) => setParamDraft({ ...paramDraft, dryback_target: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">Field Capacity (%)</Label>
+                <Input type="number" step={0.5} value={paramDraft.field_capacity} onChange={(e) => setParamDraft({ ...paramDraft, field_capacity: Number(e.target.value) })} />
+              </div>
+            </div>
+          </MetricInspector>
+
+          <MetricInspector
+            open={kpiSheet === "ec"}
+            onOpenChange={(o) => !o && setKpiSheet(null)}
+            title={`Pore EC Steering · ${zone.name}`}
+            subtitle={`Settled EC ${zone.live.ec_settled?.toFixed(2) ?? "—"} mS · Feed ${room.env.feed_ec?.toFixed(2) ?? "—"} mS`}
+            liveValue={`${zone.live.ec?.toFixed(2) ?? "—"} mS`}
+            tooltip="When Pore EC exceeds P2 Target by >20%, top-up shots automatically scale up to gently dilute salts without over-saturating roots."
+            footer={
+              <Button size="sm" disabled={savingParam} onClick={() => saveInlineParams("Pore EC targets")}>
+                Save EC Targets
+              </Button>
+            }
+          >
+            <RangeBandGraphic
+              value={zone.live.ec}
+              domainMin={0}
+              domainMax={Math.max(10, paramDraft.max_ec + 1)}
+              bandMin={Math.max(0.5, paramDraft.ec_target_p2 - 0.8)}
+              bandMax={paramDraft.ec_target_p2 + 0.8}
+              target={paramDraft.ec_target_p2}
+              unit=" mS"
+            />
+            <InspectorTrendChart
+              key={`ec-${zone.id}`}
+              title="Pore EC History (mS/cm)"
+              rawPoints={telemetry
+                .filter((t) => t.ec !== null)
+                .map((t) => ({ ts: new Date(t.at).getTime(), value: t.ec as number }))}
+              seriesSpec={{
+                current: zone.live.ec ?? paramDraft.ec_target_p2,
+                amplitude: 0.75,
+                seedOffset: zone.id + 4.2,
+                minClamp: 0.5,
+                maxClamp: Math.max(10, paramDraft.max_ec + 1),
+                decimals: 2,
+                mode: "diurnal",
+              }}
+              unit=" mS"
+              color="#f59e0b"
+              bandMin={Math.max(0.5, paramDraft.ec_target_p2 - 0.8)}
+              bandMax={paramDraft.ec_target_p2 + 0.8}
+              target={paramDraft.ec_target_p2}
+              domain={[0, Math.max(10, paramDraft.max_ec + 1)]}
+            />
+            <div className="grid grid-cols-2 gap-3 pt-1 border-t">
+              <div className="space-y-1">
+                <Label className="text-xs">P2 EC Target (mS/cm)</Label>
+                <Input type="number" step={0.2} value={paramDraft.ec_target_p2} onChange={(e) => setParamDraft({ ...paramDraft, ec_target_p2: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">Max Safety EC (mS/cm)</Label>
+                <Input type="number" step={0.2} value={paramDraft.max_ec} onChange={(e) => setParamDraft({ ...paramDraft, max_ec: Number(e.target.value) })} />
+              </div>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border p-2.5 text-xs">
+              <span>EC Stacking PID Steering</span>
+              <Switch checked={paramDraft.stacking_on} onCheckedChange={(v) => setParamDraft({ ...paramDraft, stacking_on: v })} />
+            </div>
+          </MetricInspector>
+
+          <MetricInspector
+            open={kpiSheet === "water"}
+            onOpenChange={(o) => !o && setKpiSheet(null)}
+            title={`Daily Water Budget · ${zone.name}`}
+            subtitle={`${Math.round((zone.live.daily_vol_l * 1000) / Math.max(1, zone.plant_count))} mL/plant across ${zone.plant_count} plants`}
+            liveValue={`${zone.live.daily_vol_l.toFixed(2)} L`}
+            tooltip="Max Daily Volume caps routine shots to prevent overwatering; Min Daily Floor paces guaranteed moisture across lights-on."
+            footer={
+              <Button size="sm" disabled={savingParam} onClick={() => saveInlineParams("daily volume budget")}>
+                Save Budget
+              </Button>
+            }
+          >
+            <RangeBandGraphic
+              value={zone.live.daily_vol_l}
+              domainMin={0}
+              domainMax={Math.max(30, paramDraft.max_daily_volume * 1.2)}
+              bandMin={paramDraft.min_daily_volume}
+              bandMax={paramDraft.max_daily_volume}
+              unit=" L"
+              lowLabel={`Min Floor ${paramDraft.min_daily_volume} L`}
+              highLabel={`Max Cap ${paramDraft.max_daily_volume} L`}
+            />
+            <div className="grid grid-cols-2 gap-3 pt-1 border-t">
+              <div className="space-y-1">
+                <Label className="text-xs">Min Daily Floor (L)</Label>
+                <Input type="number" step={0.5} value={paramDraft.min_daily_volume} onChange={(e) => setParamDraft({ ...paramDraft, min_daily_volume: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">Max Daily Cap (L)</Label>
+                <Input type="number" step={1} value={paramDraft.max_daily_volume} onChange={(e) => setParamDraft({ ...paramDraft, max_daily_volume: Number(e.target.value) })} />
+              </div>
+            </div>
+          </MetricInspector>
+
+          <MetricInspector
+            open={kpiSheet === "shot"}
+            onOpenChange={(o) => !o && setKpiSheet(null)}
+            title={`Routine Shot Sizing · ${zone.name}`}
+            subtitle={`${zone.plant_count} plants × ${zone.substrate_l_per_plant} L = ${(zone.plant_count * zone.substrate_l_per_plant).toFixed(0)} L total substrate`}
+            liveValue={`${zone.live.next_shot_l.toFixed(2)} L`}
+            tooltip="Shot duration is calculated from substrate volume × shot % divided by total dripper flow (capped by room max_shot_duration_s)."
+            footer={
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setKpiSheet(null);
+                    setTestDialogOpen(true);
+                  }}
+                >
+                  <Play className="h-3.5 w-3.5" /> Test Shot
+                </Button>
+                <Button size="sm" disabled={savingParam} onClick={() => saveInlineParams("shot size")}>
+                  Save Shot Size
+                </Button>
+              </>
+            }
+          >
+            <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
+              <div className="rounded-lg border p-2.5">
+                <span className="text-muted-foreground block">Per Plant</span>
+                <strong>{Math.round((zone.live.next_shot_l * 1000) / Math.max(1, zone.plant_count))} mL</strong>
+              </div>
+              <div className="rounded-lg border p-2.5">
+                <span className="text-muted-foreground block">Valve Time</span>
+                <strong>{zone.live.next_shot_s}s</strong>
+              </div>
+              <div className="rounded-lg border p-2.5">
+                <span className="text-muted-foreground block">Flow Rate</span>
+                <strong>{(zone.plant_count * zone.drippers_per_plant * zone.dripper_flow_lph).toFixed(1)} L/h</strong>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3 pt-1 border-t">
+              <div className="space-y-1">
+                <Label className="text-xs">P2 Shot Size (% substrate)</Label>
+                <Input type="number" step={0.2} value={paramDraft.p2_shot_size} onChange={(e) => setParamDraft({ ...paramDraft, p2_shot_size: Number(e.target.value) })} />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">P1 Initial Shot (%)</Label>
+                <Input type="number" step={0.2} value={paramDraft.p1_initial} onChange={(e) => setParamDraft({ ...paramDraft, p1_initial: Number(e.target.value) })} />
+              </div>
+            </div>
+          </MetricInspector>
+        </>
+      )}
 
       {/* Confirmed Test Shot Modal */}
       <Dialog

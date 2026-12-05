@@ -25,9 +25,17 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/input";
+import {
+  InspectorTrendChart,
+  MetricInspector,
+  RangeBandGraphic,
+  TAPPABLE_CARD_CLS,
+  TapHint,
+} from "@/components/ui/metric-inspector";
 import { Progress, TabsList } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { calcVpd } from "@/lib/athena-recipes";
 import type {
   ClimateControlConfig,
   HardwareMapping,
@@ -91,6 +99,7 @@ export function ClimatePage({
   );
   const [saving, setSaving] = React.useState(false);
   const [discovering, setDiscovering] = React.useState(false);
+  const [activeSensor, setActiveSensor] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     api
@@ -318,16 +327,26 @@ export function ClimatePage({
         </CardContent>
       </Card>
 
-      {/* 10 Environmental Sensor Cards (2-up mobile, 5-up desktop) */}
+      {/* 10 Environmental Sensor Cards (2-up mobile, 5-up desktop — every card tappable!) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
         {sensorCards.map((sc) => {
           const Icon = sc.icon;
           return (
-            <Card key={sc.label}>
+            <Card
+              key={sc.label}
+              role="button"
+              tabIndex={0}
+              onClick={() => setActiveSensor(sc.label)}
+              onKeyDown={(e) => e.key === "Enter" && setActiveSensor(sc.label)}
+              className={`group ${TAPPABLE_CARD_CLS}`}
+            >
               <CardContent className="p-3 sm:p-3.5 space-y-1">
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span className="truncate">{sc.label}</span>
-                  <Icon className={`h-3.5 w-3.5 shrink-0 ${sc.accent}`} />
+                  <div className="flex items-center gap-1 shrink-0">
+                    <Icon className={`h-3.5 w-3.5 ${sc.accent}`} />
+                    <TapHint />
+                  </div>
                 </div>
                 <p className="text-lg sm:text-xl font-semibold tabular-nums">
                   {sc.value}
@@ -806,6 +825,470 @@ export function ClimatePage({
           </CardContent>
         </Card>
       )}
+
+      {/* In-Situ Climate Sensor Inspector (tappable from all 10 sensor cards) */}
+      {(() => {
+        if (!activeSensor) return null;
+        const meta: Record<
+          string,
+          {
+            live: string;
+            unit: string;
+            value: number | null | undefined;
+            dMin: number;
+            dMax: number;
+            bMin: number;
+            bMax: number;
+            target?: number;
+            color: string;
+            amp: number;
+            seed: number;
+            decimals: number;
+            tip: string;
+          }
+        > = {
+          "Air Temp": {
+            live: env.air_temp_c != null ? `${env.air_temp_c.toFixed(1)}°C` : "—",
+            unit: "°C",
+            value: env.air_temp_c,
+            dMin: 15,
+            dMax: 35,
+            bMin: climateDraft.target_temp_c - climateDraft.temp_deadband_c,
+            bMax: climateDraft.target_temp_c + climateDraft.temp_deadband_c,
+            target: climateDraft.target_temp_c,
+            color: "#ef4444",
+            amp: 1.8,
+            seed: 1,
+            decimals: 1,
+            tip: "Athena runs 27–28°C with elevated CO₂ in Stretch/Bulk, stepping down to 21.5–23°C in Ripen to preserve monoterpenes.",
+          },
+          "Leaf Temp": {
+            live: env.leaf_temp_c != null ? `${env.leaf_temp_c.toFixed(1)}°C` : "—",
+            unit: "°C",
+            value: env.leaf_temp_c,
+            dMin: 15,
+            dMax: 34,
+            bMin: 21,
+            bMax: 27,
+            target: Number((climateDraft.target_temp_c + climateDraft.leaf_temp_offset_c).toFixed(1)),
+            color: "#10b981",
+            amp: 1.6,
+            seed: 2,
+            decimals: 1,
+            tip: "Healthy transpiring LED canopies run 1.0–2.0°C cooler than air temp. If leaf temp rises above air temp, suspect stomatal closure or root stress.",
+          },
+          "Root Zone Temp": {
+            live: env.root_temp_c != null ? `${env.root_temp_c.toFixed(1)}°C` : "—",
+            unit: "°C",
+            value: env.root_temp_c,
+            dMin: 14,
+            dMax: 28,
+            bMin: 19,
+            bMax: 22.5,
+            target: 21,
+            color: "#38bdf8",
+            amp: 0.9,
+            seed: 3,
+            decimals: 1,
+            tip: "19–22°C maximizes dissolved oxygen in Rockwool/Coco pore water while suppressing Pythium and root rot pathogens.",
+          },
+          "Humidity (RH)": {
+            live: env.humidity_pct != null ? `${env.humidity_pct.toFixed(1)}%` : "—",
+            unit: "%",
+            value: env.humidity_pct,
+            dMin: 30,
+            dMax: 85,
+            bMin: climateDraft.target_rh_pct - climateDraft.rh_deadband_pct,
+            bMax: climateDraft.target_rh_pct + climateDraft.rh_deadband_pct,
+            target: climateDraft.target_rh_pct,
+            color: "#06b6d4",
+            amp: 4.5,
+            seed: 4,
+            decimals: 1,
+            tip: `Current dew point is ${env.dew_point_c?.toFixed(1) ?? "—"}°C. Keep leaf temp at least 3°C above dew point during lights-off to prevent Botrytis condensation.`,
+          },
+          "Air VPD": {
+            live: env.vpd_kpa != null ? `${env.vpd_kpa.toFixed(2)} kPa` : "—",
+            unit: " kPa",
+            value: env.vpd_kpa,
+            dMin: 0.4,
+            dMax: 2.0,
+            bMin: 1.0,
+            bMax: 1.5,
+            target: climateDraft.target_vpd_kpa,
+            color: "#10b981",
+            amp: 0.18,
+            seed: 5,
+            decimals: 2,
+            tip: "Target 0.8–1.1 kPa in Veg, 1.2–1.5 kPa in Generative Stretch & Finish, and 1.0–1.3 kPa during peak Vegetative Bulk.",
+          },
+          "Leaf VPD": {
+            live: env.leaf_vpd_kpa != null ? `${env.leaf_vpd_kpa.toFixed(2)} kPa` : "—",
+            unit: " kPa",
+            value: env.leaf_vpd_kpa,
+            dMin: 0.3,
+            dMax: 1.8,
+            bMin: 0.85,
+            bMax: 1.35,
+            target: 1.05,
+            color: "#14b8a6",
+            amp: 0.16,
+            seed: 6,
+            decimals: 2,
+            tip: "Leaf VPD uses SVP(T_leaf) − AVP(T_air, RH), measuring the true vapor pressure gradient pulling water through plant stomata.",
+          },
+          "CO₂ Level": {
+            live: env.co2_ppm != null ? `${Math.round(env.co2_ppm)} ppm` : "—",
+            unit: " ppm",
+            value: env.co2_ppm,
+            dMin: 350,
+            dMax: 1850,
+            bMin: Math.max(400, climateDraft.target_co2_ppm - climateDraft.co2_deadband_ppm),
+            bMax: climateDraft.target_co2_ppm + climateDraft.co2_deadband_ppm,
+            target: climateDraft.target_co2_ppm,
+            color: "#6366f1",
+            amp: 140,
+            seed: 7,
+            decimals: 0,
+            tip: "CO₂ enrichment (1200–1450 ppm) unlocks high-PPFD photosynthesis (950–1150 µmol). Safety interlocks lock the solenoid OFF during dark hours and exhaust purges.",
+          },
+          "Canopy PPFD": {
+            live: env.ppfd_umol != null ? `${Math.round(env.ppfd_umol)} µmol` : "—",
+            unit: " µmol",
+            value: env.ppfd_umol,
+            dMin: 0,
+            dMax: climateDraft.max_fixture_ppfd,
+            bMin: Math.max(0, climateDraft.target_ppfd - 100),
+            bMax: Math.min(climateDraft.max_fixture_ppfd, climateDraft.target_ppfd + 100),
+            target: climateDraft.target_ppfd,
+            color: "#f59e0b",
+            amp: 120,
+            seed: 8,
+            decimals: 0,
+            tip: "High-temp thermal dimming automatically pulls fixture output to ≤60% if air temp crosses your thermal dim threshold.",
+          },
+          "Daily Light (DLI)": {
+            live: env.dli_mol != null ? `${env.dli_mol.toFixed(1)} mol` : "—",
+            unit: " mol",
+            value: env.dli_mol,
+            dMin: 0,
+            dMax: 60,
+            bMin: 35,
+            bMax: 48,
+            target: 43,
+            color: "#eab308",
+            amp: 3.5,
+            seed: 9,
+            decimals: 1,
+            tip: "DLI (mol/m²/day) = PPFD × photoperiod hours × 0.0036. Peak flower targets 40–48 mol/m²/d with supplemented CO₂.",
+          },
+          "Air Velocity": {
+            live: env.air_velocity_ms != null ? `${env.air_velocity_ms.toFixed(2)} m/s` : "—",
+            unit: " m/s",
+            value: env.air_velocity_ms,
+            dMin: 0,
+            dMax: 1.5,
+            bMin: 0.35,
+            bMax: 0.85,
+            target: climateDraft.target_air_velocity_ms,
+            color: "#38bdf8",
+            amp: 0.08,
+            seed: 10,
+            decimals: 2,
+            tip: "0.4–0.8 m/s across the canopy breaks the leaf boundary layer for CO₂ exchange and eliminates humid microclimates without causing wind burn.",
+          },
+        };
+        const m = meta[activeSensor];
+        if (!m) return null;
+
+        return (
+          <MetricInspector
+            open={true}
+            onOpenChange={(o) => !o && setActiveSensor(null)}
+            title={`${activeSensor} · ${room.name}`}
+            subtitle="Interactive timeline graph (1h → 1m + custom), optimal band & in-situ controls"
+            liveValue={m.live}
+            tooltip={m.tip}
+            footer={
+              <Button size="sm" disabled={saving} onClick={() => saveClimate()}>
+                <Save className="h-3.5 w-3.5" /> Save Targets
+              </Button>
+            }
+          >
+            <RangeBandGraphic
+              value={m.value}
+              domainMin={m.dMin}
+              domainMax={m.dMax}
+              bandMin={m.bMin}
+              bandMax={m.bMax}
+              target={m.target}
+              unit={m.unit}
+            />
+            <InspectorTrendChart
+              key={activeSensor}
+              title={`${activeSensor} History`}
+              seriesSpec={{
+                current: m.value ?? m.target ?? 0,
+                amplitude: m.amp,
+                seedOffset: m.seed,
+                minClamp: m.dMin,
+                maxClamp: m.dMax,
+                decimals: m.decimals,
+                mode: activeSensor === "Canopy PPFD" ? "ppfd" : "diurnal",
+                lightsOnHour: room.lights_on_hour,
+                lightsOffHour: room.lights_off_hour,
+              }}
+              unit={m.unit}
+              color={m.color}
+              bandMin={m.bMin}
+              bandMax={m.bMax}
+              target={m.target}
+              domain={[m.dMin, m.dMax]}
+            />
+
+            {/* Contextual In-Situ Configuration Controls */}
+            <div className="space-y-3 pt-2 border-t text-xs">
+              {(activeSensor === "Air Temp" || activeSensor === "Air VPD" || activeSensor === "Leaf VPD") && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Target Air Temp (°C)</Label>
+                    <Input
+                      type="number"
+                      step={0.2}
+                      value={climateDraft.target_temp_c}
+                      onChange={(e) => {
+                        const t = Number(e.target.value);
+                        setClimateDraft({
+                          ...climateDraft,
+                          target_temp_c: t,
+                          target_vpd_kpa: calcVpd(t, climateDraft.target_rh_pct),
+                        });
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Target RH (%) → VPD {calcVpd(climateDraft.target_temp_c, climateDraft.target_rh_pct)} kPa</Label>
+                    <Input
+                      type="number"
+                      step={1}
+                      value={climateDraft.target_rh_pct}
+                      onChange={(e) => {
+                        const rh = Number(e.target.value);
+                        setClimateDraft({
+                          ...climateDraft,
+                          target_rh_pct: rh,
+                          target_vpd_kpa: calcVpd(climateDraft.target_temp_c, rh),
+                        });
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeSensor === "Air Temp" && (
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(["cool", "heat", "fan_only", "off"] as const).map((mode) => (
+                    <Button
+                      key={mode}
+                      size="sm"
+                      variant={env.ac_mode === mode ? "default" : "outline"}
+                      className="text-xs capitalize"
+                      onClick={() => sendCmd({ ac_mode: mode, ac_setpoint_c: climateDraft.target_temp_c }, `AC → ${mode}`)}
+                    >
+                      {mode.replace("_", " ")}
+                    </Button>
+                  ))}
+                </div>
+              )}
+
+              {activeSensor === "Leaf Temp" && (
+                <div className="space-y-1">
+                  <Label className="text-[11px]">Fallback Leaf-to-Air Offset (°C when IR unmapped)</Label>
+                  <Input
+                    type="number"
+                    step={0.1}
+                    value={climateDraft.leaf_temp_offset_c}
+                    onChange={(e) =>
+                      setClimateDraft({ ...climateDraft, leaf_temp_offset_c: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              )}
+
+              {activeSensor === "Humidity (RH)" && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Target RH (%)</Label>
+                      <Input
+                        type="number"
+                        step={1}
+                        value={climateDraft.target_rh_pct}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, target_rh_pct: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">RH Deadband (±%)</Label>
+                      <Input
+                        type="number"
+                        step={0.5}
+                        value={climateDraft.rh_deadband_pct}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, rh_deadband_pct: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant={env.dehu_1_on ? "default" : "outline"}
+                      onClick={() => sendCmd({ dehu_1_on: !env.dehu_1_on }, `Dehu 1 ${!env.dehu_1_on ? "ON" : "OFF"}`)}
+                    >
+                      Dehu 1: {env.dehu_1_on ? "ON" : "OFF"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={env.dehu_2_on ? "default" : "outline"}
+                      onClick={() => sendCmd({ dehu_2_on: !env.dehu_2_on }, `Dehu 2 ${!env.dehu_2_on ? "ON" : "OFF"}`)}
+                    >
+                      Dehu 2: {env.dehu_2_on ? "ON" : "OFF"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={env.humidifier_on ? "default" : "outline"}
+                      onClick={() => sendCmd({ humidifier_on: !env.humidifier_on }, `Humidifier ${!env.humidifier_on ? "ON" : "OFF"}`)}
+                    >
+                      Humidifier: {env.humidifier_on ? "ON" : "OFF"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {activeSensor === "CO₂ Level" && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Target CO₂ (ppm)</Label>
+                      <Input
+                        type="number"
+                        step={50}
+                        value={climateDraft.target_co2_ppm}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, target_co2_ppm: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Hard Safety Ceiling (ppm)</Label>
+                      <Input
+                        type="number"
+                        step={50}
+                        value={climateDraft.max_co2_safety_ppm}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, max_co2_safety_ppm: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg border p-2.5">
+                    <span>Manual CO₂ Solenoid</span>
+                    <Switch
+                      checked={Boolean(env.co2_injecting)}
+                      onCheckedChange={(v) => sendCmd({ co2_injecting: v }, `CO₂ solenoid ${v ? "ON" : "OFF"}`)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(activeSensor === "Canopy PPFD" || activeSensor === "Daily Light (DLI)") && (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span>Live Canopy LED Dimmer</span>
+                      <strong>{env.light_dimmer_pct ?? 0}%</strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={env.light_dimmer_pct ?? 0}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        sendCmd({ lights_on: v > 0, light_dimmer_pct: v }, `LED Dimmer → ${v}%`);
+                      }}
+                      className="w-full accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Target PPFD (µmol)</Label>
+                      <Input
+                        type="number"
+                        step={25}
+                        value={climateDraft.target_ppfd}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, target_ppfd: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Thermal Dim Temp (°C)</Label>
+                      <Input
+                        type="number"
+                        step={0.5}
+                        value={climateDraft.high_temp_dim_c}
+                        onChange={(e) =>
+                          setClimateDraft({ ...climateDraft, high_temp_dim_c: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeSensor === "Air Velocity" && (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span>Live Canopy Circulation Fans</span>
+                      <strong>{env.circ_fan_pct ?? 0}%</strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={env.circ_fan_pct ?? 0}
+                      onChange={(e) =>
+                        sendCmd({ circ_fan_pct: Number(e.target.value) }, `Canopy fans → ${e.target.value}%`)
+                      }
+                      className="w-full accent-primary cursor-pointer"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Target Air Velocity (m/s)</Label>
+                    <Input
+                      type="number"
+                      step={0.05}
+                      value={climateDraft.target_air_velocity_ms}
+                      onChange={(e) =>
+                        setClimateDraft({
+                          ...climateDraft,
+                          target_air_velocity_ms: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </MetricInspector>
+        );
+      })()}
     </div>
   );
 }

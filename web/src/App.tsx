@@ -509,6 +509,11 @@ export function App() {
               onSelectZone={(roomId, zoneId) =>
                 setActiveZone({ roomId, zoneId })
               }
+              onNavigate={(nextPage, roomId) => {
+                if (roomId) setSelectedRoomId(roomId);
+                setActiveZone(null);
+                setPage(nextPage);
+              }}
               onRefresh={refresh}
               onNotify={notify}
             />

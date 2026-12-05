@@ -25,6 +25,11 @@ import {
 } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
+import {
+  MetricInspector,
+  TAPPABLE_CARD_CLS,
+  TapHint,
+} from "@/components/ui/metric-inspector";
 import { Progress } from "@/components/ui/progress";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
@@ -55,6 +60,7 @@ interface OverviewPageProps {
   overview: OverviewResponse;
   selectedRoomId: string | "all";
   onSelectZone: (roomId: string, zoneId: number) => void;
+  onNavigate?: (page: "climate" | "dosing" | "alerts" | "recipes", roomId?: string) => void;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -63,9 +69,13 @@ export function OverviewPage({
   overview,
   selectedRoomId,
   onSelectZone,
+  onNavigate,
   onRefresh,
   onNotify,
 }: OverviewPageProps) {
+  const [kpiInspector, setKpiInspector] = React.useState<
+    null | "safety" | "rooms" | "water" | "alerts"
+  >(null);
   const [quickZone, setQuickZone] = React.useState<{
     roomId: string;
     zone: Zone;
@@ -120,13 +130,19 @@ export function OverviewPage({
 
   return (
     <div className="space-y-6">
-      {/* System Summary Strip (2x2 on mobile, 4-up on desktop) */}
+      {/* System Summary Strip (2x2 on mobile, 4-up on desktop — every KPI card tappable!) */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
-        <Card>
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => setKpiInspector("safety")}
+          onKeyDown={(e) => e.key === "Enter" && setKpiInspector("safety")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
           <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
-                System Safety
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate flex items-center gap-1">
+                System Safety <TapHint />
               </p>
               <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold capitalize">
                 {overview.safety.status}
@@ -151,11 +167,17 @@ export function OverviewPage({
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => setKpiInspector("rooms")}
+          onKeyDown={(e) => e.key === "Enter" && setKpiInspector("rooms")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
           <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
-                Rooms & Zones
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate flex items-center gap-1">
+                Rooms & Zones <TapHint />
               </p>
               <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
                 {overview.rooms.length} ·{" "}
@@ -170,11 +192,17 @@ export function OverviewPage({
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => setKpiInspector("water")}
+          onKeyDown={(e) => e.key === "Enter" && setKpiInspector("water")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
           <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
-                Water Today
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate flex items-center gap-1">
+                Water Today <TapHint />
               </p>
               <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
                 {overview.rooms
@@ -194,11 +222,17 @@ export function OverviewPage({
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          role="button"
+          tabIndex={0}
+          onClick={() => setKpiInspector("alerts")}
+          onKeyDown={(e) => e.key === "Enter" && setKpiInspector("alerts")}
+          className={`group ${TAPPABLE_CARD_CLS}`}
+        >
           <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate">
-                Open Alerts
+              <p className="text-[11px] sm:text-xs font-medium text-muted-foreground truncate flex items-center gap-1">
+                Open Alerts <TapHint />
               </p>
               <p className="mt-0.5 sm:mt-1 text-lg sm:text-xl font-semibold tabular-nums">
                 {overview.active_alerts.length}
@@ -293,19 +327,29 @@ export function OverviewPage({
                     </div>
                   </div>
 
-                  {/* Live Environment & Tank Pills + Read-Only Advisor Button */}
-                  <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground tabular-nums">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Thermometer className="h-3.5 w-3.5" />
+                  {/* Tappable Live Environment & Tank Pills + Read-Only Advisor Button */}
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.("climate", room.id)}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 hover:border-primary/50 hover:bg-accent/50 transition-colors cursor-pointer"
+                      title="Open Climate & Environmental Control"
+                    >
+                      <Thermometer className="h-3.5 w-3.5 text-red-400" />
                       <strong className="text-foreground">
                         {room.env.air_temp_c?.toFixed(1) ?? "—"}°C
                       </strong>
-                      · {room.env.humidity_pct?.toFixed(0) ?? "—"}% RH · VPD{" "}
+                      · {room.env.humidity_pct?.toFixed(0) ?? "—"}% · VPD{" "}
                       <strong className="text-foreground">
                         {room.env.vpd_kpa?.toFixed(2) ?? "—"}
                       </strong>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.("dosing", room.id)}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 hover:border-primary/50 hover:bg-accent/50 transition-colors cursor-pointer"
+                      title="Open Dosing & Feed Tank"
+                    >
                       <Waves className="h-3.5 w-3.5 text-sky-500" />
                       Feed{" "}
                       <strong className="text-foreground">
@@ -315,22 +359,32 @@ export function OverviewPage({
                       <strong className="text-foreground">
                         {room.env.feed_ph?.toFixed(2) ?? "—"}
                       </strong>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.("dosing", room.id)}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 hover:border-primary/50 hover:bg-accent/50 transition-colors cursor-pointer"
+                      title="Inspect Reservoir Level & Cutoff"
+                    >
                       <Gauge className="h-3.5 w-3.5" />
                       Tank{" "}
                       <strong className="text-foreground">
                         {room.env.tank_level_pct?.toFixed(0) ?? "—"}%
                       </strong>{" "}
                       ({room.env.tank_litres?.toFixed(0) ?? "—"} L)
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKpiInspector("water")}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 hover:border-primary/50 hover:bg-accent/50 transition-colors cursor-pointer"
+                      title="View Water Distribution Breakdown"
+                    >
                       <Droplets className="h-3.5 w-3.5 text-sky-500" />
                       Today{" "}
                       <strong className="text-foreground">
                         {roomWater.toFixed(1)} L
                       </strong>
-                    </span>
+                    </button>
                     <Button
                       variant="outline"
                       size="sm"
@@ -740,6 +794,215 @@ export function OverviewPage({
           </div>
         )}
       </Sheet>
+
+      {/* In-Situ Facility KPI Inspectors (Safety, Rooms, Water Today, Open Alerts) */}
+      <MetricInspector
+        open={kpiInspector === "safety"}
+        onOpenChange={(o) => !o && setKpiInspector(null)}
+        title="System Safety Breakdown"
+        subtitle="Tap any zone to jump straight to its 24h curve and 11-check guard chain"
+        liveValue={overview.safety.status.toUpperCase()}
+        badge={{
+          label: `${overview.safety.safe_count} safe · ${overview.safety.warning_count} warn`,
+          variant: overview.safety.status === "safe" ? "success" : "warning",
+        }}
+      >
+        <div className="space-y-2">
+          {overview.rooms.flatMap((b) =>
+            b.zones.map((z) => (
+              <button
+                key={`${b.room.id}-${z.id}`}
+                type="button"
+                onClick={() => {
+                  setKpiInspector(null);
+                  onSelectZone(b.room.id, z.id);
+                }}
+                className="flex w-full items-center justify-between rounded-lg border p-3 text-left text-xs hover:bg-accent/50 transition-colors cursor-pointer"
+              >
+                <div>
+                  <p className="font-semibold text-sm">{z.name}</p>
+                  <p className="text-muted-foreground tabular-nums">
+                    {b.room.name} · {z.live.phase} · VWC {z.live.vwc?.toFixed(1) ?? "—"}% · EC {z.live.ec?.toFixed(2) ?? "—"} mS
+                  </p>
+                </div>
+                <Badge
+                  variant={
+                    z.live.safety === "safe"
+                      ? "success"
+                      : z.live.safety.startsWith("approaching")
+                        ? "warning"
+                        : "destructive"
+                  }
+                >
+                  {z.live.safety.replace(/_/g, " ")}
+                </Badge>
+              </button>
+            )),
+          )}
+        </div>
+      </MetricInspector>
+
+      <MetricInspector
+        open={kpiInspector === "rooms"}
+        onOpenChange={(o) => !o && setKpiInspector(null)}
+        title="Rooms & Quick Navigation"
+        subtitle="Jump straight into Climate, Recipes, or Dosing for any room"
+        liveValue={`${overview.rooms.length} Rooms`}
+      >
+        <div className="space-y-2.5">
+          {overview.rooms.map((b) => (
+            <div key={b.room.id} className="rounded-lg border p-3 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="font-semibold text-sm">{b.room.name}</p>
+                  <p className="text-muted-foreground">
+                    {b.room.grow_stage} · Day {b.room.grow_day}/{b.room.grow_total_days} · {b.zones.length} zones
+                  </p>
+                </div>
+                <Badge variant={b.room.watering_enabled ? "success" : "destructive"}>
+                  {b.room.watering_enabled ? "Watering ON" : "Paused"}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    setKpiInspector(null);
+                    onNavigate?.("climate", b.room.id);
+                  }}
+                >
+                  Climate & Env
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    setKpiInspector(null);
+                    onNavigate?.("recipes", b.room.id);
+                  }}
+                >
+                  Strain Recipes
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    setKpiInspector(null);
+                    onNavigate?.("dosing", b.room.id);
+                  }}
+                >
+                  Tank & Dosing
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </MetricInspector>
+
+      <MetricInspector
+        open={kpiInspector === "water"}
+        onOpenChange={(o) => !o && setKpiInspector(null)}
+        title="Water Delivered Today"
+        subtitle="Per-zone daily delivery vs max budget (tap a zone to inspect)"
+        liveValue={`${overview.rooms
+          .flatMap((r) => r.zones)
+          .reduce((sum, z) => sum + z.live.daily_vol_l, 0)
+          .toFixed(1)} L`}
+      >
+        <div className="space-y-3 tabular-nums">
+          {overview.rooms.flatMap((b) =>
+            b.zones.map((z) => {
+              const pct = Math.min(
+                100,
+                Math.round((z.live.daily_vol_l / Math.max(1, z.params.max_daily_volume)) * 100),
+              );
+              const mlPlant = Math.round(
+                (z.live.daily_vol_l * 1000) / Math.max(1, z.plant_count),
+              );
+              return (
+                <button
+                  key={`${b.room.id}-${z.id}`}
+                  type="button"
+                  onClick={() => {
+                    setKpiInspector(null);
+                    onSelectZone(b.room.id, z.id);
+                  }}
+                  className="w-full text-left space-y-1.5 rounded-lg border p-3 hover:bg-accent/40 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">{z.name}</span>
+                    <span>
+                      <strong>{z.live.daily_vol_l.toFixed(1)} L</strong> / {z.params.max_daily_volume} L · {mlPlant} mL/plant
+                    </span>
+                  </div>
+                  <Progress value={pct} />
+                  <p className="text-[11px] text-muted-foreground">
+                    {b.room.name} · {z.live.shot_count_today} shots today ({pct}% of cap)
+                  </p>
+                </button>
+              );
+            }),
+          )}
+        </div>
+      </MetricInspector>
+
+      <MetricInspector
+        open={kpiInspector === "alerts"}
+        onOpenChange={(o) => !o && setKpiInspector(null)}
+        title="Active Alerts Quick Triage"
+        subtitle="Dismiss resolved alerts in-situ or open the full CS-xxx catalog"
+        liveValue={String(overview.active_alerts.length)}
+        footer={
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setKpiInspector(null);
+              onNavigate?.("alerts");
+            }}
+          >
+            Open Alerts & Rules
+          </Button>
+        }
+      >
+        {overview.active_alerts.length === 0 ? (
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            All systems clear — zero active alerts.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {overview.active_alerts.map((a) => (
+              <div key={a.id} className="rounded-lg border p-3 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Badge variant={a.severity === "critical" ? "destructive" : "warning"}>
+                      {a.code}
+                    </Badge>
+                    <span className="font-semibold">{a.title}</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 text-xs"
+                    onClick={async () => {
+                      await api.dismissAlert(a.id);
+                      onNotify(`Dismissed ${a.code}`);
+                      onRefresh();
+                    }}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+                <p className="text-muted-foreground">{a.message}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </MetricInspector>
     </div>
   );
 }
