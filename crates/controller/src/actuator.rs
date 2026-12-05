@@ -1,16 +1,96 @@
 use anyhow::{Result, bail};
-use crop_steering_engine::{AlertSeverity, FlowVerdict, reconcile_flow};
+use chrono::{Duration as ChronoDuration, Utc};
+use crop_steering_engine::{AlertSeverity, FlowVerdict, reconcile_flow, to_litres};
 use crop_steering_ha::HardwareBackend;
 use crop_steering_store::Store;
-use crop_steering_store::models::{Room, ShotEvent, Zone};
+use crop_steering_store::models::{ActiveShotRecord, Room, ShotEvent, Zone};
 use std::time::Duration;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
-/// Execute a staged, readback-verified shot:
-/// 1. Pump ON (prime) -> 2. Main line ON (lead) -> 3. Zone valve ON
-/// 4. Hold for duration (fast-forwarded in demo mode)
+/// Startup crash-recovery pass (CS-308 / CS-309):
+/// Checks persisted `active_shots` from any prior interrupted run. If a pump, main line,
+/// or valve is still ON (or unreadable), closes everything in reverse order, latches the
+/// room hardware fault, and raises CS-308 or CS-309.
+pub async fn recover_interrupted_shots(
+    store: &Store,
+    backend: &dyn HardwareBackend,
+) -> Result<usize> {
+    let dangling = store.list_active_shots()?;
+    if dangling.is_empty() {
+        return Ok(0);
+    }
+    let mut recovered = 0usize;
+    for rec in dangling {
+        let mut any_on = false;
+        let mut any_unknown = false;
+        for ent in [
+            Some(rec.valve_entity.as_str()),
+            rec.main_line_entity.as_deref(),
+            rec.pump_entity.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match backend.read_entity(ent).await {
+                Ok(Some(st)) => match st.is_on() {
+                    Some(true) => any_on = true,
+                    None => any_unknown = true,
+                    Some(false) => {}
+                },
+                _ => any_unknown = true,
+            }
+            let _ = backend.set_switch_with_readback(ent, false).await;
+        }
+
+        if let Ok(Some(mut room)) = store.get_room(&rec.room_id) {
+            if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
+                let _ = backend.set_input_text(helper, "").await;
+            }
+            if any_on {
+                let msg = format!(
+                    "Interrupted shot on zone {} left hardware ON after restart — forced OFF",
+                    rec.zone_id
+                );
+                room.hardware_fault_latch = Some(msg.clone());
+                room.watering_enabled = false;
+                let _ = store.upsert_room(&room);
+                let _ = store.raise_alert(
+                    "CS-308",
+                    AlertSeverity::Critical,
+                    Some(room.id.clone()),
+                    Some(rec.zone_id),
+                    "Interrupted shot, hardware on",
+                    msg,
+                );
+            } else if any_unknown {
+                let msg = format!(
+                    "Interrupted shot on zone {} had unreadable hardware state on restart",
+                    rec.zone_id
+                );
+                let _ = store.raise_alert(
+                    "CS-309",
+                    AlertSeverity::Warning,
+                    Some(room.id.clone()),
+                    Some(rec.zone_id),
+                    "Interrupted shot, state unknown",
+                    msg,
+                );
+            }
+        }
+        store.clear_active_shot(&rec.id)?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+/// Execute a staged, readback-verified shot with crash journal + external HA watchdog + flow reconciliation:
+/// 1. Persist ActiveShotRecord (CS-308/309) & read pre-shot flow meter
+/// 2. Pump ON (prime) -> Main line ON (lead) -> Zone valve ON
+/// 3. Write external HA watchdog helper (CS-617)
+/// 4. Hold for duration, monitoring kill switch / zone switch / manual override every 2s
 /// 5. Reverse close: Zone valve OFF -> Main line OFF -> Pump OFF
-/// Any readback failure latches the room's hardware fault flag (CS-301) and closes all switches.
+/// 6. Clear watchdog helper & active shot record; reconcile metered flow (CS-318)
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_shot(
     store: &Store,
@@ -28,9 +108,28 @@ pub async fn execute_shot(
         bail!("No valve entity mapped for zone {}", zone.id);
     };
 
+    let shot_id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let active_rec = ActiveShotRecord {
+        id: shot_id.clone(),
+        room_id: room.id.clone(),
+        zone_id: zone.id,
+        pump_entity: room.hardware.pump_entity.clone(),
+        main_line_entity: room.hardware.main_line_entity.clone(),
+        valve_entity: valve_entity.clone(),
+        started_at: now,
+        expected_end_at: now + ChronoDuration::seconds(duration_s as i64),
+        duration_s,
+    };
+    store.record_active_shot(&active_rec)?;
+
+    // Read pre-shot flow totalizer (if mapped)
+    let flow_before = read_flow_litres(backend, room.hardware.flow_meter_entity.as_deref()).await;
+
     let mut opened_pump = false;
     let mut opened_main = false;
     let mut opened_valve = false;
+    let mut aborted_early = false;
 
     // 1. Pump ON
     if let Some(pump) = room.hardware.pump_entity.as_deref() {
@@ -42,6 +141,7 @@ pub async fn execute_shot(
                 }
             }
             _ => {
+                let _ = store.clear_active_shot(&shot_id);
                 latch_fault(store, room, "CS-302", format!("Pump {pump} failed ON readback"))?;
                 bail!("Pump readback failed");
             }
@@ -59,7 +159,13 @@ pub async fn execute_shot(
             }
             _ => {
                 safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
-                latch_fault(store, room, "CS-303", format!("Main line {main_line} failed ON readback"))?;
+                let _ = store.clear_active_shot(&shot_id);
+                latch_fault(
+                    store,
+                    room,
+                    "CS-303",
+                    format!("Main line {main_line} failed ON readback"),
+                )?;
                 bail!("Main line readback failed");
             }
         }
@@ -71,37 +177,68 @@ pub async fn execute_shot(
             opened_valve = true;
             zone.live.valve_open = true;
             let _ = store.upsert_zone(zone);
+            // Notify external HA dead-man watchdog blueprint (CS-617)
+            if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
+                let payload = serde_json::json!({
+                    "room": room.id,
+                    "zone": zone.id,
+                    "valve": valve_entity,
+                    "duration_s": duration_s
+                })
+                .to_string();
+                let _ = backend.set_input_text(helper, &payload).await;
+            }
         }
         _ => {
             safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
-            latch_fault(store, room, "CS-304", format!("Valve {valve_entity} failed ON readback"))?;
+            let _ = store.clear_active_shot(&shot_id);
+            latch_fault(
+                store,
+                room,
+                "CS-304",
+                format!("Valve {valve_entity} failed ON readback"),
+            )?;
             bail!("Valve readback failed");
         }
     }
 
-    // 4. Wait for shot duration (cap to 250ms in demo mode so UI feels snappy)
+    // 4. Wait for shot duration (snappy in demo mode; live mid-shot kill/override check every 2s)
     if backend.is_demo() {
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
     } else {
         let mut remaining = duration_s;
         while remaining > 0 {
             let step = remaining.min(2);
             tokio::time::sleep(Duration::from_secs(step)).await;
             remaining -= step;
-            // Check mid-shot stop conditions
-            if let Ok(Some(fresh_room)) = store.get_room(&room.id)
-                && !is_test
-                && !fresh_room.watering_enabled
-            {
-                warn!(room = %room.id, zone = zone.id, "Shot aborted mid-run: kill switch turned off");
-                break;
+            if !is_test {
+                if let Ok(Some(fresh_room)) = store.get_room(&room.id)
+                    && !fresh_room.watering_enabled
+                {
+                    warn!(room = %room.id, zone = zone.id, "Shot aborted mid-run: kill switch OFF");
+                    aborted_early = true;
+                    break;
+                }
+                if let Ok(Some(fresh_zone)) = store.get_zone(&room.id, zone.id)
+                    && (!fresh_zone.enabled || fresh_zone.manual_override)
+                {
+                    warn!(room = %room.id, zone = zone.id, "Shot aborted mid-run: zone disabled or held");
+                    aborted_early = true;
+                    break;
+                }
             }
         }
     }
 
     // 5. Reverse close with readback
-    let close_ok = safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
+    let close_ok =
+        safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
     zone.live.valve_open = false;
+    if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
+        let _ = backend.set_input_text(helper, "").await;
+    }
+    store.clear_active_shot(&shot_id)?;
+
     if !close_ok {
         latch_fault(
             store,
@@ -111,7 +248,18 @@ pub async fn execute_shot(
         )?;
     }
 
-    // Update simulated/observed telemetry & flow reconciliation
+    if aborted_early {
+        let _ = store.raise_alert(
+            "CS-305",
+            AlertSeverity::Info,
+            Some(room.id.clone()),
+            Some(zone.id),
+            "Early shot stop",
+            format!("Zone {} shot stopped early due to switch/hold change", zone.id),
+        );
+    }
+
+    // 6. Flow reconciliation & physics/state update
     let vwc_before = zone.live.vwc;
     let (metered_l, flow_verdict) = if backend.is_demo() {
         let met = commanded_l * 0.99;
@@ -119,9 +267,16 @@ pub async fn execute_shot(
         if let Some(cur) = zone.live.vwc {
             let gain = (size_pct * 0.85).min(6.5);
             let next_vwc = (cur + gain).min(zone.params.field_capacity + 1.0);
-            zone.live.vwc = Some((next_vwc * 10.0).round() / 10.0);
-            if next_vwc > zone.live.peak_vwc {
-                zone.live.peak_vwc = (next_vwc * 10.0).round() / 10.0;
+            let rounded = (next_vwc * 10.0).round() / 10.0;
+            zone.live.vwc = Some(rounded);
+            if rounded > zone.live.peak_vwc {
+                zone.live.peak_vwc = rounded;
+            }
+            if zone.live.phase == crop_steering_engine::Phase::P1 {
+                zone.live.p1_wetup_readings.push(rounded);
+                if zone.live.p1_wetup_readings.len() > 24 {
+                    zone.live.p1_wetup_readings.remove(0);
+                }
             }
         }
         if let (Some(ec), Some(feed_ec)) = (zone.live.ec, room.env.feed_ec) {
@@ -138,19 +293,62 @@ pub async fn execute_shot(
         }
         (Some(met), rec.verdict)
     } else {
-        (None, FlowVerdict::Unmetered)
+        let flow_after =
+            read_flow_litres(backend, room.hardware.flow_meter_entity.as_deref()).await;
+        let metered = match (flow_before, flow_after) {
+            (Some(a), Some(b)) if b >= a => Some(b - a),
+            _ => None,
+        };
+        let rec = reconcile_flow(commanded_l, metered);
+        if rec.verdict == FlowVerdict::Low {
+            let _ = store.raise_alert(
+                "CS-318",
+                AlertSeverity::Warning,
+                Some(room.id.clone()),
+                Some(zone.id),
+                "Less water than expected",
+                format!(
+                    "Zone {} metered {:.2}L vs {:.2}L commanded ({:.0}%)",
+                    zone.id,
+                    metered.unwrap_or(0.0),
+                    commanded_l,
+                    rec.ratio.unwrap_or(0.0) * 100.0
+                ),
+            );
+        }
+        (metered, rec.verdict)
     };
 
     zone.live.daily_vol_l = ((zone.live.daily_vol_l + commanded_l) * 100.0).round() / 100.0;
     zone.live.shot_count_today += 1;
+    if kind == "p1ramp" || kind == "p1extra" {
+        zone.live.p1_shot_count += 1;
+        zone.live.p1_settled_before_shot = vwc_before;
+        if kind == "p1extra" {
+            zone.live.p1_extra_shots += 1;
+        }
+    }
+    if kind == "flushhighec" || kind == "p2rescue" || kind == "p2dilute" {
+        if zone.params.ec_flush_target > 0.0 {
+            zone.live.ec_flushing = true;
+        }
+    }
     zone.live.minutes_since_shot = 0.0;
-    zone.live.last_shot_at = Some(chrono::Utc::now());
+    zone.live.last_shot_at = Some(Utc::now());
+
+    let status = if aborted_early {
+        "aborted"
+    } else if is_test {
+        "test"
+    } else {
+        "completed"
+    };
 
     let mut ev = Store::new_shot_event(
         &room.id,
         zone,
         kind,
-        if is_test { "test" } else { "completed" },
+        status,
         reason,
         size_pct,
         duration_s,
@@ -177,6 +375,13 @@ pub async fn execute_shot(
     Ok(ev)
 }
 
+async fn read_flow_litres(backend: &dyn HardwareBackend, entity: Option<&str>) -> Option<f64> {
+    let ent = entity?;
+    let st = backend.read_entity(ent).await.ok()??;
+    let raw = st.as_f64()?;
+    to_litres(raw, st.unit_of_measurement.as_deref())
+}
+
 async fn safe_close(
     backend: &dyn HardwareBackend,
     room: &Room,
@@ -187,21 +392,30 @@ async fn safe_close(
 ) -> bool {
     let mut all_ok = true;
     if opened_valve
-        && !matches!(backend.set_switch_with_readback(valve_entity, false).await, Ok(true))
+        && !matches!(
+            backend.set_switch_with_readback(valve_entity, false).await,
+            Ok(true)
+        )
     {
         error!(entity = valve_entity, "Failed OFF readback on zone valve");
         all_ok = false;
     }
     if opened_main
         && let Some(main_line) = room.hardware.main_line_entity.as_deref()
-        && !matches!(backend.set_switch_with_readback(main_line, false).await, Ok(true))
+        && !matches!(
+            backend.set_switch_with_readback(main_line, false).await,
+            Ok(true)
+        )
     {
         error!(entity = main_line, "Failed OFF readback on main line");
         all_ok = false;
     }
     if opened_pump
         && let Some(pump) = room.hardware.pump_entity.as_deref()
-        && !matches!(backend.set_switch_with_readback(pump, false).await, Ok(true))
+        && !matches!(
+            backend.set_switch_with_readback(pump, false).await,
+            Ok(true)
+        )
     {
         error!(entity = pump, "Failed OFF readback on pump");
         all_ok = false;
@@ -213,7 +427,7 @@ fn latch_fault(store: &Store, room: &mut Room, code: &str, msg: String) -> Resul
     room.hardware_fault_latch = Some(msg.clone());
     room.watering_enabled = false;
     store.upsert_room(room)?;
-    store.raise_alert(
+    let _ = store.raise_alert(
         code,
         AlertSeverity::Critical,
         Some(room.id.clone()),
@@ -249,6 +463,9 @@ pub async fn stop_all_room(
     }
     if let Some(pump) = room.hardware.pump_entity.as_deref() {
         let _ = backend.set_switch_with_readback(pump, false).await;
+    }
+    if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
+        let _ = backend.set_input_text(helper, "").await;
     }
     store.upsert_room(&room)?;
     info!(room = %room_id, "STOP ALL executed: valves, mainline, and pump switched OFF");

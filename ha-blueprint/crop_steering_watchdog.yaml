@@ -1,0 +1,96 @@
+blueprint:
+  name: Crop Steering External Dead-Man Watchdog (CS-617)
+  description: >
+    Independent Home Assistant second guard for crop-steering-rs.
+    When crop-steering-rs opens a valve it writes the opened switch IDs and max
+    runtime to an input_text helper (e.g. input_text.f1_active_shot), and clears
+    it on close. If the Rust controller crashes, loses power, or drops network
+    mid-shot, Home Assistant independently waits for shot duration + 60 seconds
+    and turns OFF zone valve -> main line -> pump and raises a persistent CS-617 alert.
+  domain: automation
+  input:
+    watchdog_helper:
+      name: Active Shot Watchdog Helper
+      description: The input_text helper mapped as watchdog_helper_entity in Crop Steering Settings.
+      selector:
+        entity:
+          domain: input_text
+    pump_switch:
+      name: Irrigation Pump Switch (optional)
+      default: ""
+      selector:
+        entity:
+          domain:
+            - switch
+            - input_boolean
+    mainline_valve:
+      name: Main-Line Valve (optional)
+      default: ""
+      selector:
+        entity:
+          domain:
+            - switch
+            - valve
+            - input_boolean
+    zone_valves:
+      name: Zone Valves in this Room
+      selector:
+        entity:
+          multiple: true
+          domain:
+            - switch
+            - valve
+            - input_boolean
+    grace_seconds:
+      name: Grace Margin After Expected Shot End (seconds)
+      default: 60
+      selector:
+        number:
+          min: 15
+          max: 300
+          unit_of_measurement: s
+
+mode: restart
+trigger:
+  - platform: state
+    entity_id: !input watchdog_helper
+condition:
+  - condition: template
+    value_template: "{{ trigger.to_state.state not in ['', 'unknown', 'unavailable'] }}"
+variables:
+  payload: "{{ trigger.to_state.state | from_json({}) }}"
+  shot_seconds: "{{ (payload.get('duration_s', 300) | int) }}"
+  grace: !input grace_seconds
+  pump: !input pump_switch
+  mainline: !input mainline_valve
+  valves: !input zone_valves
+action:
+  - delay:
+      seconds: "{{ shot_seconds + (grace | int) }}"
+  - condition: template
+    value_template: "{{ states(trigger.entity_id) not in ['', 'unknown', 'unavailable'] }}"
+  - service: homeassistant.turn_off
+    target:
+      entity_id: !input zone_valves
+  - if:
+      - condition: template
+        value_template: "{{ mainline | length > 0 }}"
+    then:
+      - service: homeassistant.turn_off
+        target:
+          entity_id: !input mainline_valve
+  - if:
+      - condition: template
+        value_template: "{{ pump | length > 0 }}"
+    then:
+      - service: homeassistant.turn_off
+        target:
+          entity_id: !input pump_switch
+  - service: persistent_notification.create
+    data:
+      title: "Crop Steering Dead-Man Watchdog Triggered (CS-617)"
+      message: >
+        The controller did not close an active shot within {{ shot_seconds + (grace | int) }}s.
+        Home Assistant independently closed all mapped zone valves, main line, and pump.
+        Inspect your room and clear the watchdog helper before resuming.
+      notification_id: "crop_steering_cs617"

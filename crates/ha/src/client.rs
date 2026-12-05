@@ -65,6 +65,27 @@ impl HomeAssistantClient {
             bail!("unsupported switchable entity domain: {entity_id} (CS-313)")
         }
     }
+
+    async fn call_service(
+        &self,
+        domain: &str,
+        service: &str,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            bail!("HA service {domain}.{service} failed ({})", resp.status());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -100,18 +121,8 @@ impl HardwareBackend for HomeAssistantClient {
             (_, true) => "turn_on",
             (_, false) => "turn_off",
         };
-        let url = format!("{}/api/services/{}/{}", self.base_url, domain, service);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "entity_id": entity_id }))
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            bail!("HA service call failed ({}): {entity_id}", resp.status());
-        }
+        self.call_service(domain, service, serde_json::json!({ "entity_id": entity_id }))
+            .await?;
 
         // Readback verification with bounded retry
         for _ in 0..4 {
@@ -125,6 +136,40 @@ impl HardwareBackend for HomeAssistantClient {
         Ok(false)
     }
 
+    async fn set_number(&self, entity_id: &str, value: f64) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("number");
+        if !matches!(domain, "number" | "input_number") {
+            bail!("unsupported number entity: {entity_id}");
+        }
+        self.call_service(
+            domain,
+            "set_value",
+            serde_json::json!({ "entity_id": entity_id, "value": value }),
+        )
+        .await
+    }
+
+    async fn press_button(&self, entity_id: &str) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("button");
+        let service = match domain {
+            "button" | "input_button" => "press",
+            "script" => "turn_on",
+            _ => bail!("unsupported trigger entity: {entity_id}"),
+        };
+        self.call_service(domain, service, serde_json::json!({ "entity_id": entity_id }))
+            .await
+    }
+
+    async fn set_input_text(&self, entity_id: &str, value: &str) -> Result<()> {
+        let truncated: String = value.chars().take(255).collect();
+        self.call_service(
+            "input_text",
+            "set_value",
+            serde_json::json!({ "entity_id": entity_id, "value": truncated }),
+        )
+        .await
+    }
+
     async fn search_entities(
         &self,
         query: &str,
@@ -132,12 +177,7 @@ impl HardwareBackend for HomeAssistantClient {
         limit: usize,
     ) -> Result<Vec<EntityState>> {
         let url = format!("{}/api/states", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
+        let resp = self.http.get(&url).bearer_auth(&self.token).send().await?;
         if !resp.status().is_success() {
             bail!("HA states list failed ({})", resp.status());
         }
@@ -167,14 +207,23 @@ impl HardwareBackend for HomeAssistantClient {
         Ok(filtered)
     }
 
-    async fn notify(&self, title: &str, message: &str) -> Result<()> {
-        let url = format!("{}/api/services/persistent_notification/create", self.base_url);
+    async fn notify(&self, target: Option<&str>, title: &str, message: &str) -> Result<()> {
+        if let Some(tgt) = target.filter(|t| !t.trim().is_empty()) {
+            let service = tgt.strip_prefix("notify.").unwrap_or(tgt);
+            let _ = self
+                .call_service(
+                    "notify",
+                    service,
+                    serde_json::json!({ "title": title, "message": message }),
+                )
+                .await;
+        }
         let _ = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "title": title, "message": message }))
-            .send()
+            .call_service(
+                "persistent_notification",
+                "create",
+                serde_json::json!({ "title": title, "message": message }),
+            )
             .await;
         Ok(())
     }

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use crop_steering_engine::{
-    AlertSeverity, FlowVerdict, Phase, SafetyLabel, SteeringMode, SubstrateProfile, TimerProgram,
-    WaitingCondition, ZoneParams,
+    AlertSeverity, FlowVerdict, Phase, SafetyLabel, SetpointSuggestion, SteeringMode,
+    SubstrateProfile, TimerProgram, TwoPointCalibration, WaitingCondition, ZoneParams,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ pub enum IrrigationMode {
     Timer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HardwareMapping {
     pub pump_entity: Option<String>,
     pub main_line_entity: Option<String>,
@@ -25,25 +25,11 @@ pub struct HardwareMapping {
     pub lights_entity: Option<String>,
     pub air_temp_entity: Option<String>,
     pub humidity_entity: Option<String>,
+    #[serde(default)]
     pub external_hold_entities: Vec<String>,
-}
-
-impl Default for HardwareMapping {
-    fn default() -> Self {
-        Self {
-            pump_entity: None,
-            main_line_entity: None,
-            waste_valve_entity: None,
-            feed_ec_entity: None,
-            feed_ph_entity: None,
-            tank_level_entity: None,
-            flow_meter_entity: None,
-            lights_entity: None,
-            air_temp_entity: None,
-            humidity_entity: None,
-            external_hold_entities: Vec::new(),
-        }
-    }
+    /// Optional HA input_text entity for the external dead-man watchdog blueprint (CS-617).
+    #[serde(default)]
+    pub watchdog_helper_entity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +61,10 @@ impl Default for RoomEnvironment {
     }
 }
 
+fn default_step_max() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -90,6 +80,12 @@ pub struct Room {
     pub grow_total_days: u32,
     pub lights_on_hour: f64,
     pub lights_off_hour: f64,
+    #[serde(default)]
+    pub tz_offset_minutes: i32,
+    #[serde(default)]
+    pub last_reset_grow_day: Option<String>,
+    #[serde(default)]
+    pub prev_lights_on: Option<bool>,
     pub max_shot_duration_s: f64,
     pub pump_prime_s: f64,
     pub main_line_lead_s: f64,
@@ -100,6 +96,14 @@ pub struct Room {
     pub tank_min_pct: f64,
     pub max_concurrent_zones: usize,
     pub max_flow_lph: Option<f64>,
+    #[serde(default = "default_step_max")]
+    pub setpoint_max_step_per_day: f64,
+    #[serde(default)]
+    pub notify_targets: Vec<String>,
+    #[serde(default)]
+    pub feed_ph_cal: Option<TwoPointCalibration>,
+    #[serde(default)]
+    pub feed_ec_cal: Option<TwoPointCalibration>,
     pub hardware: HardwareMapping,
     pub env: RoomEnvironment,
     pub last_heartbeat: DateTime<Utc>,
@@ -113,6 +117,8 @@ pub struct ZoneProbeMapping {
     pub last_value: Option<f64>,
     pub healthy: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub recent_values: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +149,26 @@ pub struct ZoneLiveState {
     pub next_shot_l: f64,
     pub next_shot_s: u64,
     pub valve_open: bool,
+    #[serde(default)]
+    pub backed_up: bool,
+    #[serde(default)]
+    pub ec_flushing: bool,
+    #[serde(default)]
+    pub p1_flat_shots: u32,
+    #[serde(default)]
+    pub p1_settled_before_shot: Option<f64>,
+    #[serde(default)]
+    pub p1_wetup_readings: Vec<f64>,
+    #[serde(default)]
+    pub vwc_recent_window: Vec<f64>,
+    #[serde(default)]
+    pub ec_pid_integral: f64,
+    #[serde(default)]
+    pub ec_pid_prev_error: f64,
+    #[serde(default)]
+    pub ec_offset: f64,
+    #[serde(default)]
+    pub last_suggestion: Option<SetpointSuggestion>,
 }
 
 impl Default for ZoneLiveState {
@@ -174,6 +200,16 @@ impl Default for ZoneLiveState {
             next_shot_l: 1.6,
             next_shot_s: 60,
             valve_open: false,
+            backed_up: false,
+            ec_flushing: false,
+            p1_flat_shots: 0,
+            p1_settled_before_shot: None,
+            p1_wetup_readings: Vec::new(),
+            vwc_recent_window: Vec::new(),
+            ec_pid_integral: 0.0,
+            ec_pid_prev_error: 0.0,
+            ec_offset: 0.0,
+            last_suggestion: None,
         }
     }
 }
@@ -208,6 +244,20 @@ impl Zone {
             self.dripper_flow_lph,
         ) / 3600.0
     }
+}
+
+/// Persisted BEFORE opening any switch so a crash or power-loss can recover cleanly (CS-308/CS-309).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveShotRecord {
+    pub id: String,
+    pub room_id: String,
+    pub zone_id: u32,
+    pub pump_entity: Option<String>,
+    pub main_line_entity: Option<String>,
+    pub valve_entity: String,
+    pub started_at: DateTime<Utc>,
+    pub expected_end_at: DateTime<Utc>,
+    pub duration_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +306,37 @@ pub struct AlertRecord {
     pub active: bool,
     pub created_at: DateTime<Utc>,
     pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub room_id: Option<String>,
+    pub metric: String, // "vwc_low" | "ec_high" | "tank_low" | "ph_high" | "ph_low"
+    pub threshold: f64,
+    pub severity: AlertSeverity,
+    pub cooldown_min: u64,
+    pub notify_target: Option<String>,
+    pub last_fired_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrowRun {
+    pub id: String,
+    pub room_id: String,
+    pub name: String,
+    pub cultivar: String,
+    pub substrate: SubstrateProfile,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub total_days: u32,
+    pub avg_vwc: f64,
+    pub avg_ec: f64,
+    pub avg_dryback_pct: f64,
+    pub total_water_l: f64,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +392,16 @@ pub struct ChangeLogEntry {
     pub created_at: DateTime<Utc>,
 }
 
+fn default_ai_url() -> String {
+    "https://api.anthropic.com/v1/messages".into()
+}
+fn default_ai_model() -> String {
+    "claude-sonnet-4-20250514".into()
+}
+fn default_ai_budget() -> u32 {
+    25
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub demo_mode: bool,
@@ -318,6 +409,20 @@ pub struct AppSettings {
     pub ha_token_configured: bool,
     pub poll_interval_s: u64,
     pub unit_volume: String, // "L" | "mL/plant"
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub ai_enabled: bool,
+    #[serde(default = "default_ai_url")]
+    pub ai_api_url: String,
+    #[serde(default = "default_ai_model")]
+    pub ai_model: String,
+    #[serde(default = "default_ai_budget")]
+    pub ai_daily_budget_calls: u32,
+    #[serde(default)]
+    pub ai_calls_today: u32,
+    #[serde(default)]
+    pub ai_key_configured: bool,
 }
 
 impl Default for AppSettings {
@@ -328,6 +433,13 @@ impl Default for AppSettings {
             ha_token_configured: false,
             poll_interval_s: 15,
             unit_volume: "L".into(),
+            webhook_url: String::new(),
+            ai_enabled: false,
+            ai_api_url: default_ai_url(),
+            ai_model: default_ai_model(),
+            ai_daily_budget_calls: default_ai_budget(),
+            ai_calls_today: 0,
+            ai_key_configured: false,
         }
     }
 }

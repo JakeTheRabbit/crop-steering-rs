@@ -12,6 +12,27 @@ export type SafetyLabel =
   | "over_saturation"
   | "ec_limit_exceeded";
 
+export interface TwoPointCalibration {
+  low_reference: number;
+  low_measured: number;
+  high_reference: number;
+  high_measured: number;
+  slope: number;
+  offset: number;
+  valid: boolean;
+  note: string;
+}
+
+export interface SetpointSuggestion {
+  field_capacity: number;
+  p1_target: number;
+  p2_threshold: number;
+  confidence: number;
+  detected_vmax: number | null;
+  rationale: string;
+  changed: boolean;
+}
+
 export interface HardwareMapping {
   pump_entity: string | null;
   main_line_entity: string | null;
@@ -24,6 +45,7 @@ export interface HardwareMapping {
   air_temp_entity: string | null;
   humidity_entity: string | null;
   external_hold_entities: string[];
+  watchdog_helper_entity?: string | null;
 }
 
 export interface RoomEnvironment {
@@ -52,6 +74,7 @@ export interface Room {
   grow_total_days: number;
   lights_on_hour: number;
   lights_off_hour: number;
+  tz_offset_minutes?: number;
   max_shot_duration_s: number;
   pump_prime_s: number;
   main_line_lead_s: number;
@@ -62,6 +85,9 @@ export interface Room {
   tank_min_pct: number;
   max_concurrent_zones: number;
   max_flow_lph: number | null;
+  notify_targets?: string[];
+  feed_ph_cal?: TwoPointCalibration | null;
+  feed_ec_cal?: TwoPointCalibration | null;
   hardware: HardwareMapping;
   env: RoomEnvironment;
   last_heartbeat: string;
@@ -166,6 +192,8 @@ export interface ZoneLiveState {
   next_shot_l: number;
   next_shot_s: number;
   valve_open: boolean;
+  backed_up?: boolean;
+  last_suggestion?: SetpointSuggestion | null;
 }
 
 export interface Zone {
@@ -230,6 +258,19 @@ export interface AlertRecord {
   resolved_at: string | null;
 }
 
+export interface AlertRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  room_id: string | null;
+  metric: "vwc_low" | "ec_high" | "tank_low" | "ph_high" | "ph_low" | string;
+  threshold: number;
+  severity: AlertSeverity;
+  cooldown_min: number;
+  notify_target: string | null;
+  last_fired_at: string | null;
+}
+
 export interface ErrorCodeInfo {
   code: string;
   category: string;
@@ -237,6 +278,50 @@ export interface ErrorCodeInfo {
   severity: AlertSeverity;
   summary: string;
   action: string;
+}
+
+export interface GrowRun {
+  id: string;
+  room_id: string;
+  name: string;
+  cultivar: string;
+  substrate: SubstrateProfile;
+  started_at: string;
+  ended_at: string | null;
+  total_days: number;
+  avg_vwc: number;
+  avg_ec: number;
+  avg_dryback_pct: number;
+  total_water_l: number;
+  notes: string;
+}
+
+export interface DrybackStats {
+  avg_overnight_dryback_pct: number;
+  avg_daytime_dryback_rate_pph: number;
+  min_vwc: number;
+  max_vwc: number;
+  avg_ec: number | null;
+  sample_count: number;
+}
+
+export interface ZoneAnalyticsRow {
+  zone_id: number;
+  zone_name: string;
+  daily_vol_l: number;
+  ml_per_plant: number;
+  stats: DrybackStats;
+  suggestion: SetpointSuggestion | null;
+}
+
+export interface AiAdvisoryReport {
+  source: string;
+  room_id: string;
+  summary: string;
+  observations: string[];
+  recommendations: string[];
+  calls_used_today: number;
+  daily_budget: number;
 }
 
 export interface TimerProgram {
@@ -364,6 +449,13 @@ export interface AppSettings {
   ha_token_configured: boolean;
   poll_interval_s: number;
   unit_volume: string;
+  webhook_url: string;
+  ai_enabled: boolean;
+  ai_api_url: string;
+  ai_model: string;
+  ai_daily_budget_calls: number;
+  ai_calls_today: number;
+  ai_key_configured: boolean;
 }
 
 export interface HaEntity {

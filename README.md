@@ -1,65 +1,62 @@
 # Crop Steering (Rust + shadcn/ui)
 
-A clean, self-contained Rust rewrite of **Crop Steering** — precision substrate irrigation for Home Assistant grow rooms, powered by a single fast Rust binary with an embedded **shadcn/ui** dashboard.
+A production-hardened, standalone Rust rewrite of **Crop Steering** — precision substrate irrigation for Home Assistant grow rooms, packaged into a single fast binary with an embedded **shadcn/ui** dashboard and a zero-dependency Home Assistant dead-man watchdog blueprint.
 
-## Highlights
+## Why It Beats the Original
 
-- **Single binary, zero clutter** — `crop-steering` runs the P0–P3 decision engine, SQLite database, Home Assistant REST client (or built-in physics demo simulator), safety guard chain, WebSocket live updates, and serves the embedded shadcn/ui dashboard on one port (`:8080`).
-- **Pure Rust Decision Engine (`crates/engine`)** — Zero-I/O port of the P0–P3 state machine, EC steering & anti-lockout flushing, EC settle window, P1 rise/stall detection, predictive P3 dryback, watchdog, guaranteed min-daily floor, shot duration caps, flow reconciliation, timer projection, probe fusion, canonical unit conversion (refusing ppm/ppt), and CS-1xx..CS-9xx error codes.
-- **Safety-First Controller (`crates/controller`)** — Fail-closed ordered guard chain (kill switch, hardware fault latch CS-301, dosing hold, zone switches, external holds, waste valve, tank minimum, feed pH/EC bands, max shot cap) and staged readback-verified actuation (`pump → main line → zone valve`, reverse close).
-- **Pure Rust MCP Server (`crates/mcp`)** — Stdio JSON-RPC 2.0 server (`crop-steering-mcp`) exposing read-only inspection and target-change previews. Never activates watering or switches hardware.
-- **Modern shadcn/ui Dashboard (`web/`)** — Clean, responsive light/dark UI with interactive 24h VWC + Pore EC charts, floating zone cards, Quick Edit drawer, Draft → Diff Review → Apply target editor, Grow Plan & Timers, Dosing & Feed Tank, Shot Journal + Reversible Change Log, and searchable CS-xxx Error Code Reference.
+- **Single binary, ~90% smaller codebase** — Replaces two synchronized Python runtimes, duplicated generated modules, and a Node MCP server with one compiled Rust binary (`crop-steering`) + one Rust MCP binary (`crop-steering-mcp`) backed by bundled SQLite.
+- **Full P0–P3 Engine Parity (`crates/engine`)** — Pure zero-I/O Rust port verified by 35 unit & parity tests: P0 dryback/timeout/min-wait/stall-exit/EC-flush, P1 ramp + settled plateau/stall detection, P2 moisture/timed/timed-guarded + EC PID/dilute/rescue/flush-goal, predictive P3 + overnight hold, watchdog over budget, paced guaranteed min-daily floor, canonical unit conversion (refusing `ppm`/`ppt`), multi-probe outlier-resistant fusion, Vmax auto-setpoint learner, 2-point pH/EC & pump calibration, and `CS-1xx`–`CS-9xx` catalog.
+- **Production Safety Hardening (`crates/controller`)**:
+  - **Startup crash recovery (`CS-308` / `CS-309`)** — Persists every active shot to SQLite *before* opening hardware; on restart, checks and forces OFF any interrupted valves/mainline/pump and latches the room fault.
+  - **External HA Dead-Man Watchdog (`CS-617`)** — Ships [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) so Home Assistant independently closes valves → mainline → pump if the controller ever loses power or crashes mid-shot — with zero Python custom component maintenance.
+  - **Ordered fail-closed guard chain** — Verifies room active, fault latch, dosing hold, kill switch, zone switch, manual override, valve mapping, external holds (`CS-210`), waste valve (`CS-316`), tank min (`CS-901`/`CS-902`), feed pH/EC bands (`CS-808`), and max shot cap (`CS-203`).
+  - **Live monitors** — Flat-probe (`CS-101`) & stale-probe (`CS-102`) detection, automatic blind-probe sibling fallback, drain-backup detection (`CS-310`), pump-with-valves-shut (`CS-317`), flow meter reconciliation (`CS-318`), cross-zone outlier check (`CS-501`), and custom alert rules with cooldowns + HA push & Slack/Discord webhooks.
+  - **Priority queue & live execution** — Orders Rescue > Steering > Timer > Manual shots respecting pump capacity (`capacity_ok`), executes real `TimerProgram`s with SQLite fire deduplication, and runs real HA dosing pumps (`number.*` + `button.*`) with 600s overrun protection (`CS-801`).
+- **Optional Read-Only AI Advisor** — Built-in deterministic agronomy advisor out of the box, plus optional Anthropic API integration inside a strict daily call budget (`CS-706`/`CS-708`). Never operates pumps, valves, or plans.
+- **Clean shadcn/ui Dashboard (`web/`)** — Light/dark mode, `Ctrl+K` quick jump, floating zone cards, interactive 24h VWC/EC charts, Draft → Diff Review → Apply targets, Grow Plan & Timers, Tank/Dosing + 2-Point Probe & Pump Calibration, Dryback Analytics + Multi-Run Comparison + Reversible Change Log, Custom Alert Rules, and one-click HA Blueprint copy.
 
 ## Quick Start
 
-### 1. Run immediately in built-in Demo Simulator mode
-
 ```bash
-# Build frontend (already embedded when building the Rust binary)
+# 1. Build the embedded shadcn/ui frontend
 cd web && npm install && npm run build && cd ..
 
-# Run the single Rust server binary
+# 2. Run the Rust server in built-in Demo Simulator mode (http://127.0.0.1:8080)
 cargo run --bin crop-steering
-```
 
-Open **http://127.0.0.1:8080** — two pre-seeded rooms (`Flower Room 1` on Rockwool, `Veg Room 1` on Coco) are live out of the box. Click **+30m** in the top bar to watch simulated transpiration and automatic shots run in real time.
-
-### 2. Connect to Home Assistant
-
-```bash
+# Or connect live to Home Assistant
 cargo run --bin crop-steering -- \
   --ha-url http://homeassistant.local:8123 \
   --ha-token YOUR_LONG_LIVED_ACCESS_TOKEN
 ```
 
-Or configure via environment variables (`HA_URL`, `HA_TOKEN`, `CROP_STEERING_PORT`, `CROP_STEERING_DB`) or Docker Compose:
+### Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-### 3. Run the Rust MCP Server
+### Rust MCP Server (Read-Only + Preview)
 
 ```bash
 cargo run --bin crop-steering-mcp -- --db data/crop-steering.db
 ```
 
-## Workspace Layout
+### Home Assistant External Dead-Man Watchdog (CS-617)
 
-```text
-crates/
-├── engine/      # Pure zero-I/O P0–P3 crop steering math, guards, fusion, timers, units, CS-xxx catalog
-├── store/       # Bundled SQLite persistence (rooms, zones, shots, telemetry, plans, alerts, audit log)
-├── ha/          # Home Assistant REST client (with switch readback) + built-in Demo Simulator
-├── controller/  # Ordered safety guard chain, staged actuator runner, background control loop
-├── server/      # All-in-one Axum HTTP + WebSocket API + rust-embed shadcn/ui dashboard (`crop-steering`)
-└── mcp/         # Pure Rust stdio JSON-RPC 2.0 MCP server (`crop-steering-mcp`)
-web/             # React 19 + TypeScript + Tailwind v4 + shadcn/ui + Recharts frontend
+1. Create an `input_text` helper in Home Assistant (e.g., `input_text.f1_active_shot`, max length 255).
+2. Import [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) into Home Assistant (or copy it from **Settings → External HA Watchdog Blueprint** in the UI).
+3. Map the helper on your room's `watchdog_helper_entity`.
+
+## Verification
+
+```bash
+cargo test --workspace
 ```
 
 ## Safety Notice
 
-Do **not** use software controls as an emergency stop. Always install fail-closed solenoid valves, physical overflow/float protection, and an accessible physical electrical disconnect for pumps.
+Software controls never replace physical fail-closed solenoid valves, physical overflow/float switches, or an accessible physical electrical disconnect for pumps.
 
 ## License
 

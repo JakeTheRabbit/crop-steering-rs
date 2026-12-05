@@ -4,17 +4,20 @@
 //! flushing, shot duration capping, flow reconciliation, pump capacity guards, timer
 //! projection, probe fusion, canonical unit conversion, and the CS-xxx error catalog.
 
+pub mod clock;
 pub mod decide;
 pub mod error_codes;
 pub mod flow;
 pub mod fusion;
 pub mod guards;
+pub mod learner;
 pub mod shot_length;
 pub mod timers;
 pub mod types;
 pub mod units;
 pub mod validation;
 
+pub use clock::{PhotoperiodState, compute_photoperiod};
 pub use decide::{decide, ec_adjust, ec_pid, next_shot_size, settled_reading, waiting_for};
 pub use error_codes::{AlertSeverity, ErrorCodeInfo, error_code_catalog, lookup_error_code};
 pub use flow::{FlowReconciliation, FlowVerdict, reconcile as reconcile_flow, to_litres};
@@ -24,6 +27,10 @@ pub use fusion::{
 };
 pub use guards::{
     QueuedIntent, ShotPriority, capacity_ok, order_intents, worst_case_lph, zone_demand_lph,
+};
+pub use learner::{
+    DrybackStats, SetpointSuggestion, TwoPointCalibration, analyze_dryback,
+    compute_pump_calibration, compute_two_point_calibration, suggest_setpoints,
 };
 pub use shot_length::{DEFAULT_MAX_SHOT_S, MIN_SHOT_S, raw_seconds, shot_seconds, valid_cap};
 pub use timers::{

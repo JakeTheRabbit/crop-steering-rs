@@ -5,19 +5,25 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
-use crop_steering_controller::{Controller, safety};
+use crop_steering_controller::{Controller, ai, safety};
 use crop_steering_engine::{
-    SteeringMode, SubstrateProfile, TimerProgram, ZoneParams, error_code_catalog, project_intents,
+    SteeringMode, SubstrateProfile, TimerProgram, ZoneParams, analyze_dryback,
+    compute_pump_calibration, compute_two_point_calibration, error_code_catalog, project_intents,
     system_safety_status, validate_params, validate_program,
 };
+use crop_steering_ha::HardwareBackend;
+use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
-    AppSettings, ChangeLogEntry, GrowPlan, HardwareMapping, IrrigationMode, RoomBundle,
+    AlertRule, AppSettings, ChangeLogEntry, GrowPlan, GrowRun, HardwareMapping, IrrigationMode,
+    Room, RoomBundle, RoomEnvironment, Zone, ZoneLiveState,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+const WATCHDOG_BLUEPRINT_YAML: &str = include_str!("../../../ha-blueprint/crop_steering_watchdog.yaml");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,9 +44,14 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/overview", get(overview))
+        .route("/api/rooms", post(create_room))
         .route("/api/rooms/{room_id}", get(get_room_bundle).patch(patch_room))
+        .route("/api/rooms/{room_id}/zones", post(add_zone))
         .route("/api/rooms/{room_id}/stop", post(stop_room))
         .route("/api/rooms/{room_id}/clear-fault", post(clear_fault))
+        .route("/api/rooms/{room_id}/analytics", get(room_analytics))
+        .route("/api/rooms/{room_id}/ai-advise", post(ai_advise))
+        .route("/api/rooms/{room_id}/calibrate/feed", post(calibrate_feed))
         .route("/api/rooms/{room_id}/zones/{zone_id}", get(get_zone_detail))
         .route(
             "/api/rooms/{room_id}/zones/{zone_id}/params",
@@ -60,14 +71,23 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rooms/{room_id}/plan", put(upsert_plan))
         .route("/api/rooms/{room_id}/plan/apply-stage", post(apply_plan_stage))
         .route("/api/rooms/{room_id}/dosing/{pump_id}/dose", post(run_dose))
+        .route(
+            "/api/rooms/{room_id}/dosing/{pump_id}/calibrate",
+            post(calibrate_pump),
+        )
         .route("/api/shots", get(list_shots))
+        .route("/api/runs", get(list_runs).post(save_run))
         .route("/api/alerts", get(list_alerts))
         .route("/api/alerts/{alert_id}/dismiss", post(dismiss_alert))
+        .route("/api/alert-rules", get(list_alert_rules).post(upsert_alert_rule))
+        .route("/api/alert-rules/{rule_id}", delete(delete_alert_rule))
         .route("/api/error-codes", get(list_error_codes))
         .route("/api/changes", get(list_changes))
         .route("/api/changes/{change_id}/revert", post(revert_change))
         .route("/api/settings", get(get_settings).put(save_settings))
         .route("/api/ha/entities", get(search_ha_entities))
+        .route("/api/ha/test", post(test_ha_connection))
+        .route("/api/ha/blueprint", get(get_watchdog_blueprint))
         .route("/api/demo/step", post(demo_step))
         .route("/api/demo/toggle-lights/{room_id}", post(demo_toggle_lights))
         .route("/api/demo/reset", post(demo_reset))
@@ -128,6 +148,132 @@ async fn overview(State(st): State<AppState>) -> ApiResult<Value> {
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateRoomBody {
+    name: String,
+    substrate: SubstrateProfile,
+    zones: u32,
+    lights_on_hour: Option<f64>,
+    lights_off_hour: Option<f64>,
+}
+
+async fn create_room(
+    State(st): State<AppState>,
+    Json(body): Json<CreateRoomBody>,
+) -> ApiResult<Value> {
+    let slug: String = body
+        .name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let room_id = if slug.is_empty() {
+        format!("room-{}", &Uuid::new_v4().to_string()[..6])
+    } else {
+        slug
+    };
+    let now = Utc::now();
+    let room = Room {
+        id: room_id.clone(),
+        name: body.name.trim().to_string(),
+        active: true,
+        watering_enabled: false, // Safety-first: new rooms always start with Watering OFF!
+        hardware_fault_latch: None,
+        dosing_hold: false,
+        substrate: body.substrate,
+        steering_mode: SteeringMode::Vegetative,
+        grow_stage: "Veg".into(),
+        grow_day: 1,
+        grow_total_days: 63,
+        lights_on_hour: body.lights_on_hour.unwrap_or(6.0),
+        lights_off_hour: body.lights_off_hour.unwrap_or(18.0),
+        tz_offset_minutes: 0,
+        last_reset_grow_day: Some(now.format("%Y-%m-%d").to_string()),
+        prev_lights_on: Some(true),
+        max_shot_duration_s: 300.0,
+        pump_prime_s: 2.0,
+        main_line_lead_s: 1.0,
+        feed_ph_min: 5.5,
+        feed_ph_max: 6.5,
+        feed_ec_min: 0.0,
+        feed_ec_max: 0.0,
+        tank_min_pct: 15.0,
+        max_concurrent_zones: 1,
+        max_flow_lph: None,
+        setpoint_max_step_per_day: 1.0,
+        notify_targets: vec![],
+        feed_ph_cal: None,
+        feed_ec_cal: None,
+        hardware: HardwareMapping::default(),
+        env: RoomEnvironment::default(),
+        last_heartbeat: now,
+    };
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+
+    let count = body.zones.clamp(1, 24);
+    for zid in 1..=count {
+        let zone = Zone {
+            id: zid,
+            room_id: room_id.clone(),
+            name: format!("Zone {zid}"),
+            enabled: true,
+            manual_override: false,
+            irrigation_mode: IrrigationMode::Steering,
+            plant_count: 8,
+            substrate_l_per_plant: 4.0,
+            drippers_per_plant: 2,
+            dripper_flow_lph: 1.2,
+            valve_entity: None,
+            probes: vec![],
+            params: body.substrate.default_params(),
+            live: ZoneLiveState::default(),
+        };
+        st.controller.store.upsert_zone(&zone).map_err(internal)?;
+    }
+
+    Ok(Json(json!({ "room": room, "zones_created": count })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddZoneBody {
+    name: String,
+    valve_entity: Option<String>,
+    plant_count: Option<u32>,
+    substrate_l_per_plant: Option<f64>,
+}
+
+async fn add_zone(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<AddZoneBody>,
+) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let existing = st.controller.store.list_zones(&room_id).map_err(internal)?;
+    let next_id = existing.iter().map(|z| z.id).max().unwrap_or(0) + 1;
+    let zone = Zone {
+        id: next_id,
+        room_id,
+        name: body.name,
+        enabled: true,
+        manual_override: false,
+        irrigation_mode: IrrigationMode::Steering,
+        plant_count: body.plant_count.unwrap_or(8).max(1),
+        substrate_l_per_plant: body.substrate_l_per_plant.unwrap_or(4.0).max(0.5),
+        drippers_per_plant: 2,
+        dripper_flow_lph: 1.2,
+        valve_entity: body.valve_entity,
+        probes: vec![],
+        params: room.substrate.default_params(),
+        live: ZoneLiveState::default(),
+    };
+    st.controller.store.upsert_zone(&zone).map_err(internal)?;
+    Ok(Json(json!({ "zone": zone })))
+}
+
 async fn get_room_bundle(
     State(st): State<AppState>,
     Path(room_id): Path<String>,
@@ -169,12 +315,14 @@ struct PatchRoomBody {
     grow_day: Option<u32>,
     lights_on_hour: Option<f64>,
     lights_off_hour: Option<f64>,
+    tz_offset_minutes: Option<i32>,
     max_shot_duration_s: Option<f64>,
     feed_ph_min: Option<f64>,
     feed_ph_max: Option<f64>,
     feed_ec_min: Option<f64>,
     feed_ec_max: Option<f64>,
     tank_min_pct: Option<f64>,
+    notify_targets: Option<Vec<String>>,
     hardware: Option<HardwareMapping>,
 }
 
@@ -214,6 +362,9 @@ async fn patch_room(
     if let Some(v) = body.lights_off_hour {
         room.lights_off_hour = v.clamp(0.0, 23.5);
     }
+    if let Some(v) = body.tz_offset_minutes {
+        room.tz_offset_minutes = v.clamp(-720, 840);
+    }
     if let Some(v) = body.max_shot_duration_s {
         room.max_shot_duration_s = v.clamp(5.0, 3600.0);
     }
@@ -231,6 +382,9 @@ async fn patch_room(
     }
     if let Some(v) = body.tank_min_pct {
         room.tank_min_pct = v.clamp(0.0, 95.0);
+    }
+    if let Some(v) = body.notify_targets {
+        room.notify_targets = v;
     }
     if let Some(hw) = body.hardware {
         room.hardware = hw;
@@ -264,6 +418,107 @@ async fn clear_fault(State(st): State<AppState>, Path(room_id): Path<String>) ->
     room.hardware_fault_latch = None;
     st.controller.store.upsert_room(&room).map_err(internal)?;
     Ok(Json(json!({ "room": room })))
+}
+
+async fn room_analytics(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+) -> ApiResult<Value> {
+    let zones = st.controller.store.list_zones(&room_id).map_err(internal)?;
+    let mut rows = Vec::new();
+    for z in zones {
+        let tele = st
+            .controller
+            .store
+            .list_telemetry(&room_id, z.id, 24)
+            .map_err(internal)?;
+        let pairs: Vec<(Option<f64>, Option<f64>, bool)> =
+            tele.iter().map(|t| (t.vwc, t.ec, t.lights_on)).collect();
+        let stats = analyze_dryback(&pairs, 20.0);
+        rows.push(json!({
+            "zone_id": z.id,
+            "zone_name": z.name,
+            "daily_vol_l": z.live.daily_vol_l,
+            "ml_per_plant": ((z.live.daily_vol_l * 1000.0) / z.plant_count.max(1) as f64).round(),
+            "stats": stats,
+            "suggestion": z.live.last_suggestion
+        }));
+    }
+    Ok(Json(json!({ "room_id": room_id, "zones": rows })))
+}
+
+async fn ai_advise(State(st): State<AppState>, Path(room_id): Path<String>) -> ApiResult<Value> {
+    let report = ai::advise_room(&st.controller.store, &room_id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedCalBody {
+    probe: String, // "ph" | "ec"
+    low_reference: f64,
+    low_measured: f64,
+    high_reference: f64,
+    high_measured: f64,
+}
+
+async fn calibrate_feed(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<FeedCalBody>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let cal = compute_two_point_calibration(
+        body.low_reference,
+        body.low_measured,
+        body.high_reference,
+        body.high_measured,
+    );
+    if cal.valid {
+        if body.probe == "ec" {
+            room.feed_ec_cal = Some(cal.clone());
+        } else {
+            room.feed_ph_cal = Some(cal.clone());
+        }
+        st.controller.store.upsert_room(&room).map_err(internal)?;
+    }
+    Ok(Json(json!({ "calibration": cal, "saved": cal.valid })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PumpCalBody {
+    measured_ml: f64,
+    run_seconds: f64,
+}
+
+async fn calibrate_pump(
+    State(st): State<AppState>,
+    Path((room_id, pump_id)): Path<(String, String)>,
+    Json(body): Json<PumpCalBody>,
+) -> ApiResult<Value> {
+    let Some(rate) = compute_pump_calibration(body.measured_ml, body.run_seconds) else {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Provide measured_ml > 0 and run_seconds >= 2",
+        ));
+    };
+    let mut pumps = st
+        .controller
+        .store
+        .list_dosing_pumps(&room_id)
+        .map_err(internal)?;
+    let Some(pump) = pumps.iter_mut().find(|p| p.id == pump_id) else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Pump not found"));
+    };
+    pump.calibrated_ml_per_s = rate;
+    st.controller
+        .store
+        .upsert_dosing_pump(pump)
+        .map_err(internal)?;
+    Ok(Json(json!({ "pump": pump, "calibrated_ml_per_s": rate })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,7 +595,6 @@ async fn patch_zone_params(
         reverted: false,
         created_at: Utc::now(),
     });
-    // Refresh waiting_for & status immediately
     let _ = st.controller.tick_all_rooms(0.0).await;
     Ok(Json(json!({
         "zone": zone,
@@ -565,10 +819,7 @@ struct ShotsQuery {
     limit: Option<usize>,
 }
 
-async fn list_shots(
-    State(st): State<AppState>,
-    Query(q): Query<ShotsQuery>,
-) -> ApiResult<Value> {
+async fn list_shots(State(st): State<AppState>, Query(q): Query<ShotsQuery>) -> ApiResult<Value> {
     let limit = q.limit.unwrap_or(100).min(500);
     let shots = st
         .controller
@@ -576,6 +827,61 @@ async fn list_shots(
         .list_shots(q.room_id.as_deref(), q.zone_id, limit)
         .map_err(internal)?;
     Ok(Json(json!({ "shots": shots })))
+}
+
+async fn list_runs(
+    State(st): State<AppState>,
+    Query(q): Query<ShotsQuery>,
+) -> ApiResult<Value> {
+    let runs = st
+        .controller
+        .store
+        .list_runs(q.room_id.as_deref())
+        .map_err(internal)?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveRunBody {
+    room_id: String,
+    name: String,
+    cultivar: String,
+    notes: Option<String>,
+}
+
+async fn save_run(State(st): State<AppState>, Json(body): Json<SaveRunBody>) -> ApiResult<Value> {
+    let Some(room) = st.controller.store.get_room(&body.room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let zones = st.controller.store.list_zones(&body.room_id).map_err(internal)?;
+    let vwcs: Vec<f64> = zones.iter().filter_map(|z| z.live.vwc).collect();
+    let ecs: Vec<f64> = zones.iter().filter_map(|z| z.live.ec).collect();
+    let dbs: Vec<f64> = zones.iter().map(|z| z.live.dryback_pct).collect();
+    let avg = |xs: &[f64]| {
+        if xs.is_empty() {
+            0.0
+        } else {
+            ((xs.iter().sum::<f64>() / xs.len() as f64) * 10.0).round() / 10.0
+        }
+    };
+    let total_water = zones.iter().map(|z| z.live.daily_vol_l).sum::<f64>() * (room.grow_day.max(1) as f64);
+    let run = GrowRun {
+        id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
+        room_id: room.id,
+        name: body.name,
+        cultivar: body.cultivar,
+        substrate: room.substrate,
+        started_at: Utc::now() - Duration::days(room.grow_day as i64),
+        ended_at: Some(Utc::now()),
+        total_days: room.grow_day,
+        avg_vwc: avg(&vwcs),
+        avg_ec: avg(&ecs),
+        avg_dryback_pct: avg(&dbs),
+        total_water_l: (total_water * 10.0).round() / 10.0,
+        notes: body.notes.unwrap_or_default(),
+    };
+    st.controller.store.upsert_run(&run).map_err(internal)?;
+    Ok(Json(json!({ "run": run })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -607,6 +913,37 @@ async fn dismiss_alert(
     Ok(Json(json!({ "dismissed": ok })))
 }
 
+async fn list_alert_rules(State(st): State<AppState>) -> ApiResult<Value> {
+    let rules = st.controller.store.list_alert_rules().map_err(internal)?;
+    Ok(Json(json!({ "rules": rules })))
+}
+
+async fn upsert_alert_rule(
+    State(st): State<AppState>,
+    Json(mut rule): Json<AlertRule>,
+) -> ApiResult<Value> {
+    if rule.id.trim().is_empty() {
+        rule.id = format!("rule-{}", &Uuid::new_v4().to_string()[..8]);
+    }
+    st.controller
+        .store
+        .upsert_alert_rule(&rule)
+        .map_err(internal)?;
+    Ok(Json(json!({ "rule": rule })))
+}
+
+async fn delete_alert_rule(
+    State(st): State<AppState>,
+    Path(rule_id): Path<String>,
+) -> ApiResult<Value> {
+    let deleted = st
+        .controller
+        .store
+        .delete_alert_rule(&rule_id)
+        .map_err(internal)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
 async fn list_error_codes() -> ApiResult<Value> {
     Ok(Json(json!({ "codes": error_code_catalog() })))
 }
@@ -636,6 +973,12 @@ async fn get_settings(State(st): State<AppState>) -> ApiResult<Value> {
         .get_ha_token()
         .map_err(internal)?
         .is_some();
+    settings.ai_key_configured = st
+        .controller
+        .store
+        .get_ai_key()
+        .map_err(internal)?
+        .is_some();
     Ok(Json(json!({ "settings": settings })))
 }
 
@@ -646,6 +989,12 @@ struct SaveSettingsBody {
     ha_token: Option<String>,
     poll_interval_s: Option<u64>,
     unit_volume: Option<String>,
+    webhook_url: Option<String>,
+    ai_enabled: Option<bool>,
+    ai_api_url: Option<String>,
+    ai_model: Option<String>,
+    ai_daily_budget_calls: Option<u32>,
+    ai_api_key: Option<String>,
 }
 
 async fn save_settings(
@@ -674,11 +1023,66 @@ async fn save_settings(
     if let Some(v) = body.unit_volume {
         settings.unit_volume = v;
     }
+    if let Some(v) = body.webhook_url {
+        settings.webhook_url = v;
+    }
+    if let Some(v) = body.ai_enabled {
+        settings.ai_enabled = v;
+    }
+    if let Some(v) = body.ai_api_url {
+        settings.ai_api_url = v;
+    }
+    if let Some(v) = body.ai_model {
+        settings.ai_model = v;
+    }
+    if let Some(v) = body.ai_daily_budget_calls {
+        settings.ai_daily_budget_calls = v.clamp(1, 500);
+    }
+    if let Some(key) = body.ai_api_key
+        && !key.trim().is_empty()
+    {
+        st.controller
+            .store
+            .set_ai_key(key.trim())
+            .map_err(internal)?;
+        settings.ai_key_configured = true;
+    }
     st.controller
         .store
         .save_settings(&settings)
         .map_err(internal)?;
     Ok(Json(json!({ "settings": settings })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TestHaBody {
+    ha_url: String,
+    ha_token: Option<String>,
+}
+
+async fn test_ha_connection(
+    State(st): State<AppState>,
+    Json(body): Json<TestHaBody>,
+) -> ApiResult<Value> {
+    let token = match body.ha_token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t,
+        None => st
+            .controller
+            .store
+            .get_ha_token()
+            .map_err(internal)?
+            .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "No HA token provided or saved"))?,
+    };
+    let client = HomeAssistantClient::new(body.ha_url, token).map_err(internal)?;
+    let ok = client.health_check().await.unwrap_or(false);
+    Ok(Json(json!({ "connected": ok })))
+}
+
+async fn get_watchdog_blueprint() -> ApiResult<Value> {
+    Ok(Json(json!({
+        "filename": "crop_steering_watchdog.yaml",
+        "yaml": WATCHDOG_BLUEPRINT_YAML
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -741,10 +1145,7 @@ async fn demo_reset(State(st): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!({ "reset": true })))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(st): State<AppState>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, st))
 }
 

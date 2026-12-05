@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{AlertSeverity, FlowVerdict, Phase, TimerProgram, ZoneParams};
 use models::{
-    AlertRecord, AppSettings, ChangeLogEntry, DosingPump, GrowPlan, Room, ShotEvent,
-    TelemetrySample, Zone,
+    ActiveShotRecord, AlertRecord, AlertRule, AppSettings, ChangeLogEntry, DosingPump, GrowPlan,
+    GrowRun, Room, ShotEvent, TelemetrySample, Zone,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -61,6 +61,12 @@ impl Store {
                 data_json TEXT NOT NULL,
                 PRIMARY KEY (room_id, id)
             );
+            CREATE TABLE IF NOT EXISTS active_shots (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                zone_id INTEGER NOT NULL,
+                data_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS shot_events (
                 id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL,
@@ -90,12 +96,25 @@ impl Store {
                 created_at TEXT NOT NULL,
                 data_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS alert_rules (
+                id TEXT PRIMARY KEY,
+                data_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS timer_programs (
                 id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL,
                 data_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS timer_fires (
+                fire_key TEXT PRIMARY KEY,
+                fired_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS grow_plans (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS grow_runs (
                 id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL,
                 data_json TEXT NOT NULL
@@ -141,26 +160,93 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_ha_token(&self, token: &str) -> Result<()> {
+    pub fn set_secret(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO kv_settings (key, value_json) VALUES ('ha_token', ?1)
+            "INSERT INTO kv_settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-            params![token],
+            params![key, value],
         )?;
         Ok(())
     }
 
-    pub fn get_ha_token(&self) -> Result<Option<String>> {
+    pub fn get_secret(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         let row: Option<String> = conn
             .query_row(
-                "SELECT value_json FROM kv_settings WHERE key = 'ha_token'",
-                [],
+                "SELECT value_json FROM kv_settings WHERE key = ?1",
+                params![key],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(row.filter(|s| !s.is_empty()))
+    }
+
+    pub fn set_ha_token(&self, token: &str) -> Result<()> {
+        self.set_secret("ha_token", token)
+    }
+
+    pub fn get_ha_token(&self) -> Result<Option<String>> {
+        self.get_secret("ha_token")
+    }
+
+    pub fn set_ai_key(&self, key: &str) -> Result<()> {
+        self.set_secret("ai_api_key", key)
+    }
+
+    pub fn get_ai_key(&self) -> Result<Option<String>> {
+        self.get_secret("ai_api_key")
+    }
+
+    // ---- Crash-Safe Active Shots (CS-308 / CS-309) ----
+    pub fn record_active_shot(&self, rec: &ActiveShotRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT INTO active_shots (id, room_id, zone_id, data_json) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json",
+            params![rec.id, rec.room_id, rec.zone_id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_active_shot(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM active_shots WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_active_shots(&self) -> Result<Vec<ActiveShotRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data_json FROM active_shots")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse active shot"))
+            .collect()
+    }
+
+    // ---- Timer Fire Deduplication ----
+    pub fn has_timer_fired(&self, fire_key: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT fire_key FROM timer_fires WHERE fire_key = ?1",
+                params![fire_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some())
+    }
+
+    pub fn mark_timer_fired(&self, fire_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO timer_fires (fire_key, fired_at) VALUES (?1, ?2)",
+            params![fire_key, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     // ---- Rooms ----
@@ -199,6 +285,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_room(&self, room_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM zones WHERE room_id = ?1", params![room_id])?;
+        conn.execute("DELETE FROM timer_programs WHERE room_id = ?1", params![room_id])?;
+        conn.execute("DELETE FROM grow_plans WHERE room_id = ?1", params![room_id])?;
+        conn.execute("DELETE FROM dosing_pumps WHERE room_id = ?1", params![room_id])?;
+        let n = conn.execute("DELETE FROM rooms WHERE id = ?1", params![room_id])?;
+        Ok(n > 0)
+    }
+
     // ---- Zones ----
     pub fn list_zones(&self, room_id: &str) -> Result<Vec<Zone>> {
         let conn = self.conn.lock().unwrap();
@@ -234,6 +330,15 @@ impl Store {
             params![zone.room_id, zone.id, json],
         )?;
         Ok(())
+    }
+
+    pub fn delete_zone(&self, room_id: &str, zone_id: u32) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM zones WHERE room_id = ?1 AND id = ?2",
+            params![room_id, zone_id],
+        )?;
+        Ok(n > 0)
     }
 
     // ---- Shot Events ----
@@ -384,7 +489,7 @@ impl Store {
         Ok(out)
     }
 
-    // ---- Alerts ----
+    // ---- Alerts & Alert Rules ----
     pub fn raise_alert(
         &self,
         code: &str,
@@ -393,14 +498,13 @@ impl Store {
         zone_id: Option<u32>,
         title: impl Into<String>,
         message: impl Into<String>,
-    ) -> Result<AlertRecord> {
-        // Avoid duplicating an identical active alert
+    ) -> Result<(AlertRecord, bool)> {
         let existing = self.list_alerts(true)?;
         if let Some(found) = existing
             .into_iter()
             .find(|a| a.code == code && a.room_id == room_id && a.zone_id == zone_id)
         {
-            return Ok(found);
+            return Ok((found, false));
         }
         let alert = AlertRecord {
             id: Uuid::new_v4().to_string(),
@@ -428,7 +532,7 @@ impl Store {
                 json
             ],
         )?;
-        Ok(alert)
+        Ok((alert, true))
     }
 
     pub fn list_alerts(&self, only_active: bool) -> Result<Vec<AlertRecord>> {
@@ -468,6 +572,66 @@ impl Store {
             params![alert_id, updated],
         )?;
         Ok(true)
+    }
+
+    pub fn list_alert_rules(&self) -> Result<Vec<AlertRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data_json FROM alert_rules ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse alert rule"))
+            .collect()
+    }
+
+    pub fn upsert_alert_rule(&self, rule: &AlertRule) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(rule)?;
+        conn.execute(
+            "INSERT INTO alert_rules (id, data_json) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json",
+            params![rule.id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_alert_rule(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM alert_rules WHERE id = ?1", params![id])? > 0)
+    }
+
+    // ---- Grow Runs ----
+    pub fn list_runs(&self, room_id: Option<&str>) -> Result<Vec<GrowRun>> {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<String> = if let Some(r) = room_id {
+            let mut stmt =
+                conn.prepare("SELECT data_json FROM grow_runs WHERE room_id = ?1 ORDER BY id DESC")?;
+            let res = stmt
+                .query_map(params![r], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            res
+        } else {
+            let mut stmt = conn.prepare("SELECT data_json FROM grow_runs ORDER BY id DESC")?;
+            let res = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            res
+        };
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse grow run"))
+            .collect()
+    }
+
+    pub fn upsert_run(&self, run: &GrowRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(run)?;
+        conn.execute(
+            "INSERT INTO grow_runs (id, room_id, data_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json",
+            params![run.id, run.room_id, json],
+        )?;
+        Ok(())
     }
 
     // ---- Timers ----
@@ -613,15 +777,17 @@ impl Store {
     pub fn clear_all_for_reset(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
-            "DELETE FROM rooms; DELETE FROM zones; DELETE FROM shot_events;
-             DELETE FROM telemetry_samples; DELETE FROM alerts;
-             DELETE FROM timer_programs; DELETE FROM grow_plans;
+            "DELETE FROM rooms; DELETE FROM zones; DELETE FROM active_shots;
+             DELETE FROM shot_events; DELETE FROM telemetry_samples;
+             DELETE FROM alerts; DELETE FROM alert_rules;
+             DELETE FROM timer_programs; DELETE FROM timer_fires;
+             DELETE FROM grow_plans; DELETE FROM grow_runs;
              DELETE FROM dosing_pumps; DELETE FROM change_log;",
         )?;
         Ok(())
     }
 
-    /// Helper to record a quick test shot.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_shot_event(
         room_id: &str,
         zone: &Zone,

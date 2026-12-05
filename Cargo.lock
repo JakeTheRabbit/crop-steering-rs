@@ -334,6 +334,7 @@ dependencies = [
  "crop-steering-engine",
  "crop-steering-ha",
  "crop-steering-store",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

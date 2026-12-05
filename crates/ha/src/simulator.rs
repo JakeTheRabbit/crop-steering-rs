@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use crop_steering_engine::{
     AlertSeverity, FlowVerdict, Phase, SteeringMode, SubstrateProfile, TimerKind, TimerProgram,
-    TimerWindow, ZoneSnapshot, decide, next_shot_size, shot_seconds, waiting_for,
+    TimerWindow, ZoneSnapshot, decide, next_shot_size, shot_seconds, suggest_setpoints,
+    waiting_for,
 };
 use crop_steering_store::Store;
 use crop_steering_store::models::{
-    DosingPump, GrowPlan, GrowPlanStage, HardwareMapping, IrrigationMode, Room, RoomEnvironment,
-    ShotEvent, Zone, ZoneLiveState, ZoneProbeMapping,
+    AlertRule, DosingPump, GrowPlan, GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, Room,
+    RoomEnvironment, ShotEvent, Zone, ZoneLiveState, ZoneProbeMapping,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -41,9 +42,11 @@ impl DemoSimulator {
             ("sensor.f1_feed_ec", "2.65", Some("mS/cm"), "Flower 1 Feed Tank EC"),
             ("sensor.f1_feed_ph", "5.88", Some("pH"), "Flower 1 Feed Tank pH"),
             ("sensor.f1_tank_level", "76.0", Some("%"), "Flower 1 Feed Tank Level"),
+            ("sensor.f1_flow_meter", "1420.5", Some("L"), "Flower 1 Totalizer Flow Meter"),
             ("sensor.f1_air_temp", "25.6", Some("°C"), "Flower 1 Air Temp"),
             ("sensor.f1_humidity", "60.5", Some("%"), "Flower 1 RH"),
             ("light.f1_canopy", "on", None, "Flower 1 Canopy Lights"),
+            ("input_text.f1_active_shot", "", None, "Flower 1 Dead-Man Watchdog Helper"),
             ("switch.v1_irrigation_pump", "off", None, "Veg 1 Main Pump"),
             ("switch.v1_zone_1_valve", "off", None, "Veg 1 Zone 1 Solenoid"),
             ("switch.v1_zone_2_valve", "off", None, "Veg 1 Zone 2 Solenoid"),
@@ -96,17 +99,23 @@ impl HardwareBackend for DemoSimulator {
     }
 
     async fn set_switch_with_readback(&self, entity_id: &str, turn_on: bool) -> Result<bool> {
-        let mut map = self.states.lock().unwrap();
-        let st = map.entry(entity_id.to_string()).or_insert_with(|| EntityState {
-            entity_id: entity_id.to_string(),
-            state: "off".into(),
-            unit_of_measurement: None,
-            friendly_name: Some(entity_id.to_string()),
-            last_changed: None,
-        });
-        st.state = if turn_on { "on".into() } else { "off".into() };
-        st.last_changed = Some(Utc::now().to_rfc3339());
+        self.set_entity_value(entity_id, if turn_on { "on" } else { "off" }, None);
         Ok(true)
+    }
+
+    async fn set_number(&self, entity_id: &str, value: f64) -> Result<()> {
+        self.set_entity_value(entity_id, format!("{value:.2}"), Some("mL"));
+        Ok(())
+    }
+
+    async fn press_button(&self, entity_id: &str) -> Result<()> {
+        self.set_entity_value(entity_id, Utc::now().to_rfc3339(), None);
+        Ok(())
+    }
+
+    async fn set_input_text(&self, entity_id: &str, value: &str) -> Result<()> {
+        self.set_entity_value(entity_id, value.to_string(), None);
+        Ok(())
     }
 
     async fn search_entities(
@@ -142,7 +151,7 @@ impl HardwareBackend for DemoSimulator {
         Ok(out)
     }
 
-    async fn notify(&self, _title: &str, _message: &str) -> Result<()> {
+    async fn notify(&self, _target: Option<&str>, _title: &str, _message: &str) -> Result<()> {
         Ok(())
     }
 
@@ -158,6 +167,12 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
     }
 
     let now = Utc::now();
+    let flower_day_key =
+        crop_steering_engine::compute_photoperiod(now, 0, 6.0, 18.0, Some(true), Some(true), None)
+            .grow_day_key;
+    let veg_day_key =
+        crop_steering_engine::compute_photoperiod(now, 0, 4.0, 22.0, Some(true), Some(true), None)
+            .grow_day_key;
 
     // ---- Room 1: Flower Room 1 (Rockwool, Week 5 Bulk, 4 Zones) ----
     let flower = Room {
@@ -174,6 +189,9 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         grow_total_days: 63,
         lights_on_hour: 6.0,
         lights_off_hour: 18.0,
+        tz_offset_minutes: 0,
+        last_reset_grow_day: Some(flower_day_key),
+        prev_lights_on: Some(true),
         max_shot_duration_s: 300.0,
         pump_prime_s: 2.0,
         main_line_lead_s: 1.0,
@@ -184,6 +202,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         tank_min_pct: 15.0,
         max_concurrent_zones: 1,
         max_flow_lph: Some(240.0),
+        setpoint_max_step_per_day: 1.0,
+        notify_targets: vec!["notify.mobile_app_head_grower".into()],
+        feed_ph_cal: None,
+        feed_ec_cal: None,
         hardware: HardwareMapping {
             pump_entity: Some("switch.f1_irrigation_pump".into()),
             main_line_entity: Some("switch.f1_mainline_valve".into()),
@@ -196,6 +218,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             air_temp_entity: Some("sensor.f1_air_temp".into()),
             humidity_entity: Some("sensor.f1_humidity".into()),
             external_hold_entities: vec![],
+            watchdog_helper_entity: Some("input_text.f1_active_shot".into()),
         },
         env: RoomEnvironment {
             air_temp_c: Some(25.6),
@@ -214,8 +237,8 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
 
     let flower_zones = [
         (1u32, "Table A · Permanent Marker", 66.2, 4.9, Phase::P2, 7.2, 6, 18.0),
-        (2u32, "Table B · Permanent Marker", 63.8, 5.4, Phase::P2, 6.8, 5, 32.0),
-        (3u32, "Table C · Zoap", 61.4, 6.3, Phase::P2, 5.9, 5, 48.0),
+        (2u32, "Table B · Permanent Marker", 65.1, 5.4, Phase::P2, 6.8, 5, 32.0),
+        (3u32, "Table C · Zoap", 64.4, 6.3, Phase::P2, 5.9, 5, 48.0),
         (4u32, "Table D · Cap Junky", 68.1, 4.5, Phase::P1, 4.1, 3, 12.0),
     ];
 
@@ -227,6 +250,9 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         params.ec_target_p2 = 5.0;
         params.max_daily_volume = 24.0;
         params.min_daily_volume = 4.0;
+
+        let wetup = vec![54.0, 58.2, 62.5, 66.8, 69.4, 69.8, 70.0];
+        let suggestion = suggest_setpoints(&params, &wetup, flower.steering_mode, 1.0);
 
         let snap = ZoneSnapshot {
             vwc,
@@ -250,7 +276,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         let dec = decide(&snap, &params);
         let wait = waiting_for(&snap, &params);
         let next_pct = next_shot_size(&snap, &params);
-        let sub_l = 16.0 * 4.0; // 16 plants x 4L rockwool slab
+        let sub_l = 16.0 * 4.0;
         let flow_lps = (16.0 * 2.0 * 1.2) / 3600.0;
         let next_l = (next_pct / 100.0) * sub_l;
         let next_s = shot_seconds(next_l / flow_lps, flower.max_shot_duration_s);
@@ -275,6 +301,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                     last_value: Some(vwc + 0.3),
                     healthy: true,
                     note: None,
+                    recent_values: vec![vwc + 0.6, vwc + 0.4, vwc + 0.3],
                 },
                 ZoneProbeMapping {
                     entity_id: format!("sensor.f1_z{zid}_teros_2_vwc"),
@@ -283,6 +310,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                     last_value: Some(vwc - 0.3),
                     healthy: true,
                     note: None,
+                    recent_values: vec![vwc, vwc - 0.1, vwc - 0.3],
                 },
                 ZoneProbeMapping {
                     entity_id: format!("sensor.f1_z{zid}_teros_1_ec"),
@@ -291,6 +319,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                     last_value: Some(ec),
                     healthy: true,
                     note: None,
+                    recent_values: vec![ec - 0.05, ec, ec],
                 },
             ],
             params: params.clone(),
@@ -338,28 +367,33 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 next_shot_l: (next_l * 100.0).round() / 100.0,
                 next_shot_s: next_s,
                 valve_open: false,
+                backed_up: false,
+                ec_flushing: false,
+                p1_flat_shots: 0,
+                p1_settled_before_shot: Some(vwc - 0.8),
+                p1_wetup_readings: wetup,
+                vwc_recent_window: vec![vwc + 0.5, vwc + 0.3, vwc + 0.1, vwc],
+                ec_pid_integral: 0.0,
+                ec_pid_prev_error: 0.0,
+                ec_offset: 0.0,
+                last_suggestion: Some(suggestion),
             },
         };
         store.upsert_zone(&zone)?;
 
-        // Seed 24h of realistic curve telemetry (every 20 minutes = 72 points)
         for i in (0..72).rev() {
             let t = now - Duration::minutes(i * 20);
-            let hour_offset = (72 - i) as f64 / 3.0; // 0..24h progression
+            let hour_offset = (72 - i) as f64 / 3.0;
             let (hist_phase, hist_lights, base_vwc, base_ec) = if hour_offset < 9.0 {
-                // Overnight P3 dryback
                 let drop = hour_offset * 1.9;
                 (Phase::P3, false, (70.0 - drop).max(52.0), ec + 0.5 - hour_offset * 0.04)
             } else if hour_offset < 11.0 {
-                // Morning P0 dryback
                 let drop = (hour_offset - 9.0) * 1.2;
                 (Phase::P0, true, 52.5 - drop, ec + 0.3)
             } else if hour_offset < 14.0 {
-                // Morning P1 ramp
                 let prog = (hour_offset - 11.0) / 3.0;
                 (Phase::P1, true, 50.5 + prog * 20.0, ec + 0.4 - prog * 0.5)
             } else {
-                // Afternoon P2 maintenance sawtooth
                 let saw = ((hour_offset * 1.7 + zid as f64).sin()) * 2.3;
                 (Phase::P2, true, (vwc + saw).clamp(58.0, 71.0), ec + saw * -0.08)
             };
@@ -375,7 +409,6 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             )?;
         }
 
-        // Seed recent shot events
         for s_idx in 0..shots {
             let mins_ago = (min_since as i64) + (s_idx as i64) * 52;
             let is_p1 = s_idx >= shots.saturating_sub(3);
@@ -410,7 +443,6 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         }
     }
 
-    // Grow plan for Flower Room 1
     store.upsert_plan(&GrowPlan {
         id: "plan-flower-1".into(),
         room_id: flower.id.clone(),
@@ -455,7 +487,6 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         updated_at: now,
     })?;
 
-    // Dosing pumps for Flower Room 1
     for (pid, pname, prod, rem, cap, rate) in [
         ("dose-f1-a", "Pump 1 · Core", "Athena Pro Core", 14.5, 20.0, 120.0),
         ("dose-f1-b", "Pump 2 · Bloom", "Athena Pro Bloom", 11.2, 20.0, 200.0),
@@ -477,6 +508,38 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         })?;
     }
 
+    // Historical Grow Runs for Run Comparison
+    store.upsert_run(&GrowRun {
+        id: "run-2026-08".into(),
+        room_id: flower.id.clone(),
+        name: "Batch #14 · Permanent Marker (Baseline)".into(),
+        cultivar: "Permanent Marker".into(),
+        substrate: SubstrateProfile::Rockwool,
+        started_at: now - Duration::days(110),
+        ended_at: Some(now - Duration::days(47)),
+        total_days: 63,
+        avg_vwc: 64.2,
+        avg_ec: 5.3,
+        avg_dryback_pct: 22.8,
+        total_water_l: 1480.0,
+        notes: "Strong generative stack in weeks 1-3, smooth bulk runoff 12%.".into(),
+    })?;
+    store.upsert_run(&GrowRun {
+        id: "run-2026-11".into(),
+        room_id: flower.id.clone(),
+        name: "Batch #15 · Current Run (In Progress)".into(),
+        cultivar: "Permanent Marker / Zoap".into(),
+        substrate: SubstrateProfile::Rockwool,
+        started_at: now - Duration::days(34),
+        ended_at: None,
+        total_days: 34,
+        avg_vwc: 65.4,
+        avg_ec: 5.1,
+        avg_dryback_pct: 19.6,
+        total_water_l: 792.0,
+        notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup.".into(),
+    })?;
+
     // ---- Room 2: Veg Room 1 (Coco, 2 Zones) ----
     let veg = Room {
         id: "veg-1".into(),
@@ -492,6 +555,9 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         grow_total_days: 21,
         lights_on_hour: 4.0,
         lights_off_hour: 22.0,
+        tz_offset_minutes: 0,
+        last_reset_grow_day: Some(veg_day_key),
+        prev_lights_on: Some(true),
         max_shot_duration_s: 240.0,
         pump_prime_s: 2.0,
         main_line_lead_s: 1.0,
@@ -502,6 +568,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         tank_min_pct: 15.0,
         max_concurrent_zones: 1,
         max_flow_lph: Some(180.0),
+        setpoint_max_step_per_day: 1.0,
+        notify_targets: vec![],
+        feed_ph_cal: None,
+        feed_ec_cal: None,
         hardware: HardwareMapping {
             pump_entity: Some("switch.v1_irrigation_pump".into()),
             feed_ec_entity: Some("sensor.v1_feed_ec".into()),
@@ -571,6 +641,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 last_value: Some(vwc),
                 healthy: true,
                 note: None,
+                recent_values: vec![vwc + 0.3, vwc + 0.1, vwc],
             }],
             params: params.clone(),
             live: ZoneLiveState {
@@ -611,6 +682,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 next_shot_l: 4.5,
                 next_shot_s: 180,
                 valve_open: false,
+                ..Default::default()
             },
         };
         store.upsert_zone(&zone)?;
@@ -631,7 +703,6 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         }
     }
 
-    // Timer program for Veg Room Bench 2
     store.upsert_timer(&TimerProgram {
         id: "timer-veg-clones".into(),
         room_id: veg.id.clone(),
@@ -647,7 +718,32 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         start_at: None,
     })?;
 
-    // One realistic advisory alert so the Alerts page shines immediately
+    // Sample Custom Alert Rules
+    store.upsert_alert_rule(&AlertRule {
+        id: "rule-high-ec".into(),
+        name: "High Pore EC Warning".into(),
+        enabled: true,
+        room_id: Some(flower.id.clone()),
+        metric: "ec_high".into(),
+        threshold: 6.5,
+        severity: AlertSeverity::Warning,
+        cooldown_min: 30,
+        notify_target: Some("notify.mobile_app_head_grower".into()),
+        last_fired_at: None,
+    })?;
+    store.upsert_alert_rule(&AlertRule {
+        id: "rule-tank-low".into(),
+        name: "Low Feed Reservoir Alert".into(),
+        enabled: true,
+        room_id: None,
+        metric: "tank_low".into(),
+        threshold: 25.0,
+        severity: AlertSeverity::Critical,
+        cooldown_min: 15,
+        notify_target: Some("notify.mobile_app_head_grower".into()),
+        last_fired_at: None,
+    })?;
+
     store.raise_alert(
         "CS-206",
         AlertSeverity::Warning,

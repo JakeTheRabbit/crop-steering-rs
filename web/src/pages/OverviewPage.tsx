@@ -2,23 +2,40 @@ import * as React from "react";
 import {
   Activity,
   AlertTriangle,
+  Bot,
   Droplets,
   Flame,
   Gauge,
   Moon,
+  ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Thermometer,
   Waves,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
-import type { OverviewResponse, Phase, RoomBundle, Zone, ZoneParams } from "@/lib/types";
+import type {
+  AiAdvisoryReport,
+  OverviewResponse,
+  Phase,
+  RoomBundle,
+  Zone,
+  ZoneParams,
+} from "@/lib/types";
 import { fmtRelativeMin, fmtTime } from "@/lib/utils";
 
 function phaseBadgeVariant(phase: Phase) {
@@ -55,6 +72,9 @@ export function OverviewPage({
     draft: ZoneParams;
   } | null>(null);
   const [savingQuick, setSavingQuick] = React.useState(false);
+  const [advisorReport, setAdvisorReport] =
+    React.useState<AiAdvisoryReport | null>(null);
+  const [advisorLoading, setAdvisorLoading] = React.useState(false);
 
   const visibleBundles: RoomBundle[] =
     selectedRoomId === "all"
@@ -78,6 +98,24 @@ export function OverviewPage({
     } finally {
       setSavingQuick(false);
     }
+  }
+
+  async function runAdvisor(roomId: string) {
+    setAdvisorLoading(true);
+    try {
+      const res = await api.aiAdvise(roomId);
+      setAdvisorReport(res.report);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "Advisor failed");
+    } finally {
+      setAdvisorLoading(false);
+    }
+  }
+
+  async function clearFaultLatch(roomId: string) {
+    await api.clearFault(roomId);
+    onNotify("Cleared CS-301 hardware fault latch (watering remains OFF until re-enabled)");
+    onRefresh();
   }
 
   return (
@@ -191,6 +229,31 @@ export function OverviewPage({
 
         return (
           <section key={room.id} className="space-y-4">
+            {/* Hardware Fault Banner if Latched */}
+            {room.hardware_fault_latch && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/50 bg-destructive/10 p-4 text-sm">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-destructive">
+                      CS-301 Hardware Fault Latch Active · {room.name}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      {room.hardware_fault_latch}. Physically verify all valves
+                      and pumps are OFF before clearing.
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => clearFaultLatch(room.id)}
+                >
+                  Verify & Clear Latch
+                </Button>
+              </div>
+            )}
+
             {/* Room Hero Header */}
             <Card>
               <CardContent className="p-5 space-y-4">
@@ -220,9 +283,6 @@ export function OverviewPage({
                       {!room.watering_enabled && (
                         <Badge variant="destructive">Watering Off</Badge>
                       )}
-                      {room.hardware_fault_latch && (
-                        <Badge variant="destructive">CS-301 Fault Latch</Badge>
-                      )}
                     </div>
                     <div className="flex items-center gap-2 max-w-xs">
                       <Progress value={dayPct} className="h-1.5" />
@@ -232,7 +292,7 @@ export function OverviewPage({
                     </div>
                   </div>
 
-                  {/* Live Environment & Tank Pills */}
+                  {/* Live Environment & Tank Pills + Read-Only Advisor Button */}
                   <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground tabular-nums">
                     <span className="inline-flex items-center gap-1.5">
                       <Thermometer className="h-3.5 w-3.5" />
@@ -270,6 +330,16 @@ export function OverviewPage({
                         {roomWater.toFixed(1)} L
                       </strong>
                     </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs"
+                      disabled={advisorLoading}
+                      onClick={() => runAdvisor(room.id)}
+                    >
+                      <Bot className="h-3.5 w-3.5" />
+                      {advisorLoading ? "Analyzing..." : "Room Advisor"}
+                    </Button>
                   </div>
                 </div>
               </CardContent>
@@ -280,7 +350,8 @@ export function OverviewPage({
               {zones.map((zone) => {
                 const budgetPct = Math.min(
                   100,
-                  (zone.live.daily_vol_l / Math.max(1, zone.params.max_daily_volume)) *
+                  (zone.live.daily_vol_l /
+                    Math.max(1, zone.params.max_daily_volume)) *
                     100,
                 );
                 const ecHigh =
@@ -299,7 +370,7 @@ export function OverviewPage({
                           onClick={() => onSelectZone(room.id, zone.id)}
                           className="text-left cursor-pointer"
                         >
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant={phaseBadgeVariant(zone.live.phase)}>
                               {zone.live.phase}
                             </Badge>
@@ -308,6 +379,17 @@ export function OverviewPage({
                             )}
                             {!zone.enabled && (
                               <Badge variant="destructive">Paused</Badge>
+                            )}
+                            {zone.live.backed_up && (
+                              <Badge variant="destructive">Drain CS-310</Badge>
+                            )}
+                            {zone.live.last_suggestion?.changed && (
+                              <Badge
+                                variant="info"
+                                title={zone.live.last_suggestion.rationale}
+                              >
+                                <Sparkles className="h-3 w-3" /> Vmax
+                              </Badge>
                             )}
                           </div>
                           <CardTitle className="mt-2 text-base group-hover:underline">
@@ -333,7 +415,6 @@ export function OverviewPage({
                     </CardHeader>
 
                     <CardContent className="space-y-4">
-                      {/* Primary VWC & EC Readout */}
                       <div className="grid grid-cols-2 gap-3">
                         <div className="rounded-lg bg-muted/60 p-3">
                           <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -370,7 +451,6 @@ export function OverviewPage({
                         </div>
                       </div>
 
-                      {/* Dryback & Daily Budget */}
                       <div className="space-y-1.5 text-xs">
                         <div className="flex items-center justify-between text-muted-foreground tabular-nums">
                           <span>
@@ -400,7 +480,6 @@ export function OverviewPage({
                         />
                       </div>
 
-                      {/* Status Line */}
                       <div className="flex items-center justify-between pt-1 border-t text-xs">
                         <span className="truncate text-muted-foreground pr-2">
                           {zone.live.blocked_by ?? zone.live.status_label}
@@ -429,6 +508,9 @@ export function OverviewPage({
           <CardTitle className="text-sm font-medium">
             Recent Watering Shots
           </CardTitle>
+          <CardDescription>
+            Latest verified pump/valve shots across all rooms
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="divide-y text-sm">
@@ -459,6 +541,49 @@ export function OverviewPage({
         </CardContent>
       </Card>
 
+      {/* Read-Only AI / Deterministic Advisor Dialog */}
+      <Dialog
+        open={advisorReport !== null}
+        onOpenChange={(o) => !o && setAdvisorReport(null)}
+        title="Steering Advisor Report (Read-Only)"
+        description={
+          advisorReport
+            ? `Source: ${advisorReport.source} · Budget: ${advisorReport.calls_used_today}/${advisorReport.daily_budget} calls today. Never operates hardware.`
+            : undefined
+        }
+        footer={
+          <Button onClick={() => setAdvisorReport(null)}>Close</Button>
+        }
+      >
+        {advisorReport && (
+          <div className="space-y-4 text-sm">
+            <div className="rounded-lg bg-muted/60 p-3 whitespace-pre-wrap text-xs leading-relaxed">
+              {advisorReport.summary}
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Observations
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-xs">
+                {advisorReport.observations.map((o, i) => (
+                  <li key={i}>{o}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Bounded Recommendations
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-xs">
+                {advisorReport.recommendations.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
       {/* Quick Edit Slide-Over Sheet */}
       <Sheet
         open={quickZone !== null}
@@ -468,6 +593,36 @@ export function OverviewPage({
       >
         {quickZone && (
           <div className="space-y-4">
+            {quickZone.zone.live.last_suggestion?.changed && (
+              <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 space-y-2 text-xs">
+                <p className="font-medium text-sky-700 dark:text-sky-300 flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5" /> Auto-Setpoint Suggestion
+                </p>
+                <p className="text-muted-foreground">
+                  {quickZone.zone.live.last_suggestion.rationale}
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    const sug = quickZone.zone.live.last_suggestion!;
+                    setQuickZone({
+                      ...quickZone,
+                      draft: {
+                        ...quickZone.draft,
+                        field_capacity: sug.field_capacity,
+                        p1_target: sug.p1_target,
+                        p2_threshold: sug.p2_threshold,
+                      },
+                    });
+                  }}
+                >
+                  Load Suggestion into Draft
+                </Button>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>P1 Target VWC (%)</Label>

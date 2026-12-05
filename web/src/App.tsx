@@ -9,6 +9,7 @@ import {
   Menu,
   Moon,
   OctagonX,
+  Search,
   Settings,
   Sliders,
   Sprout,
@@ -17,6 +18,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import type { OverviewResponse } from "@/lib/types";
@@ -62,6 +64,8 @@ export function App() {
     roomName: string;
     next: boolean;
   } | null>(null);
+  const [cmdOpen, setCmdOpen] = React.useState(false);
+  const [cmdQuery, setCmdQuery] = React.useState("");
 
   const notify = React.useCallback((msg: string) => {
     setToast(msg);
@@ -77,6 +81,19 @@ export function App() {
     document.documentElement.classList.toggle("dark", dark);
     localStorage.setItem("cs-theme", dark ? "dark" : "light");
   }, [dark]);
+
+  // Ctrl+K / Cmd+K Quick Jump Command Palette
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+        setCmdQuery("");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const refresh = React.useCallback(async () => {
     try {
@@ -117,7 +134,7 @@ export function App() {
     { id: "targets", label: "Targets", icon: Sliders },
     { id: "plan", label: "Grow Plan & Timers", icon: CalendarClock },
     { id: "dosing", label: "Dosing & Tank", icon: Beaker },
-    { id: "history", label: "History & Audit", icon: History },
+    { id: "history", label: "History & Analytics", icon: History },
     {
       id: "alerts",
       label: "Alerts & Codes",
@@ -126,6 +143,47 @@ export function App() {
     },
     { id: "settings", label: "Settings", icon: Settings },
   ];
+
+  // Command palette entries
+  const cmdItems = React.useMemo(() => {
+    const items: { label: string; group: string; run: () => void }[] = [];
+    for (const nav of navItems) {
+      items.push({
+        label: nav.label,
+        group: "Pages",
+        run: () => {
+          setActiveZone(null);
+          setPage(nav.id);
+          setCmdOpen(false);
+        },
+      });
+    }
+    for (const b of overview?.rooms ?? []) {
+      items.push({
+        label: b.room.name,
+        group: "Rooms",
+        run: () => {
+          setSelectedRoomId(b.room.id);
+          setActiveZone(null);
+          setPage("overview");
+          setCmdOpen(false);
+        },
+      });
+      for (const z of b.zones) {
+        items.push({
+          label: `${b.room.name} · ${z.name} (${z.live.phase})`,
+          group: "Zones",
+          run: () => {
+            setSelectedRoomId(b.room.id);
+            setActiveZone({ roomId: b.room.id, zoneId: z.id });
+            setCmdOpen(false);
+          },
+        });
+      }
+    }
+    const q = cmdQuery.trim().toLowerCase();
+    return q ? items.filter((i) => i.label.toLowerCase().includes(q)) : items;
+  }, [overview, cmdQuery]);
 
   async function confirmStopAll() {
     if (!stopConfirmRoom) return;
@@ -223,7 +281,6 @@ export function App() {
           })}
         </nav>
 
-        {/* Footer Safety Note */}
         <div className="border-t p-3 text-[11px] text-muted-foreground">
           Software controls never replace physical fail-closed valves or an
           electrical E-stop.
@@ -248,6 +305,18 @@ export function App() {
             ) : (
               <Badge variant="success">Live Home Assistant</Badge>
             )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="hidden md:inline-flex h-7 text-xs text-muted-foreground"
+              onClick={() => {
+                setCmdQuery("");
+                setCmdOpen(true);
+              }}
+            >
+              <Search className="h-3 w-3" /> Jump to...{" "}
+              <kbd className="ml-1 rounded bg-muted px-1 text-[10px]">Ctrl+K</kbd>
+            </Button>
             {overview?.demo_mode && (
               <Button
                 variant="outline"
@@ -398,6 +467,7 @@ export function App() {
             />
           ) : page === "history" ? (
             <HistoryPage
+              overview={overview}
               selectedRoomId={selectedRoomId}
               onRefresh={refresh}
               onNotify={notify}
@@ -420,6 +490,44 @@ export function App() {
           {toast}
         </div>
       )}
+
+      {/* Ctrl+K Quick Jump Command Palette */}
+      <Dialog
+        open={cmdOpen}
+        onOpenChange={setCmdOpen}
+        title="Jump to Room, Zone, or Page"
+        description="Type to filter and press click to navigate immediately."
+      >
+        <div className="space-y-3">
+          <Input
+            autoFocus
+            placeholder="Search rooms, zones, targets, dosing, alerts..."
+            value={cmdQuery}
+            onChange={(e) => setCmdQuery(e.target.value)}
+          />
+          <div className="max-h-64 overflow-y-auto divide-y rounded-lg border text-sm">
+            {cmdItems.length === 0 ? (
+              <p className="p-4 text-center text-xs text-muted-foreground">
+                No matches found.
+              </p>
+            ) : (
+              cmdItems.map((item, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={item.run}
+                  className="flex w-full items-center justify-between px-3 py-2 text-left hover:bg-accent cursor-pointer"
+                >
+                  <span>{item.label}</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {item.group}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </Dialog>
 
       {/* Confirm Stop All Dialog */}
       <Dialog
