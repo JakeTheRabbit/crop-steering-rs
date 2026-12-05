@@ -170,6 +170,133 @@ impl HardwareBackend for HomeAssistantClient {
         .await
     }
 
+    async fn set_climate(
+        &self,
+        entity_id: &str,
+        hvac_mode: &str,
+        temperature_c: Option<f64>,
+    ) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("");
+        if domain == "climate" {
+            self.call_service(
+                "climate",
+                "set_hvac_mode",
+                serde_json::json!({ "entity_id": entity_id, "hvac_mode": hvac_mode }),
+            )
+            .await?;
+            if let Some(t) = temperature_c
+                && hvac_mode != "off"
+            {
+                self.call_service(
+                    "climate",
+                    "set_temperature",
+                    serde_json::json!({ "entity_id": entity_id, "temperature": t }),
+                )
+                .await?;
+            }
+            Ok(())
+        } else {
+            let _ = self
+                .set_switch_with_readback(entity_id, hvac_mode != "off")
+                .await?;
+            Ok(())
+        }
+    }
+
+    async fn set_humidifier(
+        &self,
+        entity_id: &str,
+        on: bool,
+        target_rh: Option<f64>,
+    ) -> Result<()> {
+        let domain = entity_id.split('.').next().unwrap_or("");
+        if domain == "humidifier" {
+            self.call_service(
+                "humidifier",
+                if on { "turn_on" } else { "turn_off" },
+                serde_json::json!({ "entity_id": entity_id }),
+            )
+            .await?;
+            if let Some(rh) = target_rh
+                && on
+            {
+                let _ = self
+                    .call_service(
+                        "humidifier",
+                        "set_humidity",
+                        serde_json::json!({ "entity_id": entity_id, "humidity": rh.round() }),
+                    )
+                    .await;
+            }
+            Ok(())
+        } else {
+            let _ = self.set_switch_with_readback(entity_id, on).await?;
+            Ok(())
+        }
+    }
+
+    async fn set_fan_percentage(&self, entity_id: &str, percentage: u8) -> Result<()> {
+        let pct = percentage.min(100);
+        let domain = entity_id.split('.').next().unwrap_or("");
+        match domain {
+            "fan" => {
+                if pct == 0 {
+                    self.call_service("fan", "turn_off", serde_json::json!({ "entity_id": entity_id }))
+                        .await
+                } else {
+                    self.call_service(
+                        "fan",
+                        "set_percentage",
+                        serde_json::json!({ "entity_id": entity_id, "percentage": pct }),
+                    )
+                    .await
+                }
+            }
+            "number" | "input_number" => self.set_number(entity_id, pct as f64).await,
+            _ => {
+                let _ = self.set_switch_with_readback(entity_id, pct > 0).await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_light_brightness_pct(
+        &self,
+        entity_id: &str,
+        on: bool,
+        brightness_pct: u8,
+    ) -> Result<()> {
+        let pct = brightness_pct.min(100);
+        let domain = entity_id.split('.').next().unwrap_or("");
+        match domain {
+            "light" => {
+                if !on || pct == 0 {
+                    self.call_service(
+                        "light",
+                        "turn_off",
+                        serde_json::json!({ "entity_id": entity_id }),
+                    )
+                    .await
+                } else {
+                    self.call_service(
+                        "light",
+                        "turn_on",
+                        serde_json::json!({ "entity_id": entity_id, "brightness_pct": pct }),
+                    )
+                    .await
+                }
+            }
+            "number" | "input_number" => {
+                self.set_number(entity_id, if on { pct as f64 } else { 0.0 })
+                    .await
+            }
+            _ => {
+                let _ = self.set_switch_with_readback(entity_id, on && pct > 0).await?;
+                Ok(())
+            }
+        }
+    }
+
     async fn search_entities(
         &self,
         query: &str,

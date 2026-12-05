@@ -46,6 +46,27 @@ export interface HardwareMapping {
   humidity_entity: string | null;
   external_hold_entities: string[];
   watchdog_helper_entity?: string | null;
+  // Extended Environmental Sensors (HA)
+  leaf_temp_entity?: string | null;
+  root_temp_entity?: string | null;
+  co2_entity?: string | null;
+  ppfd_entity?: string | null;
+  dli_entity?: string | null;
+  air_velocity_entity?: string | null;
+  vpd_entity?: string | null;
+  leaf_vpd_entity?: string | null;
+  dew_point_entity?: string | null;
+  // Extended Environmental Actuators (HA)
+  ac_climate_entity?: string | null;
+  heater_entity?: string | null;
+  dehumidifier_1_entity?: string | null;
+  dehumidifier_2_entity?: string | null;
+  humidifier_entity?: string | null;
+  co2_valve_entity?: string | null;
+  exhaust_fan_entity?: string | null;
+  intake_fan_entity?: string | null;
+  circ_fan_entity?: string | null;
+  light_dimmer_entity?: string | null;
 }
 
 export interface RoomEnvironment {
@@ -58,6 +79,148 @@ export interface RoomEnvironment {
   tank_litres: number | null;
   tank_capacity_l: number;
   lights_on: boolean;
+  // Extended Environmental Readings
+  leaf_temp_c?: number | null;
+  root_temp_c?: number | null;
+  leaf_vpd_kpa?: number | null;
+  dew_point_c?: number | null;
+  co2_ppm?: number | null;
+  ppfd_umol?: number | null;
+  dli_mol?: number | null;
+  air_velocity_ms?: number | null;
+  // Live Actuator Feedback
+  ac_mode?: string;
+  ac_setpoint_c?: number | null;
+  ac_pid_output_pct?: number;
+  dehu_1_on?: boolean;
+  dehu_2_on?: boolean;
+  humidifier_on?: boolean;
+  co2_injecting?: boolean;
+  exhaust_fan_pct?: number;
+  intake_fan_pct?: number;
+  circ_fan_pct?: number;
+  light_dimmer_pct?: number;
+}
+
+export interface ClimateControlConfig {
+  enabled: boolean;
+  follow_recipe_id: string | null;
+  target_temp_c: number;
+  target_rh_pct: number;
+  target_vpd_kpa: number;
+  target_co2_ppm: number;
+  target_ppfd: number;
+  target_air_velocity_ms: number;
+  leaf_temp_offset_c: number;
+  max_fixture_ppfd: number;
+  ac_kp: number;
+  ac_ki: number;
+  ac_kd: number;
+  temp_deadband_c: number;
+  rh_deadband_pct: number;
+  co2_deadband_ppm: number;
+  min_ac_cycle_min: number;
+  co2_exhaust_interlock: boolean;
+  max_co2_safety_ppm: number;
+  high_temp_dim_c: number;
+  high_temp_cutoff_c: number;
+  exhaust_min_pct: number;
+  exhaust_max_pct: number;
+  intake_ratio: number;
+  night_vent_enabled: boolean;
+  pid_integral?: number;
+  pid_prev_error?: number;
+  last_decision_reasons?: string[];
+}
+
+export interface ManualClimateCommand {
+  ac_mode?: string;
+  ac_setpoint_c?: number;
+  dehu_1_on?: boolean;
+  dehu_2_on?: boolean;
+  humidifier_on?: boolean;
+  co2_injecting?: boolean;
+  exhaust_fan_pct?: number;
+  intake_fan_pct?: number;
+  circ_fan_pct?: number;
+  lights_on?: boolean;
+  light_dimmer_pct?: number;
+}
+
+export interface HaClimateDiscoveryReport {
+  scanned_count: number;
+  matched_count: number;
+  suggested: HardwareMapping;
+  candidates: HaEntity[];
+}
+
+export interface HourlySetpoint {
+  hour: number;
+  lights_on: boolean;
+  ppfd: number;
+  temp_c: number;
+  rh_pct: number;
+  vpd_kpa: number;
+  co2_ppm: number;
+  feed_ec: number;
+  feed_ph: number;
+  p1_target_vwc: number;
+  p2_threshold_vwc: number;
+  dryback_target_pct: number;
+  pore_ec_target: number;
+  p2_shot_size_pct: number;
+  steering_mode: SteeringMode;
+}
+
+export interface RecipeStage {
+  id: string;
+  name: string;
+  start_day: number;
+  end_day: number;
+  steering_mode: SteeringMode;
+  lights_on_hour: number;
+  lights_off_hour: number;
+  sunrise_ramp_h: number;
+  sunset_ramp_h: number;
+  day_temp_c: number;
+  night_temp_c: number;
+  day_rh_pct: number;
+  night_rh_pct: number;
+  day_vpd_kpa: number;
+  night_vpd_kpa: number;
+  day_co2_ppm: number;
+  night_co2_ppm: number;
+  target_ppfd: number;
+  feed_ec: number;
+  feed_ph: number;
+  p1_target_vwc: number;
+  p2_threshold_vwc: number;
+  dryback_target_pct: number;
+  pore_ec_target: number;
+  p2_shot_size_pct: number;
+  athena_formula_note: string;
+  hourly_profile: HourlySetpoint[];
+}
+
+export interface DayHourlyOverride {
+  day: number;
+  note: string;
+  hours: HourlySetpoint[];
+}
+
+export interface StrainRecipe {
+  id: string;
+  strain: string;
+  breeder_or_lineage: string;
+  archetype: string;
+  substrate: SubstrateProfile;
+  total_days: number;
+  athena_line: string;
+  description: string;
+  tags: string[];
+  stages: RecipeStage[];
+  day_overrides: DayHourlyOverride[];
+  updated_at: string;
 }
 
 export interface AiPowers {
@@ -141,6 +304,7 @@ export interface Room {
   feed_ec_cal?: TwoPointCalibration | null;
   ai_powers?: AiPowers;
   ai_paused_until?: string | null;
+  climate?: ClimateControlConfig;
   hardware: HardwareMapping;
   env: RoomEnvironment;
   last_heartbeat: string;

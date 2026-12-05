@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
 > **[Launch the Live Full Interactive Demo → `https://jaketherabbit.github.io/crop-steering-rs/`](https://jaketherabbit.github.io/crop-steering-rs/)**
-> Runs 100% interactively in your browser — click `+30m` to step grow time, backtest strategies in the Digital Twin, run a 30s Emitter Catch Test in Floor Mode, log runoff spot-checks, pin a Golden Run, run AI Control cycles, export Grow Plan Recipe JSON, and toggle Light/Dark mode.
+> Runs 100% interactively in your browser — explore the 5 Athena Strain Recipes down to every hour of every day, control Room Climate (AC PID, Dehumidifiers, CO₂, Venting, Canopy Dimmer), backtest strategies in the Digital Twin, run a 30s Emitter Catch Test in Floor Mode, pin a Golden Run, and run AI Control cycles.
 
 **[What's Different](#how-it-differs)** · **[Full Feature List & Screenshots](#full-feature-list-with-screenshots)** · **[Video Walkthroughs](#video-walkthroughs)** · **[Quick Start](#quick-start)** · **[Architecture](#architecture)**
 
@@ -157,6 +157,28 @@
 - **Zero-dependency External Dead-Man Watchdog (`CS-617`)**: Ships [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) with 1-click Copy right in Settings. If the host loses power or crashes mid-shot, Home Assistant independently closes zone valves → main line → pump after `duration + grace_seconds`.
 
 ![Home Assistant Settings and Watchdog Blueprint](docs/media/08-settings-watchdog.png)
+
+---
+
+### 13. Strain Recipe Library · Hourly-Per-Day Studio (5 Athena Grow Guide Recipes)
+- Pre-loaded with **5 production Athena Grow Guide strain recipes** (*Permanent Marker*, *Cap Junky*, *Zoap*, *GMO Cookies*, *Gelato 41*) spanning **Athena Pro Line** and **Athena Blended Line** across Rockwool and Coco (56-, 63-, and 70-day cycles).
+- **Hour-by-Hour (`00:00–23:00`) Configuration for Every Day (`Day 1..N`)**: Edit **Lights ON/OFF**, **PPFD**, **Temp (°C)**, **RH (%)**, **VPD (kPa)**, **CO₂ (ppm)**, **Feed EC/pH**, **P1/P2 VWC%**, **Dryback%**, **Pore EC**, and **P2 Shot%** on any exact hour of any day — with bulk delta shifts, live 24h charts, per-day custom overrides (e.g., Day 21 Defoliation Recovery), Clone, Export/Import JSON, and 1-click **Apply to Room**.
+
+![Strain Recipe Library and Hourly Per-Day Studio](docs/media/16-strain-recipes.png)
+
+---
+
+### 14. Full Room Environmental Sensors & Home Assistant Climate Control (AC PID, Dehus, CO₂, Venting, Dimmer)
+- **Complete Room Sensor Suite**: Air Temp, Leaf IR Temp, Root Zone Temp, Humidity (RH), Dew Point, Air VPD, **Leaf VPD**, CO₂ (`ppm`), Canopy PPFD (`µmol/m²/s`), **DLI (`mol/m²/d`)**, Air Velocity (`m/s`), and Light Cycle / Dimmer %.
+- **Closed-Loop Home Assistant Environmental Control (`crates/engine/src/climate.rs` & `crates/controller/src/climate.rs`)**:
+  - **AC / HVAC PID Controller** (`climate.*` with configurable `Kp/Ki/Kd`, setpoint trim, and anti-short-cycling)
+  - **Staged Dehumidifiers (Stage 1 + Stage 2) & Mutually Exclusive Humidifier** (`humidifier.*` / `switch.*`)
+  - **CO₂ Injection with Lights-On, Exhaust-OFF & Hard Ceiling (`1800 ppm`) Safety Interlocks**
+  - **Negative-Pressure Room Venting** (Exhaust + Intake ratio + Canopy Circulation fans + Night RH purge)
+  - **Canopy LED Dimmer & Thermal Protection** (auto-dims lights at `31.5°C` and shuts off at `34.5°C`)
+  - **1-Click Home Assistant Auto-Discovery** (`POST /api/rooms/{room_id}/ha/discover-climate`) that scans your HA instance and maps all 20 environmental sensors & actuators automatically, plus **Hourly Strain Recipe Auto-Follow**.
+
+![Climate and Environmental Control Dashboard](docs/media/17-climate-control.png)
 
 ---
 

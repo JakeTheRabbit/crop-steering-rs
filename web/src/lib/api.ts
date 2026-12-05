@@ -10,16 +10,21 @@ import type {
   AppSettings,
   CatchTestResult,
   ChangeLogEntry,
+  ClimateControlConfig,
   DosingPump,
   ErrorCodeInfo,
   GrowPlan,
   GrowRun,
+  HaClimateDiscoveryReport,
   HaEntity,
+  HardwareMapping,
+  ManualClimateCommand,
   OverviewResponse,
   PlannedIntent,
   Room,
   ShotEvent,
   SpotCheckRecord,
+  StrainRecipe,
   SubstrateProfile,
   TimerProgram,
   TwinResult,
@@ -173,6 +178,75 @@ export const api = {
       `/api/runs/${runId}/golden`,
       () => demoApi.setGoldenRun(runId),
       { method: "POST" },
+    ),
+
+  // ---- Strain Recipe Library ----
+  listRecipes: () =>
+    req<{ recipes: StrainRecipe[] }>("/api/recipes", () =>
+      demoApi.listRecipes(),
+    ),
+
+  saveRecipe: (recipe: StrainRecipe) =>
+    req<{ recipe: StrainRecipe }>(
+      recipe.id ? `/api/recipes/${recipe.id}` : "/api/recipes",
+      () => demoApi.saveRecipe(recipe),
+      { method: recipe.id ? "PUT" : "POST", body: JSON.stringify(recipe) },
+    ),
+
+  deleteRecipe: (recipeId: string) =>
+    req<{ deleted: boolean }>(
+      `/api/recipes/${recipeId}`,
+      () => demoApi.deleteRecipe(recipeId),
+      { method: "DELETE" },
+    ),
+
+  applyRecipeToRoom: (
+    recipeId: string,
+    roomId: string,
+    enableClimateFollow = true,
+  ) =>
+    req<{ room: Room; plan: GrowPlan; zones_updated: number }>(
+      `/api/recipes/${recipeId}/apply`,
+      () => demoApi.applyRecipeToRoom(recipeId, roomId, enableClimateFollow),
+      {
+        method: "POST",
+        body: JSON.stringify({
+          room_id: roomId,
+          enable_climate_follow: enableClimateFollow,
+        }),
+      },
+    ),
+
+  // ---- Room Climate Control & HA Auto-Discovery ----
+  patchRoomClimate: (
+    roomId: string,
+    body: { climate?: ClimateControlConfig; hardware?: HardwareMapping },
+  ) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/climate`,
+      () => demoApi.patchRoomClimate(roomId, body),
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+
+  sendClimateCommand: (roomId: string, cmd: ManualClimateCommand) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/climate/command`,
+      () => demoApi.sendClimateCommand(roomId, cmd),
+      { method: "POST", body: JSON.stringify(cmd) },
+    ),
+
+  discoverHaClimate: (roomId: string, roomHint?: string, apply = false) =>
+    req<{
+      report: HaClimateDiscoveryReport;
+      applied: boolean;
+      room: Room;
+    }>(
+      `/api/rooms/${roomId}/ha/discover-climate`,
+      () => demoApi.discoverHaClimate(roomId, roomHint, apply),
+      {
+        method: "POST",
+        body: JSON.stringify({ room_hint: roomHint, apply }),
+      },
     ),
 
   aiAdvise: (roomId: string) =>

@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{AlertSeverity, FlowVerdict, Phase, TimerProgram, ZoneParams};
 use models::{
     ActiveShotRecord, AiDecision, AlertRecord, AlertRule, AppSettings, ChangeLogEntry, DosingPump,
-    GrowPlan, GrowRun, Room, ShotEvent, SpotCheckRecord, TelemetrySample, Zone,
+    GrowPlan, GrowRun, Room, ShotEvent, SpotCheckRecord, StrainRecipe, TelemetrySample, Zone,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -144,6 +144,11 @@ impl Store {
                 data_json TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_spot_checks_room_at ON spot_checks(room_id, at DESC);
+            CREATE TABLE IF NOT EXISTS strain_recipes (
+                id TEXT PRIMARY KEY,
+                strain TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -721,6 +726,47 @@ impl Store {
             .collect()
     }
 
+    // ---- Strain Recipe Library ----
+    pub fn list_recipes(&self) -> Result<Vec<StrainRecipe>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data_json FROM strain_recipes ORDER BY strain ASC")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse strain recipe"))
+            .collect()
+    }
+
+    pub fn get_recipe(&self, recipe_id: &str) -> Result<Option<StrainRecipe>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT data_json FROM strain_recipes WHERE id = ?1",
+                params![recipe_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.map(|j| serde_json::from_str(&j).context("parse strain recipe"))
+            .transpose()
+    }
+
+    pub fn upsert_recipe(&self, recipe: &StrainRecipe) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(recipe)?;
+        conn.execute(
+            "INSERT INTO strain_recipes (id, strain, data_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET strain = excluded.strain, data_json = excluded.data_json",
+            params![recipe.id, recipe.strain, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_recipe(&self, recipe_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM strain_recipes WHERE id = ?1", params![recipe_id])? > 0)
+    }
+
     // ---- Timers ----
     pub fn list_timers(&self, room_id: &str) -> Result<Vec<TimerProgram>> {
         let conn = self.conn.lock().unwrap();
@@ -908,7 +954,8 @@ impl Store {
              DELETE FROM timer_programs; DELETE FROM timer_fires;
              DELETE FROM grow_plans; DELETE FROM grow_runs;
              DELETE FROM dosing_pumps; DELETE FROM change_log;
-             DELETE FROM ai_decisions; DELETE FROM spot_checks;",
+             DELETE FROM ai_decisions; DELETE FROM spot_checks;
+             DELETE FROM strain_recipes;",
         )?;
         Ok(())
     }

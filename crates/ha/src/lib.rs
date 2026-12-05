@@ -1,4 +1,5 @@
 pub mod client;
+pub mod recipes_seed;
 pub mod simulator;
 
 use anyhow::Result;
@@ -63,6 +64,41 @@ pub trait HardwareBackend: Send + Sync {
 
     /// Write a string to an `input_text.*` helper (used for the external HA CS-617 dead-man watchdog).
     async fn set_input_text(&self, entity_id: &str, value: &str) -> Result<()>;
+
+    /// Control a Home Assistant `climate.*` AC / HVAC entity (hvac_mode + optional target °C).
+    async fn set_climate(
+        &self,
+        _entity_id: &str,
+        _hvac_mode: &str,
+        _temperature_c: Option<f64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Control a Home Assistant `humidifier.*` / dehumidifier or `switch.*` entity.
+    async fn set_humidifier(
+        &self,
+        _entity_id: &str,
+        _on: bool,
+        _target_rh: Option<f64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Control a Home Assistant `fan.*`, `number.*`, or `switch.*` ventilation / circulation fan (0..=100%).
+    async fn set_fan_percentage(&self, _entity_id: &str, _percentage: u8) -> Result<()> {
+        Ok(())
+    }
+
+    /// Control a Home Assistant `light.*` or `number.*` canopy fixture (on/off + brightness 0..=100%).
+    async fn set_light_brightness_pct(
+        &self,
+        _entity_id: &str,
+        _on: bool,
+        _brightness_pct: u8,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Search available HA entities by substring and optional domain.
     async fn search_entities(

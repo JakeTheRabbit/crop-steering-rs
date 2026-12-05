@@ -1,5 +1,6 @@
 pub mod actuator;
 pub mod ai;
+pub mod climate;
 pub mod monitors;
 pub mod safety;
 
@@ -163,6 +164,9 @@ impl Controller {
         );
         room.env.lights_on = photo.lights_on;
         room.prev_lights_on = Some(photo.lights_on);
+
+        // 2b. Poll extended environmental sensors, sync active Strain Recipe hour, and run closed-loop climate PID
+        let _ = climate::tick_room_climate(&self.store, self.backend.as_ref(), room, now, sim_minutes).await;
 
         let mut zones = self.store.list_zones(&room.id)?;
 

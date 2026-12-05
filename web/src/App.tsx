@@ -2,6 +2,7 @@ import * as React from "react";
 import {
   AlertTriangle,
   Beaker,
+  BookOpen,
   Bot,
   CalendarClock,
   FastForward,
@@ -15,6 +16,7 @@ import {
   Settings,
   Sliders,
   Smartphone,
+  Snowflake,
   Sprout,
   Sun,
   X,
@@ -29,11 +31,13 @@ import type { OverviewResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AiControlPage } from "@/pages/AiControlPage";
 import { AlertsPage } from "@/pages/AlertsPage";
+import { ClimatePage } from "@/pages/ClimatePage";
 import { DosingPage } from "@/pages/DosingPage";
 import { FloorModePage } from "@/pages/FloorModePage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { PlanTimersPage } from "@/pages/PlanTimersPage";
+import { RecipesPage } from "@/pages/RecipesPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { TargetsPage } from "@/pages/TargetsPage";
 import { TwinLabPage } from "@/pages/TwinLabPage";
@@ -41,6 +45,8 @@ import { ZoneDetailPage } from "@/pages/ZoneDetailPage";
 
 type NavPage =
   | "overview"
+  | "climate"
+  | "recipes"
   | "targets"
   | "twin"
   | "floor"
@@ -62,6 +68,8 @@ export function App() {
     const p = initialSearch.get("page");
     if (
       p === "overview" ||
+      p === "climate" ||
+      p === "recipes" ||
       p === "targets" ||
       p === "twin" ||
       p === "floor" ||
@@ -170,6 +178,8 @@ export function App() {
     badge?: number;
   }[] = [
     { id: "overview", label: "Overview", mobileLabel: "Overview", icon: LayoutDashboard },
+    { id: "climate", label: "Climate & Env", mobileLabel: "Climate", icon: Snowflake },
+    { id: "recipes", label: "Strain Recipes", mobileLabel: "Recipes", icon: BookOpen },
     { id: "targets", label: "Targets", mobileLabel: "Targets", icon: Sliders },
     { id: "twin", label: "Digital Twin & Radar", mobileLabel: "Digital Twin", icon: FlaskConical },
     { id: "floor", label: "Floor Mode", mobileLabel: "Floor Mode", icon: Smartphone },
@@ -262,9 +272,9 @@ export function App() {
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
+    { id: "climate", label: "Climate", icon: Snowflake },
+    { id: "recipes", label: "Recipes", icon: BookOpen },
     { id: "floor", label: "Floor", icon: Smartphone },
-    { id: "twin", label: "Twin", icon: FlaskConical },
-    { id: "ai", label: "AI", icon: Bot },
   ];
 
   const secondaryMobileNav = navItems.filter(
@@ -499,6 +509,20 @@ export function App() {
               onSelectZone={(roomId, zoneId) =>
                 setActiveZone({ roomId, zoneId })
               }
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "climate" ? (
+            <ClimatePage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "recipes" ? (
+            <RecipesPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
               onRefresh={refresh}
               onNotify={notify}
             />

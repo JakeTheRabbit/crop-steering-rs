@@ -30,6 +30,46 @@ pub struct HardwareMapping {
     /// Optional HA input_text entity for the external dead-man watchdog blueprint (CS-617).
     #[serde(default)]
     pub watchdog_helper_entity: Option<String>,
+    // ---- Extended Environmental Sensors (HA) ----
+    #[serde(default)]
+    pub leaf_temp_entity: Option<String>,
+    #[serde(default)]
+    pub root_temp_entity: Option<String>,
+    #[serde(default)]
+    pub co2_entity: Option<String>,
+    #[serde(default)]
+    pub ppfd_entity: Option<String>,
+    #[serde(default)]
+    pub dli_entity: Option<String>,
+    #[serde(default)]
+    pub air_velocity_entity: Option<String>,
+    #[serde(default)]
+    pub vpd_entity: Option<String>,
+    #[serde(default)]
+    pub leaf_vpd_entity: Option<String>,
+    #[serde(default)]
+    pub dew_point_entity: Option<String>,
+    // ---- Extended Environmental Controls / Actuators (HA) ----
+    #[serde(default)]
+    pub ac_climate_entity: Option<String>,
+    #[serde(default)]
+    pub heater_entity: Option<String>,
+    #[serde(default)]
+    pub dehumidifier_1_entity: Option<String>,
+    #[serde(default)]
+    pub dehumidifier_2_entity: Option<String>,
+    #[serde(default)]
+    pub humidifier_entity: Option<String>,
+    #[serde(default)]
+    pub co2_valve_entity: Option<String>,
+    #[serde(default)]
+    pub exhaust_fan_entity: Option<String>,
+    #[serde(default)]
+    pub intake_fan_entity: Option<String>,
+    #[serde(default)]
+    pub circ_fan_entity: Option<String>,
+    #[serde(default)]
+    pub light_dimmer_entity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +83,46 @@ pub struct RoomEnvironment {
     pub tank_litres: Option<f64>,
     pub tank_capacity_l: f64,
     pub lights_on: bool,
+    // ---- Extended Environmental Readings ----
+    #[serde(default)]
+    pub leaf_temp_c: Option<f64>,
+    #[serde(default)]
+    pub root_temp_c: Option<f64>,
+    #[serde(default)]
+    pub leaf_vpd_kpa: Option<f64>,
+    #[serde(default)]
+    pub dew_point_c: Option<f64>,
+    #[serde(default)]
+    pub co2_ppm: Option<f64>,
+    #[serde(default)]
+    pub ppfd_umol: Option<f64>,
+    #[serde(default)]
+    pub dli_mol: Option<f64>,
+    #[serde(default)]
+    pub air_velocity_ms: Option<f64>,
+    // ---- Live Environmental Actuator Feedback ----
+    #[serde(default)]
+    pub ac_mode: String,
+    #[serde(default)]
+    pub ac_setpoint_c: Option<f64>,
+    #[serde(default)]
+    pub ac_pid_output_pct: f64,
+    #[serde(default)]
+    pub dehu_1_on: bool,
+    #[serde(default)]
+    pub dehu_2_on: bool,
+    #[serde(default)]
+    pub humidifier_on: bool,
+    #[serde(default)]
+    pub co2_injecting: bool,
+    #[serde(default)]
+    pub exhaust_fan_pct: u8,
+    #[serde(default)]
+    pub intake_fan_pct: u8,
+    #[serde(default)]
+    pub circ_fan_pct: u8,
+    #[serde(default)]
+    pub light_dimmer_pct: u8,
 }
 
 impl Default for RoomEnvironment {
@@ -57,6 +137,98 @@ impl Default for RoomEnvironment {
             tank_litres: Some(296.0),
             tank_capacity_l: 400.0,
             lights_on: true,
+            leaf_temp_c: Some(24.0),
+            root_temp_c: Some(21.4),
+            leaf_vpd_kpa: Some(1.01),
+            dew_point_c: Some(17.3),
+            co2_ppm: Some(1280.0),
+            ppfd_umol: Some(980.0),
+            dli_mol: Some(42.3),
+            air_velocity_ms: Some(0.55),
+            ac_mode: "cool".into(),
+            ac_setpoint_c: Some(25.5),
+            ac_pid_output_pct: 22.0,
+            dehu_1_on: true,
+            dehu_2_on: false,
+            humidifier_on: false,
+            co2_injecting: false,
+            exhaust_fan_pct: 15,
+            intake_fan_pct: 12,
+            circ_fan_pct: 65,
+            light_dimmer_pct: 85,
+        }
+    }
+}
+
+/// Per-room Closed-Loop Climate & Environmental Automation configuration (AC PID, Dehus, CO2, Venting, Dimming).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClimateControlConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub follow_recipe_id: Option<String>,
+    pub target_temp_c: f64,
+    pub target_rh_pct: f64,
+    pub target_vpd_kpa: f64,
+    pub target_co2_ppm: f64,
+    pub target_ppfd: f64,
+    pub target_air_velocity_ms: f64,
+    pub leaf_temp_offset_c: f64,
+    pub max_fixture_ppfd: f64,
+    pub ac_kp: f64,
+    pub ac_ki: f64,
+    pub ac_kd: f64,
+    pub temp_deadband_c: f64,
+    pub rh_deadband_pct: f64,
+    pub co2_deadband_ppm: f64,
+    pub min_ac_cycle_min: u32,
+    pub co2_exhaust_interlock: bool,
+    pub max_co2_safety_ppm: f64,
+    pub high_temp_dim_c: f64,
+    pub high_temp_cutoff_c: f64,
+    pub exhaust_min_pct: f64,
+    pub exhaust_max_pct: f64,
+    pub intake_ratio: f64,
+    pub night_vent_enabled: bool,
+    #[serde(default)]
+    pub pid_integral: f64,
+    #[serde(default)]
+    pub pid_prev_error: f64,
+    #[serde(default)]
+    pub last_decision_reasons: Vec<String>,
+}
+
+impl Default for ClimateControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            follow_recipe_id: Some("recipe-permanent-marker".into()),
+            target_temp_c: 27.2,
+            target_rh_pct: 63.0,
+            target_vpd_kpa: 1.33,
+            target_co2_ppm: 1350.0,
+            target_ppfd: 1020.0,
+            target_air_velocity_ms: 0.6,
+            leaf_temp_offset_c: -1.4,
+            max_fixture_ppfd: 1200.0,
+            ac_kp: 18.0,
+            ac_ki: 1.2,
+            ac_kd: 4.0,
+            temp_deadband_c: 0.5,
+            rh_deadband_pct: 2.5,
+            co2_deadband_ppm: 50.0,
+            min_ac_cycle_min: 5,
+            co2_exhaust_interlock: true,
+            max_co2_safety_ppm: 1800.0,
+            high_temp_dim_c: 31.5,
+            high_temp_cutoff_c: 34.5,
+            exhaust_min_pct: 10.0,
+            exhaust_max_pct: 100.0,
+            intake_ratio: 0.85,
+            night_vent_enabled: true,
+            pid_integral: 0.0,
+            pid_prev_error: 0.0,
+            last_decision_reasons: vec!["Climate holding inside target deadbands".into()],
         }
     }
 }
@@ -178,6 +350,8 @@ pub struct Room {
     pub ai_powers: AiPowers,
     #[serde(default)]
     pub ai_paused_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub climate: ClimateControlConfig,
     pub hardware: HardwareMapping,
     pub env: RoomEnvironment,
     pub last_heartbeat: DateTime<Utc>,
@@ -584,4 +758,85 @@ pub struct RoomBundle {
     pub timers: Vec<TimerProgram>,
     pub plan: Option<GrowPlan>,
     pub dosing_pumps: Vec<DosingPump>,
+}
+
+// ---- Strain Recipe Library (Hourly per Day × Full Environment & Steering Control) ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlySetpoint {
+    pub hour: u8, // 0..=23
+    pub lights_on: bool,
+    pub ppfd: f64,
+    pub temp_c: f64,
+    pub rh_pct: f64,
+    pub vpd_kpa: f64,
+    pub co2_ppm: f64,
+    pub feed_ec: f64,
+    pub feed_ph: f64,
+    pub p1_target_vwc: f64,
+    pub p2_threshold_vwc: f64,
+    pub dryback_target_pct: f64,
+    pub pore_ec_target: f64,
+    pub p2_shot_size_pct: f64,
+    pub steering_mode: SteeringMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeStage {
+    pub id: String,
+    pub name: String,
+    pub start_day: u32,
+    pub end_day: u32,
+    pub steering_mode: SteeringMode,
+    pub lights_on_hour: u8,
+    pub lights_off_hour: u8,
+    pub sunrise_ramp_h: u8,
+    pub sunset_ramp_h: u8,
+    pub day_temp_c: f64,
+    pub night_temp_c: f64,
+    pub day_rh_pct: f64,
+    pub night_rh_pct: f64,
+    pub day_vpd_kpa: f64,
+    pub night_vpd_kpa: f64,
+    pub day_co2_ppm: f64,
+    pub night_co2_ppm: f64,
+    pub target_ppfd: f64,
+    pub feed_ec: f64,
+    pub feed_ph: f64,
+    pub p1_target_vwc: f64,
+    pub p2_threshold_vwc: f64,
+    pub dryback_target_pct: f64,
+    pub pore_ec_target: f64,
+    pub p2_shot_size_pct: f64,
+    #[serde(default)]
+    pub athena_formula_note: String,
+    /// Full 24-hour (`0..=23`) setpoint schedule for every day in this stage.
+    #[serde(default)]
+    pub hourly_profile: Vec<HourlySetpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayHourlyOverride {
+    pub day: u32,
+    #[serde(default)]
+    pub note: String,
+    pub hours: Vec<HourlySetpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrainRecipe {
+    pub id: String,
+    pub strain: String,
+    pub breeder_or_lineage: String,
+    pub archetype: String,
+    pub substrate: SubstrateProfile,
+    pub total_days: u32,
+    pub athena_line: String,
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub stages: Vec<RecipeStage>,
+    #[serde(default)]
+    pub day_overrides: Vec<DayHourlyOverride>,
+    pub updated_at: DateTime<Utc>,
 }

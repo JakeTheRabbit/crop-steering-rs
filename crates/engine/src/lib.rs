@@ -4,6 +4,7 @@
 //! flushing, shot duration capping, flow reconciliation, pump capacity guards, timer
 //! projection, probe fusion, canonical unit conversion, and the CS-xxx error catalog.
 
+pub mod climate;
 pub mod clock;
 pub mod decide;
 pub mod error_codes;
@@ -19,6 +20,10 @@ pub mod types;
 pub mod units;
 pub mod validation;
 
+pub use climate::{
+    ClimateDecision, ClimatePidConfig, ClimateSnapshot, ClimateTargets, compute_air_vpd,
+    compute_dew_point, compute_dli_from_ppfd, compute_leaf_vpd, evaluate_climate_control, svp_kpa,
+};
 pub use clock::{PhotoperiodState, compute_photoperiod};
 pub use decide::{decide, ec_adjust, ec_pid, next_shot_size, settled_reading, waiting_for};
 pub use error_codes::{AlertSeverity, ErrorCodeInfo, error_code_catalog, lookup_error_code};

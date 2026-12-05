@@ -5,7 +5,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
-use crop_steering_controller::{Controller, ai, safety};
+use crop_steering_controller::{Controller, ai, climate, safety};
 use crop_steering_engine::{
     SteeringMode, SubstrateProfile, TimerProgram, TwinSampleInput, ZoneHealthRadar, ZoneParams,
     analyze_dryback, analyze_zone_radar, compute_pump_calibration, compute_two_point_calibration,
@@ -14,10 +14,12 @@ use crop_steering_engine::{
 };
 use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::client::HomeAssistantClient;
+use crop_steering_ha::recipes_seed::{build_stage_hourly_profile, ensure_default_recipes_seeded};
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
-    AiPowers, AlertRule, AppSettings, ChangeLogEntry, GrowPlan, GrowRun, HardwareMapping,
-    IrrigationMode, Room, RoomBundle, RoomEnvironment, SpotCheckRecord, Zone, ZoneLiveState,
+    AiPowers, AlertRule, AppSettings, ChangeLogEntry, ClimateControlConfig, GrowPlan,
+    GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, Room, RoomBundle, RoomEnvironment,
+    SpotCheckRecord, StrainRecipe, Zone, ZoneLiveState,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rooms/{room_id}/clear-fault", post(clear_fault))
         .route("/api/rooms/{room_id}/analytics", get(room_analytics))
         .route("/api/rooms/{room_id}/radar", get(room_radar))
+        .route("/api/rooms/{room_id}/climate", patch(patch_room_climate))
+        .route(
+            "/api/rooms/{room_id}/climate/command",
+            post(send_climate_command),
+        )
+        .route(
+            "/api/rooms/{room_id}/ha/discover-climate",
+            post(discover_room_climate),
+        )
         .route("/api/rooms/{room_id}/spot-checks", get(list_spot_checks))
         .route("/api/rooms/{room_id}/ai-advise", post(ai_advise))
         .route("/api/rooms/{room_id}/ai/run", post(ai_run_cycle))
@@ -98,6 +109,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/shots", get(list_shots))
         .route("/api/runs", get(list_runs).post(save_run))
         .route("/api/runs/{run_id}/golden", post(set_golden_run))
+        .route("/api/recipes", get(list_recipes).post(save_recipe))
+        .route(
+            "/api/recipes/{recipe_id}",
+            put(update_recipe).delete(delete_recipe),
+        )
+        .route("/api/recipes/{recipe_id}/apply", post(apply_recipe_to_room))
         .route("/api/alerts", get(list_alerts))
         .route("/api/alerts/{alert_id}/dismiss", post(dismiss_alert))
         .route("/api/alert-rules", get(list_alert_rules).post(upsert_alert_rule))
@@ -229,6 +246,7 @@ async fn create_room(
         feed_ec_cal: None,
         ai_powers: AiPowers::default(),
         ai_paused_until: None,
+        climate: ClimateControlConfig::default(),
         hardware: HardwareMapping::default(),
         env: RoomEnvironment::default(),
         last_heartbeat: now,
@@ -1607,6 +1625,291 @@ async fn demo_reset(State(st): State<AppState>) -> ApiResult<Value> {
         .map_err(internal)?;
     seed_demo_data(&st.controller.store).map_err(internal)?;
     Ok(Json(json!({ "reset": true })))
+}
+
+// ---- Strain Recipe Library ----
+
+async fn list_recipes(State(st): State<AppState>) -> ApiResult<Value> {
+    let _ = ensure_default_recipes_seeded(&st.controller.store);
+    let recipes = st.controller.store.list_recipes().map_err(internal)?;
+    Ok(Json(json!({ "recipes": recipes })))
+}
+
+async fn save_recipe(
+    State(st): State<AppState>,
+    Json(mut recipe): Json<StrainRecipe>,
+) -> ApiResult<Value> {
+    if recipe.id.trim().is_empty() {
+        let slug: String = recipe
+            .strain
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        recipe.id = format!(
+            "recipe-{}-{}",
+            if slug.is_empty() { "strain" } else { &slug },
+            &Uuid::new_v4().to_string()[..5]
+        );
+    }
+    for stage in &mut recipe.stages {
+        if stage.hourly_profile.len() != 24 {
+            stage.hourly_profile = build_stage_hourly_profile(stage);
+        }
+    }
+    recipe.updated_at = Utc::now();
+    st.controller
+        .store
+        .upsert_recipe(&recipe)
+        .map_err(internal)?;
+    Ok(Json(json!({ "recipe": recipe })))
+}
+
+async fn update_recipe(
+    State(st): State<AppState>,
+    Path(recipe_id): Path<String>,
+    Json(mut recipe): Json<StrainRecipe>,
+) -> ApiResult<Value> {
+    recipe.id = recipe_id;
+    for stage in &mut recipe.stages {
+        if stage.hourly_profile.len() != 24 {
+            stage.hourly_profile = build_stage_hourly_profile(stage);
+        }
+    }
+    recipe.updated_at = Utc::now();
+    st.controller
+        .store
+        .upsert_recipe(&recipe)
+        .map_err(internal)?;
+    Ok(Json(json!({ "recipe": recipe })))
+}
+
+async fn delete_recipe(
+    State(st): State<AppState>,
+    Path(recipe_id): Path<String>,
+) -> ApiResult<Value> {
+    let deleted = st
+        .controller
+        .store
+        .delete_recipe(&recipe_id)
+        .map_err(internal)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyRecipeBody {
+    room_id: String,
+    #[serde(default)]
+    enable_climate_follow: bool,
+}
+
+async fn apply_recipe_to_room(
+    State(st): State<AppState>,
+    Path(recipe_id): Path<String>,
+    Json(body): Json<ApplyRecipeBody>,
+) -> ApiResult<Value> {
+    let Some(recipe) = st
+        .controller
+        .store
+        .get_recipe(&recipe_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Strain recipe not found"));
+    };
+    let Some(mut room) = st
+        .controller
+        .store
+        .get_room(&body.room_id)
+        .map_err(internal)?
+    else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+
+    // Convert recipe stages into room's GrowPlan
+    let plan = GrowPlan {
+        id: format!("plan-{}", room.id),
+        room_id: room.id.clone(),
+        name: format!("{} · {}", recipe.strain, recipe.athena_line),
+        substrate: recipe.substrate,
+        armed: true,
+        stages: recipe
+            .stages
+            .iter()
+            .map(|s| GrowPlanStage {
+                name: s.name.clone(),
+                start_day: s.start_day,
+                end_day: s.end_day,
+                steering: s.steering_mode,
+                p1_target: s.p1_target_vwc,
+                p2_threshold: s.p2_threshold_vwc,
+                dryback_target: s.dryback_target_pct,
+                ec_target_p2: s.pore_ec_target,
+                p2_shot_size: s.p2_shot_size_pct,
+            })
+            .collect(),
+        updated_at: Utc::now(),
+    };
+    st.controller.store.upsert_plan(&plan).map_err(internal)?;
+
+    // Align room metadata & active day stage
+    room.substrate = recipe.substrate;
+    room.grow_total_days = recipe.total_days;
+    room.climate.follow_recipe_id = Some(recipe.id.clone());
+    if body.enable_climate_follow {
+        room.climate.enabled = true;
+    }
+
+    let current_stage = recipe
+        .stages
+        .iter()
+        .find(|s| room.grow_day >= s.start_day && room.grow_day <= s.end_day)
+        .or_else(|| recipe.stages.first());
+
+    let mut zones = st.controller.store.list_zones(&room.id).map_err(internal)?;
+    if let Some(stage) = current_stage {
+        room.grow_stage = stage.name.clone();
+        room.steering_mode = stage.steering_mode;
+        room.lights_on_hour = stage.lights_on_hour as f64;
+        room.lights_off_hour = stage.lights_off_hour as f64;
+        room.climate.target_temp_c = stage.day_temp_c;
+        room.climate.target_rh_pct = stage.day_rh_pct;
+        room.climate.target_vpd_kpa = stage.day_vpd_kpa;
+        room.climate.target_co2_ppm = stage.day_co2_ppm;
+        room.climate.target_ppfd = stage.target_ppfd;
+
+        for z in &mut zones {
+            let before = serde_json::to_string(&z.params).unwrap_or_default();
+            z.params.p1_target = stage.p1_target_vwc;
+            z.params.p2_threshold = stage.p2_threshold_vwc;
+            z.params.dryback_target = stage.dryback_target_pct;
+            z.params.ec_target_p2 = stage.pore_ec_target;
+            z.params.p2_shot_size = stage.p2_shot_size_pct;
+            z.params = validate_params(&z.params).params;
+            st.controller.store.upsert_zone(z).map_err(internal)?;
+            let _ = st.controller.store.record_change(&ChangeLogEntry {
+                id: Uuid::new_v4().to_string(),
+                room_id: Some(room.id.clone()),
+                zone_id: Some(z.id),
+                actor: "strain-recipe".into(),
+                summary: format!("Applied {} ({}) to {}", recipe.strain, stage.name, z.name),
+                entity_type: "zone_params".into(),
+                before_json: before,
+                after_json: serde_json::to_string(&z.params).unwrap_or_default(),
+                reverted: false,
+                created_at: Utc::now(),
+            });
+        }
+    }
+
+    let _ = climate::tick_room_climate(
+        &st.controller.store,
+        st.controller.backend.as_ref(),
+        &mut room,
+        Utc::now(),
+        0.0,
+    )
+    .await;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+
+    Ok(Json(json!({
+        "room": room,
+        "plan": plan,
+        "zones_updated": zones.len()
+    })))
+}
+
+// ---- Room Climate Control & Home Assistant Auto-Discovery ----
+
+#[derive(Debug, Deserialize)]
+struct PatchClimateBody {
+    climate: Option<ClimateControlConfig>,
+    hardware: Option<HardwareMapping>,
+}
+
+async fn patch_room_climate(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<PatchClimateBody>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    if let Some(c) = body.climate {
+        room.climate = c;
+    }
+    if let Some(h) = body.hardware {
+        room.hardware = h;
+    }
+    let _ = climate::tick_room_climate(
+        &st.controller.store,
+        st.controller.backend.as_ref(),
+        &mut room,
+        Utc::now(),
+        0.0,
+    )
+    .await;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    Ok(Json(json!({ "room": room })))
+}
+
+async fn send_climate_command(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(cmd): Json<climate::ManualClimateCommand>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    climate::apply_manual_climate_command(st.controller.backend.as_ref(), &mut room, &cmd)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    Ok(Json(json!({ "room": room })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoverClimateBody {
+    room_hint: Option<String>,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn discover_room_climate(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<DiscoverClimateBody>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let hint = body.room_hint.unwrap_or_else(|| room.name.clone());
+    let report = climate::discover_ha_climate_entities(
+        st.controller.backend.as_ref(),
+        &room.hardware,
+        &hint,
+    )
+    .await
+    .map_err(internal)?;
+
+    if body.apply {
+        room.hardware = report.suggested.clone();
+        let _ = climate::tick_room_climate(
+            &st.controller.store,
+            st.controller.backend.as_ref(),
+            &mut room,
+            Utc::now(),
+            0.0,
+        )
+        .await;
+        st.controller.store.upsert_room(&room).map_err(internal)?;
+    }
+    Ok(Json(json!({
+        "report": report,
+        "applied": body.apply,
+        "room": room
+    })))
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {

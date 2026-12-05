@@ -1,3 +1,11 @@
+import {
+  buildDefaultAthenaRecipes,
+  buildStageHourlyProfile,
+  calcDewPoint,
+  calcDli,
+  calcLeafVpd,
+  calcVpd,
+} from "./athena-recipes";
 import type {
   AiAdvisoryReport,
   AiAskAnswer,
@@ -9,11 +17,15 @@ import type {
   AppSettings,
   CatchTestResult,
   ChangeLogEntry,
+  ClimateControlConfig,
   DosingPump,
   ErrorCodeInfo,
   GrowPlan,
   GrowRun,
+  HaClimateDiscoveryReport,
   HaEntity,
+  HardwareMapping,
+  ManualClimateCommand,
   OverviewResponse,
   PlannedIntent,
   RadarFinding,
@@ -21,6 +33,7 @@ import type {
   RoomBundle,
   ShotEvent,
   SpotCheckRecord,
+  StrainRecipe,
   SubstrateProfile,
   TelemetrySample,
   TimerProgram,
@@ -174,6 +187,7 @@ interface DemoState {
   changes: ChangeLogEntry[];
   aiDecisions: AiDecision[];
   spotChecks: SpotCheckRecord[];
+  recipes: StrainRecipe[];
   settings: AppSettings;
 }
 
@@ -216,6 +230,38 @@ function buildInitialState(): DemoState {
       tune_shot_sizes: false,
     },
     ai_paused_until: null,
+    climate: {
+      enabled: true,
+      follow_recipe_id: "recipe-permanent-marker",
+      target_temp_c: 27.2,
+      target_rh_pct: 64.0,
+      target_vpd_kpa: 1.3,
+      target_co2_ppm: 1400,
+      target_ppfd: 1050,
+      target_air_velocity_ms: 0.6,
+      leaf_temp_offset_c: -1.4,
+      max_fixture_ppfd: 1200,
+      ac_kp: 18,
+      ac_ki: 1.2,
+      ac_kd: 4,
+      temp_deadband_c: 0.5,
+      rh_deadband_pct: 2.5,
+      co2_deadband_ppm: 50,
+      min_ac_cycle_min: 5,
+      co2_exhaust_interlock: true,
+      max_co2_safety_ppm: 1800,
+      high_temp_dim_c: 31.5,
+      high_temp_cutoff_c: 34.5,
+      exhaust_min_pct: 10,
+      exhaust_max_pct: 100,
+      intake_ratio: 0.85,
+      night_vent_enabled: true,
+      last_decision_reasons: [
+        "Following Permanent Marker · Day 34 hourly targets",
+        "AC cooling gently (PID +28%, trim setpoint 26.8°C)",
+        "CO2 injecting to 1400 ppm (exhaust low at 12%)",
+      ],
+    },
     hardware: {
       pump_entity: "switch.f1_irrigation_pump",
       main_line_entity: "switch.f1_mainline_valve",
@@ -229,17 +275,55 @@ function buildInitialState(): DemoState {
       humidity_entity: "sensor.f1_humidity",
       external_hold_entities: [],
       watchdog_helper_entity: "input_text.f1_active_shot",
+      leaf_temp_entity: "sensor.f1_leaf_temp",
+      root_temp_entity: "sensor.f1_root_temp",
+      co2_entity: "sensor.f1_co2",
+      ppfd_entity: "sensor.f1_ppfd",
+      dli_entity: "sensor.f1_dli",
+      air_velocity_entity: "sensor.f1_air_velocity",
+      vpd_entity: "sensor.f1_vpd",
+      leaf_vpd_entity: "sensor.f1_leaf_vpd",
+      dew_point_entity: null,
+      ac_climate_entity: "climate.f1_mini_split_ac",
+      heater_entity: null,
+      dehumidifier_1_entity: "humidifier.f1_dehu_primary",
+      dehumidifier_2_entity: "switch.f1_dehu_secondary",
+      humidifier_entity: "switch.f1_humidifier",
+      co2_valve_entity: "switch.f1_co2_solenoid",
+      exhaust_fan_entity: "fan.f1_exhaust_vent",
+      intake_fan_entity: "fan.f1_intake_vent",
+      circ_fan_entity: "fan.f1_canopy_circ",
+      light_dimmer_entity: "light.f1_canopy",
     },
     env: {
-      air_temp_c: 25.6,
-      humidity_pct: 60.5,
-      vpd_kpa: 1.29,
+      air_temp_c: 27.0,
+      humidity_pct: 63.5,
+      vpd_kpa: 1.3,
       feed_ec: 2.65,
       feed_ph: 5.88,
       tank_level_pct: 76.0,
       tank_litres: 304.0,
       tank_capacity_l: 400,
       lights_on: true,
+      leaf_temp_c: 25.6,
+      root_temp_c: 21.6,
+      leaf_vpd_kpa: 1.03,
+      dew_point_c: 19.5,
+      co2_ppm: 1340,
+      ppfd_umol: 1040,
+      dli_mol: 44.9,
+      air_velocity_ms: 0.58,
+      ac_mode: "cool",
+      ac_setpoint_c: 26.8,
+      ac_pid_output_pct: 28,
+      dehu_1_on: true,
+      dehu_2_on: false,
+      humidifier_on: false,
+      co2_injecting: true,
+      exhaust_fan_pct: 12,
+      intake_fan_pct: 10,
+      circ_fan_pct: 65,
+      light_dimmer_pct: 87,
     },
     last_heartbeat: isoAgo(0),
   };
@@ -338,6 +422,34 @@ function buildInitialState(): DemoState {
     tank_min_pct: 15,
     max_concurrent_zones: 1,
     max_flow_lph: 180,
+    climate: {
+      enabled: true,
+      follow_recipe_id: null,
+      target_temp_c: 26.4,
+      target_rh_pct: 68,
+      target_vpd_kpa: 1.1,
+      target_co2_ppm: 950,
+      target_ppfd: 520,
+      target_air_velocity_ms: 0.45,
+      leaf_temp_offset_c: -1.3,
+      max_fixture_ppfd: 800,
+      ac_kp: 18,
+      ac_ki: 1.2,
+      ac_kd: 4,
+      temp_deadband_c: 0.5,
+      rh_deadband_pct: 2.5,
+      co2_deadband_ppm: 50,
+      min_ac_cycle_min: 5,
+      co2_exhaust_interlock: true,
+      max_co2_safety_ppm: 1800,
+      high_temp_dim_c: 31.5,
+      high_temp_cutoff_c: 34.5,
+      exhaust_min_pct: 10,
+      exhaust_max_pct: 100,
+      intake_ratio: 0.85,
+      night_vent_enabled: true,
+      last_decision_reasons: ["Climate holding inside veg target deadbands"],
+    },
     hardware: {
       pump_entity: "switch.v1_irrigation_pump",
       main_line_entity: null,
@@ -350,6 +462,16 @@ function buildInitialState(): DemoState {
       air_temp_entity: "sensor.v1_air_temp",
       humidity_entity: "sensor.v1_humidity",
       external_hold_entities: [],
+      leaf_temp_entity: "sensor.v1_leaf_temp",
+      root_temp_entity: "sensor.v1_root_temp",
+      co2_entity: "sensor.v1_co2",
+      ppfd_entity: "sensor.v1_ppfd",
+      air_velocity_entity: "sensor.v1_air_velocity",
+      ac_climate_entity: "climate.v1_ac",
+      dehumidifier_1_entity: "humidifier.v1_dehu",
+      humidifier_entity: "switch.v1_humidifier",
+      exhaust_fan_entity: "fan.v1_exhaust",
+      light_dimmer_entity: "light.v1_canopy",
     },
     env: {
       air_temp_c: 26.4,
@@ -361,6 +483,25 @@ function buildInitialState(): DemoState {
       tank_litres: 252.0,
       tank_capacity_l: 300,
       lights_on: true,
+      leaf_temp_c: 25.1,
+      root_temp_c: 22.1,
+      leaf_vpd_kpa: 0.84,
+      dew_point_c: 20.0,
+      co2_ppm: 920,
+      ppfd_umol: 520,
+      dli_mol: 33.7,
+      air_velocity_ms: 0.42,
+      ac_mode: "fan_only",
+      ac_setpoint_c: 26.4,
+      ac_pid_output_pct: 4,
+      dehu_1_on: false,
+      dehu_2_on: false,
+      humidifier_on: true,
+      co2_injecting: false,
+      exhaust_fan_pct: 18,
+      intake_fan_pct: 15,
+      circ_fan_pct: 55,
+      light_dimmer_pct: 65,
     },
     last_heartbeat: isoAgo(0),
   };
@@ -626,6 +767,7 @@ function buildInitialState(): DemoState {
         note: "Handheld reads 0.90 mS lower than inline probe — check pin seating on slab.",
       },
     ],
+    recipes: buildDefaultAthenaRecipes(),
     changes: [],
     aiDecisions: [
       {
@@ -1082,6 +1224,186 @@ export const demoApi = {
       }
     }
     return { run: structuredClone(target) };
+  },
+
+  async listRecipes(): Promise<{ recipes: StrainRecipe[] }> {
+    return { recipes: structuredClone(state.recipes) };
+  },
+
+  async saveRecipe(recipe: StrainRecipe): Promise<{ recipe: StrainRecipe }> {
+    const next: StrainRecipe = {
+      ...structuredClone(recipe),
+      id: recipe.id || `recipe-${recipe.strain.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36)}`,
+      updated_at: new Date().toISOString(),
+    };
+    next.stages = next.stages.map((s) => ({
+      ...s,
+      hourly_profile: s.hourly_profile.length === 24 ? s.hourly_profile : buildStageHourlyProfile(s),
+    }));
+    const idx = state.recipes.findIndex((r) => r.id === next.id);
+    if (idx >= 0) state.recipes[idx] = next;
+    else state.recipes.unshift(next);
+    return { recipe: structuredClone(next) };
+  },
+
+  async deleteRecipe(recipeId: string): Promise<{ deleted: boolean }> {
+    const before = state.recipes.length;
+    state.recipes = state.recipes.filter((r) => r.id !== recipeId);
+    return { deleted: state.recipes.length < before };
+  },
+
+  async applyRecipeToRoom(
+    recipeId: string,
+    roomId: string,
+    enableClimateFollow = true,
+  ): Promise<{ room: Room; plan: GrowPlan; zones_updated: number }> {
+    const recipe = state.recipes.find((r) => r.id === recipeId);
+    if (!recipe) throw new Error("Recipe not found");
+    const b = findBundle(roomId);
+    const plan: GrowPlan = {
+      id: `plan-${roomId}`,
+      room_id: roomId,
+      name: `${recipe.strain} · ${recipe.athena_line}`,
+      substrate: recipe.substrate,
+      armed: true,
+      stages: recipe.stages.map((s) => ({
+        name: s.name,
+        start_day: s.start_day,
+        end_day: s.end_day,
+        steering: s.steering_mode,
+        p1_target: s.p1_target_vwc,
+        p2_threshold: s.p2_threshold_vwc,
+        dryback_target: s.dryback_target_pct,
+        ec_target_p2: s.pore_ec_target,
+        p2_shot_size: s.p2_shot_size_pct,
+      })),
+      updated_at: new Date().toISOString(),
+    };
+    b.plan = plan;
+    b.room.substrate = recipe.substrate;
+    b.room.grow_total_days = recipe.total_days;
+    const stage =
+      recipe.stages.find((s) => b.room.grow_day >= s.start_day && b.room.grow_day <= s.end_day) ??
+      recipe.stages[0];
+    if (stage) {
+      b.room.grow_stage = stage.name;
+      b.room.steering_mode = stage.steering_mode;
+      b.room.lights_on_hour = stage.lights_on_hour;
+      b.room.lights_off_hour = stage.lights_off_hour;
+      if (b.room.climate) {
+        b.room.climate.follow_recipe_id = recipe.id;
+        if (enableClimateFollow) b.room.climate.enabled = true;
+        b.room.climate.target_temp_c = stage.day_temp_c;
+        b.room.climate.target_rh_pct = stage.day_rh_pct;
+        b.room.climate.target_vpd_kpa = stage.day_vpd_kpa;
+        b.room.climate.target_co2_ppm = stage.day_co2_ppm;
+        b.room.climate.target_ppfd = stage.target_ppfd;
+      }
+      for (const z of b.zones) {
+        z.params.p1_target = stage.p1_target_vwc;
+        z.params.p2_threshold = stage.p2_threshold_vwc;
+        z.params.dryback_target = stage.dryback_target_pct;
+        z.params.ec_target_p2 = stage.pore_ec_target;
+        z.params.p2_shot_size = stage.p2_shot_size_pct;
+      }
+    }
+    return { room: structuredClone(b.room), plan: structuredClone(plan), zones_updated: b.zones.length };
+  },
+
+  async patchRoomClimate(
+    roomId: string,
+    body: { climate?: ClimateControlConfig; hardware?: HardwareMapping },
+  ): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    if (body.climate) b.room.climate = structuredClone(body.climate);
+    if (body.hardware) b.room.hardware = structuredClone(body.hardware);
+    return { room: structuredClone(b.room) };
+  },
+
+  async sendClimateCommand(
+    roomId: string,
+    cmd: ManualClimateCommand,
+  ): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    if (cmd.ac_mode !== undefined) b.room.env.ac_mode = cmd.ac_mode;
+    if (cmd.ac_setpoint_c !== undefined) b.room.env.ac_setpoint_c = cmd.ac_setpoint_c;
+    if (cmd.dehu_1_on !== undefined) b.room.env.dehu_1_on = cmd.dehu_1_on;
+    if (cmd.dehu_2_on !== undefined) b.room.env.dehu_2_on = cmd.dehu_2_on;
+    if (cmd.humidifier_on !== undefined) b.room.env.humidifier_on = cmd.humidifier_on;
+    if (cmd.co2_injecting !== undefined) b.room.env.co2_injecting = cmd.co2_injecting;
+    if (cmd.exhaust_fan_pct !== undefined) b.room.env.exhaust_fan_pct = cmd.exhaust_fan_pct;
+    if (cmd.intake_fan_pct !== undefined) b.room.env.intake_fan_pct = cmd.intake_fan_pct;
+    if (cmd.circ_fan_pct !== undefined) b.room.env.circ_fan_pct = cmd.circ_fan_pct;
+    if (cmd.lights_on !== undefined || cmd.light_dimmer_pct !== undefined) {
+      const on = cmd.lights_on ?? b.room.env.lights_on;
+      const pct = cmd.light_dimmer_pct ?? (on ? (b.room.env.light_dimmer_pct || 80) : 0);
+      b.room.env.lights_on = on;
+      b.room.env.light_dimmer_pct = on ? pct : 0;
+      const maxPpfd = b.room.climate?.max_fixture_ppfd ?? 1200;
+      const ppfd = on ? Math.round((pct / 100) * maxPpfd) : 0;
+      b.room.env.ppfd_umol = ppfd;
+      const photoH = b.room.lights_off_hour > b.room.lights_on_hour
+        ? b.room.lights_off_hour - b.room.lights_on_hour
+        : 24 - b.room.lights_on_hour + b.room.lights_off_hour;
+      b.room.env.dli_mol = calcDli(ppfd, photoH);
+    }
+    if (b.room.env.air_temp_c != null && b.room.env.humidity_pct != null) {
+      b.room.env.vpd_kpa = calcVpd(b.room.env.air_temp_c, b.room.env.humidity_pct);
+      const lt = b.room.env.leaf_temp_c ?? Number((b.room.env.air_temp_c - 1.4).toFixed(1));
+      b.room.env.leaf_vpd_kpa = calcLeafVpd(b.room.env.air_temp_c, lt, b.room.env.humidity_pct);
+      b.room.env.dew_point_c = calcDewPoint(b.room.env.air_temp_c, b.room.env.humidity_pct);
+    }
+    return { room: structuredClone(b.room) };
+  },
+
+  async discoverHaClimate(
+    roomId: string,
+    _roomHint?: string,
+    apply = false,
+  ): Promise<{ report: HaClimateDiscoveryReport; applied: boolean; room: Room }> {
+    const b = findBundle(roomId);
+    const pfx = roomId.startsWith("veg") ? "v1" : "f1";
+    const suggested: HardwareMapping = {
+      ...b.room.hardware,
+      air_temp_entity: `sensor.${pfx}_air_temp`,
+      leaf_temp_entity: `sensor.${pfx}_leaf_temp`,
+      root_temp_entity: `sensor.${pfx}_root_temp`,
+      humidity_entity: `sensor.${pfx}_humidity`,
+      vpd_entity: `sensor.${pfx}_vpd`,
+      leaf_vpd_entity: `sensor.${pfx}_leaf_vpd`,
+      co2_entity: `sensor.${pfx}_co2`,
+      ppfd_entity: `sensor.${pfx}_ppfd`,
+      dli_entity: `sensor.${pfx}_dli`,
+      air_velocity_entity: `sensor.${pfx}_air_velocity`,
+      ac_climate_entity: `climate.${pfx}_mini_split_ac`,
+      dehumidifier_1_entity: `humidifier.${pfx}_dehu_primary`,
+      dehumidifier_2_entity: `switch.${pfx}_dehu_secondary`,
+      humidifier_entity: `switch.${pfx}_humidifier`,
+      co2_valve_entity: `switch.${pfx}_co2_solenoid`,
+      exhaust_fan_entity: `fan.${pfx}_exhaust_vent`,
+      intake_fan_entity: `fan.${pfx}_intake_vent`,
+      circ_fan_entity: `fan.${pfx}_canopy_circ`,
+      light_dimmer_entity: `light.${pfx}_canopy`,
+    };
+    if (apply) {
+      b.room.hardware = structuredClone(suggested);
+    }
+    return {
+      applied: apply,
+      room: structuredClone(b.room),
+      report: {
+        scanned_count: 24,
+        matched_count: 19,
+        suggested,
+        candidates: [
+          { entity_id: `climate.${pfx}_mini_split_ac`, state: "cool", unit_of_measurement: null, friendly_name: "Mini-Split AC", last_changed: null },
+          { entity_id: `humidifier.${pfx}_dehu_primary`, state: "on", unit_of_measurement: null, friendly_name: "Quest Dehumidifier 1", last_changed: null },
+          { entity_id: `switch.${pfx}_co2_solenoid`, state: "on", unit_of_measurement: null, friendly_name: "CO2 Regulator Solenoid", last_changed: null },
+          { entity_id: `fan.${pfx}_exhaust_vent`, state: "12", unit_of_measurement: "%", friendly_name: "Exhaust Vent Fan", last_changed: null },
+          { entity_id: `light.${pfx}_canopy`, state: "on", unit_of_measurement: null, friendly_name: "Canopy LED Dimmer", last_changed: null },
+        ],
+      },
+    };
   },
 
   async aiAdvise(roomId: string): Promise<{ report: AiAdvisoryReport }> {

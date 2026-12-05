@@ -9,9 +9,9 @@ use crop_steering_engine::{
 };
 use crop_steering_store::Store;
 use crop_steering_store::models::{
-    AiDecision, AiPowers, AlertRule, DosingPump, GrowPlan, GrowPlanStage, GrowRun,
-    HardwareMapping, IrrigationMode, Room, RoomEnvironment, ShotEvent, SpotCheckRecord, Zone,
-    ZoneLiveState, ZoneProbeMapping,
+    AiDecision, AiPowers, AlertRule, ClimateControlConfig, DosingPump, GrowPlan, GrowPlanStage,
+    GrowRun, HardwareMapping, IrrigationMode, Room, RoomEnvironment, ShotEvent, SpotCheckRecord,
+    Zone, ZoneLiveState, ZoneProbeMapping,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,8 +45,24 @@ impl DemoSimulator {
             ("sensor.f1_tank_level", "76.0", Some("%"), "Flower 1 Feed Tank Level"),
             ("sensor.f1_flow_meter", "1420.5", Some("L"), "Flower 1 Totalizer Flow Meter"),
             ("sensor.f1_air_temp", "25.6", Some("°C"), "Flower 1 Air Temp"),
+            ("sensor.f1_leaf_temp", "24.2", Some("°C"), "Flower 1 IR Leaf Temp"),
+            ("sensor.f1_root_temp", "21.6", Some("°C"), "Flower 1 Root Zone Temp"),
             ("sensor.f1_humidity", "60.5", Some("%"), "Flower 1 RH"),
-            ("light.f1_canopy", "on", None, "Flower 1 Canopy Lights"),
+            ("sensor.f1_vpd", "1.29", Some("kPa"), "Flower 1 Air VPD"),
+            ("sensor.f1_leaf_vpd", "1.03", Some("kPa"), "Flower 1 Leaf VPD"),
+            ("sensor.f1_co2", "1340", Some("ppm"), "Flower 1 CO2 Sensor"),
+            ("sensor.f1_ppfd", "1040", Some("µmol/m²/s"), "Flower 1 Canopy PPFD"),
+            ("sensor.f1_dli", "44.9", Some("mol/m²/d"), "Flower 1 Daily Light Integral"),
+            ("sensor.f1_air_velocity", "0.58", Some("m/s"), "Flower 1 Canopy Air Velocity"),
+            ("climate.f1_mini_split_ac", "cool", None, "Flower 1 Mini-Split AC"),
+            ("humidifier.f1_dehu_primary", "on", None, "Flower 1 Quest Dehumidifier 1"),
+            ("switch.f1_dehu_secondary", "off", None, "Flower 1 Quest Dehumidifier 2"),
+            ("switch.f1_humidifier", "off", None, "Flower 1 Ultrasonic Humidifier"),
+            ("switch.f1_co2_solenoid", "off", None, "Flower 1 CO2 Regulator Solenoid"),
+            ("fan.f1_exhaust_vent", "15", Some("%"), "Flower 1 Exhaust Vent Fan"),
+            ("fan.f1_intake_vent", "12", Some("%"), "Flower 1 Filtered Intake Fan"),
+            ("fan.f1_canopy_circ", "65", Some("%"), "Flower 1 Canopy Circulation Fans"),
+            ("light.f1_canopy", "on", None, "Flower 1 Canopy LED Dimmer"),
             ("input_text.f1_active_shot", "", None, "Flower 1 Dead-Man Watchdog Helper"),
             ("switch.v1_irrigation_pump", "off", None, "Veg 1 Main Pump"),
             ("switch.v1_zone_1_valve", "off", None, "Veg 1 Zone 1 Solenoid"),
@@ -55,7 +71,16 @@ impl DemoSimulator {
             ("sensor.v1_feed_ph", "5.95", Some("pH"), "Veg 1 Feed Tank pH"),
             ("sensor.v1_tank_level", "84.0", Some("%"), "Veg 1 Feed Tank Level"),
             ("sensor.v1_air_temp", "26.4", Some("°C"), "Veg 1 Air Temp"),
+            ("sensor.v1_leaf_temp", "25.1", Some("°C"), "Veg 1 IR Leaf Temp"),
+            ("sensor.v1_root_temp", "22.1", Some("°C"), "Veg 1 Root Zone Temp"),
             ("sensor.v1_humidity", "68.0", Some("%"), "Veg 1 RH"),
+            ("sensor.v1_co2", "920", Some("ppm"), "Veg 1 CO2 Sensor"),
+            ("sensor.v1_ppfd", "520", Some("µmol/m²/s"), "Veg 1 Canopy PPFD"),
+            ("sensor.v1_air_velocity", "0.42", Some("m/s"), "Veg 1 Canopy Air Velocity"),
+            ("climate.v1_ac", "cool", None, "Veg 1 Room AC"),
+            ("humidifier.v1_dehu", "off", None, "Veg 1 Dehumidifier"),
+            ("switch.v1_humidifier", "on", None, "Veg 1 Humidifier"),
+            ("fan.v1_exhaust", "20", Some("%"), "Veg 1 Exhaust Vent"),
             ("light.v1_canopy", "on", None, "Veg 1 Canopy Lights"),
         ] {
             states.insert(
@@ -119,6 +144,45 @@ impl HardwareBackend for DemoSimulator {
         Ok(())
     }
 
+    async fn set_climate(
+        &self,
+        entity_id: &str,
+        hvac_mode: &str,
+        _temperature_c: Option<f64>,
+    ) -> Result<()> {
+        self.set_entity_value(entity_id, hvac_mode.to_string(), None);
+        Ok(())
+    }
+
+    async fn set_humidifier(
+        &self,
+        entity_id: &str,
+        on: bool,
+        _target_rh: Option<f64>,
+    ) -> Result<()> {
+        self.set_entity_value(entity_id, if on { "on" } else { "off" }, None);
+        Ok(())
+    }
+
+    async fn set_fan_percentage(&self, entity_id: &str, percentage: u8) -> Result<()> {
+        self.set_entity_value(entity_id, percentage.min(100).to_string(), Some("%"));
+        Ok(())
+    }
+
+    async fn set_light_brightness_pct(
+        &self,
+        entity_id: &str,
+        on: bool,
+        brightness_pct: u8,
+    ) -> Result<()> {
+        self.set_entity_value(
+            entity_id,
+            if on && brightness_pct > 0 { "on" } else { "off" },
+            None,
+        );
+        Ok(())
+    }
+
     async fn search_entities(
         &self,
         query: &str,
@@ -163,6 +227,7 @@ impl HardwareBackend for DemoSimulator {
 
 /// Seed the SQLite store with a realistic, immediately interactive 2-room demo facility.
 pub fn seed_demo_data(store: &Store) -> Result<()> {
+    crate::recipes_seed::ensure_default_recipes_seeded(store)?;
     if !store.list_rooms()?.is_empty() {
         return Ok(());
     }
@@ -209,6 +274,17 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         feed_ec_cal: None,
         ai_powers: AiPowers::default(),
         ai_paused_until: None,
+        climate: ClimateControlConfig {
+            enabled: true,
+            follow_recipe_id: Some("recipe-permanent-marker".into()),
+            target_temp_c: 27.2,
+            target_rh_pct: 64.0,
+            target_vpd_kpa: 1.30,
+            target_co2_ppm: 1400.0,
+            target_ppfd: 1050.0,
+            target_air_velocity_ms: 0.60,
+            ..Default::default()
+        },
         hardware: HardwareMapping {
             pump_entity: Some("switch.f1_irrigation_pump".into()),
             main_line_entity: Some("switch.f1_mainline_valve".into()),
@@ -222,17 +298,55 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             humidity_entity: Some("sensor.f1_humidity".into()),
             external_hold_entities: vec![],
             watchdog_helper_entity: Some("input_text.f1_active_shot".into()),
+            leaf_temp_entity: Some("sensor.f1_leaf_temp".into()),
+            root_temp_entity: Some("sensor.f1_root_temp".into()),
+            co2_entity: Some("sensor.f1_co2".into()),
+            ppfd_entity: Some("sensor.f1_ppfd".into()),
+            dli_entity: Some("sensor.f1_dli".into()),
+            air_velocity_entity: Some("sensor.f1_air_velocity".into()),
+            vpd_entity: Some("sensor.f1_vpd".into()),
+            leaf_vpd_entity: Some("sensor.f1_leaf_vpd".into()),
+            dew_point_entity: None,
+            ac_climate_entity: Some("climate.f1_mini_split_ac".into()),
+            heater_entity: None,
+            dehumidifier_1_entity: Some("humidifier.f1_dehu_primary".into()),
+            dehumidifier_2_entity: Some("switch.f1_dehu_secondary".into()),
+            humidifier_entity: Some("switch.f1_humidifier".into()),
+            co2_valve_entity: Some("switch.f1_co2_solenoid".into()),
+            exhaust_fan_entity: Some("fan.f1_exhaust_vent".into()),
+            intake_fan_entity: Some("fan.f1_intake_vent".into()),
+            circ_fan_entity: Some("fan.f1_canopy_circ".into()),
+            light_dimmer_entity: Some("light.f1_canopy".into()),
         },
         env: RoomEnvironment {
-            air_temp_c: Some(25.6),
-            humidity_pct: Some(60.5),
-            vpd_kpa: Some(1.29),
+            air_temp_c: Some(27.0),
+            humidity_pct: Some(63.5),
+            vpd_kpa: Some(1.30),
             feed_ec: Some(2.65),
             feed_ph: Some(5.88),
             tank_level_pct: Some(76.0),
             tank_litres: Some(304.0),
             tank_capacity_l: 400.0,
             lights_on: true,
+            leaf_temp_c: Some(25.6),
+            root_temp_c: Some(21.6),
+            leaf_vpd_kpa: Some(1.03),
+            dew_point_c: Some(19.5),
+            co2_ppm: Some(1340.0),
+            ppfd_umol: Some(1040.0),
+            dli_mol: Some(44.9),
+            air_velocity_ms: Some(0.58),
+            ac_mode: "cool".into(),
+            ac_setpoint_c: Some(26.8),
+            ac_pid_output_pct: 28.0,
+            dehu_1_on: true,
+            dehu_2_on: false,
+            humidifier_on: false,
+            co2_injecting: true,
+            exhaust_fan_pct: 12,
+            intake_fan_pct: 10,
+            circ_fan_pct: 65,
+            light_dimmer_pct: 87,
         },
         last_heartbeat: now,
     };
@@ -633,6 +747,18 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         feed_ec_cal: None,
         ai_powers: AiPowers::default(),
         ai_paused_until: None,
+        climate: ClimateControlConfig {
+            enabled: true,
+            follow_recipe_id: None,
+            target_temp_c: 26.4,
+            target_rh_pct: 68.0,
+            target_vpd_kpa: 1.10,
+            target_co2_ppm: 950.0,
+            target_ppfd: 520.0,
+            target_air_velocity_ms: 0.45,
+            max_fixture_ppfd: 800.0,
+            ..Default::default()
+        },
         hardware: HardwareMapping {
             pump_entity: Some("switch.v1_irrigation_pump".into()),
             feed_ec_entity: Some("sensor.v1_feed_ec".into()),
@@ -641,6 +767,16 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             lights_entity: Some("light.v1_canopy".into()),
             air_temp_entity: Some("sensor.v1_air_temp".into()),
             humidity_entity: Some("sensor.v1_humidity".into()),
+            leaf_temp_entity: Some("sensor.v1_leaf_temp".into()),
+            root_temp_entity: Some("sensor.v1_root_temp".into()),
+            co2_entity: Some("sensor.v1_co2".into()),
+            ppfd_entity: Some("sensor.v1_ppfd".into()),
+            air_velocity_entity: Some("sensor.v1_air_velocity".into()),
+            ac_climate_entity: Some("climate.v1_ac".into()),
+            dehumidifier_1_entity: Some("humidifier.v1_dehu".into()),
+            humidifier_entity: Some("switch.v1_humidifier".into()),
+            exhaust_fan_entity: Some("fan.v1_exhaust".into()),
+            light_dimmer_entity: Some("light.v1_canopy".into()),
             ..Default::default()
         },
         env: RoomEnvironment {
@@ -653,6 +789,25 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             tank_litres: Some(252.0),
             tank_capacity_l: 300.0,
             lights_on: true,
+            leaf_temp_c: Some(25.1),
+            root_temp_c: Some(22.1),
+            leaf_vpd_kpa: Some(0.84),
+            dew_point_c: Some(20.0),
+            co2_ppm: Some(920.0),
+            ppfd_umol: Some(520.0),
+            dli_mol: Some(33.7),
+            air_velocity_ms: Some(0.42),
+            ac_mode: "fan_only".into(),
+            ac_setpoint_c: Some(26.4),
+            ac_pid_output_pct: 4.0,
+            dehu_1_on: false,
+            dehu_2_on: false,
+            humidifier_on: true,
+            co2_injecting: false,
+            exhaust_fan_pct: 18,
+            intake_fan_pct: 15,
+            circ_fan_pct: 55,
+            light_dimmer_pct: 65,
         },
         last_heartbeat: now,
     };
