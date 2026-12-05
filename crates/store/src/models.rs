@@ -65,6 +65,76 @@ fn default_step_max() -> f64 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Per-room AI Control authority checklist (8 granular powers).
+/// Safety hardware (pumps, valves, kill switch, daily cap, rescue floor, watchdog) is ALWAYS code-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiPowers {
+    /// Start morning P1 ramp (`dawn`) or night P3 dryback (`dusk`) early.
+    #[serde(default = "default_true")]
+    pub advance_phase: bool,
+    /// End morning P1 ramp early when substrate is full or stalled (`ramp`).
+    #[serde(default = "default_true")]
+    pub ramp_control: bool,
+    /// Quarantine a stuck/drifting probe so zone copies healthy sibling (`probe`, CS-704).
+    #[serde(default = "default_true")]
+    pub set_probe_aside: bool,
+    /// Toggle/adjust EC stacking steering mode (`salt`).
+    #[serde(default = "default_true")]
+    pub ec_mode: bool,
+    /// Bounded ±0.5 step nudge on P2 shot size or re-water threshold (`setpoints`).
+    #[serde(default = "default_true")]
+    pub nudge_setpoints: bool,
+    /// Catch up behind-schedule grow-plan day (`plan`).
+    #[serde(default = "default_true")]
+    pub plan_catch_up: bool,
+    /// Full owner authority: write FC, P1 target, P2 threshold, rescue floor, dryback (`targets`).
+    #[serde(default)]
+    pub set_targets_from_achievable: bool,
+    /// Full owner authority: write P1 ramp & P2 maintenance shot sizes (`shotsize`).
+    #[serde(default)]
+    pub tune_shot_sizes: bool,
+}
+
+impl Default for AiPowers {
+    fn default() -> Self {
+        Self {
+            advance_phase: true,
+            ramp_control: true,
+            set_probe_aside: true,
+            ec_mode: true,
+            nudge_setpoints: true,
+            plan_catch_up: true,
+            set_targets_from_achievable: false,
+            tune_shot_sizes: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiDecision {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub room_id: String,
+    pub zone_id: Option<u32>,
+    pub zone_name: Option<String>,
+    pub judge: String,  // dawn | ramp | salt | dusk | probe | setpoints | targets | shotsize | stage | feed | why
+    pub power: Option<String>,
+    pub provider: String, // anthropic | openai_compatible | deterministic
+    pub verdict: String,
+    pub confidence: f64,
+    pub dual_agreed: bool,
+    pub reasoning: String,
+    /// Outcome after hard safety envelope: acted | would_act | refused_envelope | refused_power_off | refused_low_confidence | advice
+    pub outcome: String,
+    pub proposed_changes: serde_json::Value,
+    pub applied_change_id: Option<String>,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -104,6 +174,10 @@ pub struct Room {
     pub feed_ph_cal: Option<TwoPointCalibration>,
     #[serde(default)]
     pub feed_ec_cal: Option<TwoPointCalibration>,
+    #[serde(default)]
+    pub ai_powers: AiPowers,
+    #[serde(default)]
+    pub ai_paused_until: Option<DateTime<Utc>>,
     pub hardware: HardwareMapping,
     pub env: RoomEnvironment,
     pub last_heartbeat: DateTime<Utc>,
@@ -399,7 +473,22 @@ fn default_ai_model() -> String {
     "claude-sonnet-4-20250514".into()
 }
 fn default_ai_budget() -> u32 {
-    25
+    250
+}
+fn default_ai_provider() -> String {
+    "deterministic".into()
+}
+fn default_ai_budget_usd() -> f64 {
+    2.0
+}
+fn default_ai_conf() -> f64 {
+    0.70
+}
+fn default_ai_strict_conf() -> f64 {
+    0.85
+}
+fn default_ai_dry_run() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -413,6 +502,12 @@ pub struct AppSettings {
     pub webhook_url: String,
     #[serde(default)]
     pub ai_enabled: bool,
+    /// "deterministic" | "anthropic" | "openai_compatible"
+    #[serde(default = "default_ai_provider")]
+    pub ai_provider: String,
+    /// When true, AI judges run, log decisions as "would_act", and never mutate setpoints or phases.
+    #[serde(default = "default_ai_dry_run")]
+    pub ai_dry_run: bool,
     #[serde(default = "default_ai_url")]
     pub ai_api_url: String,
     #[serde(default = "default_ai_model")]
@@ -421,6 +516,16 @@ pub struct AppSettings {
     pub ai_daily_budget_calls: u32,
     #[serde(default)]
     pub ai_calls_today: u32,
+    #[serde(default = "default_ai_budget_usd")]
+    pub ai_daily_budget_usd: f64,
+    #[serde(default)]
+    pub ai_spend_today_usd: f64,
+    #[serde(default = "default_ai_conf")]
+    pub ai_confidence_min: f64,
+    #[serde(default = "default_ai_strict_conf")]
+    pub ai_strict_confidence_min: f64,
+    #[serde(default)]
+    pub ai_strict_gate_active: bool,
     #[serde(default)]
     pub ai_key_configured: bool,
 }
@@ -434,11 +539,18 @@ impl Default for AppSettings {
             poll_interval_s: 15,
             unit_volume: "L".into(),
             webhook_url: String::new(),
-            ai_enabled: false,
+            ai_enabled: true,
+            ai_provider: default_ai_provider(),
+            ai_dry_run: true,
             ai_api_url: default_ai_url(),
             ai_model: default_ai_model(),
             ai_daily_budget_calls: default_ai_budget(),
             ai_calls_today: 0,
+            ai_daily_budget_usd: default_ai_budget_usd(),
+            ai_spend_today_usd: 0.0,
+            ai_confidence_min: default_ai_conf(),
+            ai_strict_confidence_min: default_ai_strict_conf(),
+            ai_strict_gate_active: false,
             ai_key_configured: false,
         }
     }

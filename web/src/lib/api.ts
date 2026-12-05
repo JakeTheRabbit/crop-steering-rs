@@ -1,6 +1,10 @@
 import { demoApi } from "./demo-client";
 import type {
   AiAdvisoryReport,
+  AiAskAnswer,
+  AiCycleReport,
+  AiDecision,
+  AiPowers,
   AlertRecord,
   AlertRule,
   AppSettings,
@@ -112,6 +116,42 @@ export const api = {
     req<{ report: AiAdvisoryReport }>(
       `/api/rooms/${roomId}/ai-advise`,
       () => demoApi.aiAdvise(roomId),
+      { method: "POST" },
+    ),
+
+  aiDecisions: (roomId?: string, limit = 50) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (roomId) qs.set("room_id", roomId);
+    return req<{ decisions: AiDecision[] }>(`/api/ai/decisions?${qs}`, () =>
+      demoApi.aiDecisions(roomId, limit),
+    );
+  },
+
+  aiRunCycle: (roomId: string) =>
+    req<{ cycle: AiCycleReport }>(
+      `/api/rooms/${roomId}/ai/run`,
+      () => demoApi.aiRunCycle(roomId),
+      { method: "POST" },
+    ),
+
+  patchAiPowers: (roomId: string, powers: AiPowers) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/ai/powers`,
+      () => demoApi.patchAiPowers(roomId, powers),
+      { method: "PATCH", body: JSON.stringify(powers) },
+    ),
+
+  aiAsk: (roomId: string, question: string) =>
+    req<{ answer: AiAskAnswer }>(
+      `/api/rooms/${roomId}/ai/ask`,
+      () => demoApi.aiAsk(roomId, question),
+      { method: "POST", body: JSON.stringify({ question }) },
+    ),
+
+  aiResume: (roomId: string) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/ai/resume`,
+      () => demoApi.aiResume(roomId),
       { method: "POST" },
     ),
 

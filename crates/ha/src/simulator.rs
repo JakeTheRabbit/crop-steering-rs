@@ -9,8 +9,9 @@ use crop_steering_engine::{
 };
 use crop_steering_store::Store;
 use crop_steering_store::models::{
-    AlertRule, DosingPump, GrowPlan, GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, Room,
-    RoomEnvironment, ShotEvent, Zone, ZoneLiveState, ZoneProbeMapping,
+    AiDecision, AiPowers, AlertRule, DosingPump, GrowPlan, GrowPlanStage, GrowRun,
+    HardwareMapping, IrrigationMode, Room, RoomEnvironment, ShotEvent, Zone, ZoneLiveState,
+    ZoneProbeMapping,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -206,6 +207,8 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         notify_targets: vec!["notify.mobile_app_head_grower".into()],
         feed_ph_cal: None,
         feed_ec_cal: None,
+        ai_powers: AiPowers::default(),
+        ai_paused_until: None,
         hardware: HardwareMapping {
             pump_entity: Some("switch.f1_irrigation_pump".into()),
             main_line_entity: Some("switch.f1_mainline_valve".into()),
@@ -572,6 +575,8 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         notify_targets: vec![],
         feed_ph_cal: None,
         feed_ec_cal: None,
+        ai_powers: AiPowers::default(),
+        ai_paused_until: None,
         hardware: HardwareMapping {
             pump_entity: Some("switch.v1_irrigation_pump".into()),
             feed_ec_entity: Some("sensor.v1_feed_ec".into()),
@@ -747,11 +752,67 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
     store.raise_alert(
         "CS-206",
         AlertSeverity::Warning,
-        Some(flower.id),
+        Some(flower.id.clone()),
         Some(3),
         "Pore EC elevated on Table C · Zoap",
         "Pore EC is 6.3 mS/cm (above P2 target 5.0 mS/cm). Next top-up will automatically scale +50% to dilute.",
     )?;
+
+    // Seed initial AI Judge Decisions so the AI Control Ledger shines immediately
+    for (judge, power, zid, zname, verdict, conf, outcome, reason, changes) in [
+        (
+            "salt",
+            Some("ec_mode"),
+            Some(3u32),
+            Some("Table C · Zoap"),
+            "enable_ec_pid_steer",
+            0.89,
+            "would_act",
+            "Pore EC 6.30 mS/cm is 26% above P2 target (5.0). Dual-phrasing consensus recommends enabling EC PID steering to dilute gently.",
+            serde_json::json!({ "stacking_on": true }),
+        ),
+        (
+            "targets",
+            Some("set_targets_from_achievable"),
+            Some(1u32),
+            Some("Table A · Permanent Marker"),
+            "align_targets_to_vmax",
+            0.86,
+            "refused_power_off",
+            "Detected Vmax 70.0% (86% confidence). Owner full-authority power 'set_targets_from_achievable' is OFF — logged as advice.",
+            serde_json::json!({ "field_capacity": { "from": 75.0, "to": 74.0 }, "p1_target": { "from": 70.0, "to": 69.5 } }),
+        ),
+        (
+            "feed",
+            None,
+            None,
+            None,
+            "propose_feed_ec_drop",
+            0.85,
+            "advice",
+            "Table C trending above EC target. Consider lowering next batch feed EC from 2.65 to 2.45 mS/cm (advisory CS-711).",
+            serde_json::json!({ "suggested_feed_ec": 2.45 }),
+        ),
+    ] {
+        store.record_ai_decision(&AiDecision {
+            id: Uuid::new_v4().to_string(),
+            at: now - Duration::minutes(12),
+            room_id: flower.id.clone(),
+            zone_id: zid,
+            zone_name: zname.map(String::from),
+            judge: judge.into(),
+            power: power.map(String::from),
+            provider: "deterministic".into(),
+            verdict: verdict.into(),
+            confidence: conf,
+            dual_agreed: true,
+            reasoning: reason.into(),
+            outcome: outcome.into(),
+            proposed_changes: changes,
+            applied_change_id: None,
+            cost_usd: 0.0,
+        })?;
+    }
 
     Ok(())
 }

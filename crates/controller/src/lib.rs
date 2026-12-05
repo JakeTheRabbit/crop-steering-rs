@@ -204,9 +204,10 @@ impl Controller {
                     z.params = validate_params(&z.params).params;
                 }
             }
-            // Reset AI daily counter
+            // Reset AI daily counters
             if let Ok(mut st) = self.store.get_settings() {
                 st.ai_calls_today = 0;
+                st.ai_spend_today_usd = 0.0;
                 let _ = self.store.save_settings(&st);
             }
         }
@@ -668,6 +669,9 @@ impl Controller {
                 .await
                 {
                     Ok(shot) => {
+                        if ps.kind == "p3emergency" {
+                            let _ = ai::rollback_ai_on_rescue(&self.store, room, zone.id);
+                        }
                         let _ = self.events.send(ControllerEvent::ShotCompleted { shot });
                     }
                     Err(err) => {

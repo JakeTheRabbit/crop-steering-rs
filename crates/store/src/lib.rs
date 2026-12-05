@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{AlertSeverity, FlowVerdict, Phase, TimerProgram, ZoneParams};
 use models::{
-    ActiveShotRecord, AlertRecord, AlertRule, AppSettings, ChangeLogEntry, DosingPump, GrowPlan,
-    GrowRun, Room, ShotEvent, TelemetrySample, Zone,
+    ActiveShotRecord, AiDecision, AlertRecord, AlertRule, AppSettings, ChangeLogEntry, DosingPump,
+    GrowPlan, GrowRun, Room, ShotEvent, TelemetrySample, Zone,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -129,6 +129,13 @@ impl Store {
                 created_at TEXT NOT NULL,
                 data_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ai_decisions (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                at TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_decisions_room_at ON ai_decisions(room_id, at DESC);
             "#,
         )?;
         Ok(())
@@ -774,6 +781,44 @@ impl Store {
         Ok(Some(entry))
     }
 
+    // ---- AI Decision Ledger ----
+    pub fn record_ai_decision(&self, decision: &AiDecision) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(decision)?;
+        conn.execute(
+            "INSERT INTO ai_decisions (id, room_id, at, data_json) VALUES (?1, ?2, ?3, ?4)",
+            params![decision.id, decision.room_id, decision.at.to_rfc3339(), json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ai_decisions(
+        &self,
+        room_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AiDecision>> {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<String> = if let Some(rid) = room_id {
+            let mut stmt = conn.prepare(
+                "SELECT data_json FROM ai_decisions WHERE room_id = ?1 ORDER BY at DESC LIMIT ?2",
+            )?;
+            let res = stmt
+                .query_map(params![rid, limit as i64], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            res
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT data_json FROM ai_decisions ORDER BY at DESC LIMIT ?1")?;
+            let res = stmt
+                .query_map(params![limit as i64], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            res
+        };
+        rows.into_iter()
+            .map(|j| serde_json::from_str(&j).context("parse ai decision"))
+            .collect()
+    }
+
     pub fn clear_all_for_reset(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
@@ -782,7 +827,8 @@ impl Store {
              DELETE FROM alerts; DELETE FROM alert_rules;
              DELETE FROM timer_programs; DELETE FROM timer_fires;
              DELETE FROM grow_plans; DELETE FROM grow_runs;
-             DELETE FROM dosing_pumps; DELETE FROM change_log;",
+             DELETE FROM dosing_pumps; DELETE FROM change_log;
+             DELETE FROM ai_decisions;",
         )?;
         Ok(())
     }

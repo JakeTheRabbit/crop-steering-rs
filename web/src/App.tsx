@@ -2,6 +2,7 @@ import * as React from "react";
 import {
   AlertTriangle,
   Beaker,
+  Bot,
   CalendarClock,
   FastForward,
   History,
@@ -23,6 +24,7 @@ import { Switch } from "@/components/ui/switch";
 import { api, isStaticDemo } from "@/lib/api";
 import type { OverviewResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { AiControlPage } from "@/pages/AiControlPage";
 import { AlertsPage } from "@/pages/AlertsPage";
 import { DosingPage } from "@/pages/DosingPage";
 import { HistoryPage } from "@/pages/HistoryPage";
@@ -37,6 +39,7 @@ type NavPage =
   | "targets"
   | "plan"
   | "dosing"
+  | "ai"
   | "history"
   | "alerts"
   | "settings";
@@ -135,6 +138,7 @@ export function App() {
     { id: "targets", label: "Targets", icon: Sliders },
     { id: "plan", label: "Grow Plan & Timers", icon: CalendarClock },
     { id: "dosing", label: "Dosing & Tank", icon: Beaker },
+    { id: "ai", label: "AI Control", icon: Bot },
     { id: "history", label: "History & Analytics", icon: History },
     {
       id: "alerts",
@@ -461,6 +465,13 @@ export function App() {
             />
           ) : page === "dosing" ? (
             <DosingPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "ai" ? (
+            <AiControlPage
               overview={overview}
               selectedRoomId={selectedRoomId}
               onRefresh={refresh}

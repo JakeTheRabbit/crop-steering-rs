@@ -15,8 +15,8 @@ use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
-    AlertRule, AppSettings, ChangeLogEntry, GrowPlan, GrowRun, HardwareMapping, IrrigationMode,
-    Room, RoomBundle, RoomEnvironment, Zone, ZoneLiveState,
+    AiPowers, AlertRule, AppSettings, ChangeLogEntry, GrowPlan, GrowRun, HardwareMapping,
+    IrrigationMode, Room, RoomBundle, RoomEnvironment, Zone, ZoneLiveState,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rooms/{room_id}/clear-fault", post(clear_fault))
         .route("/api/rooms/{room_id}/analytics", get(room_analytics))
         .route("/api/rooms/{room_id}/ai-advise", post(ai_advise))
+        .route("/api/rooms/{room_id}/ai/run", post(ai_run_cycle))
+        .route("/api/rooms/{room_id}/ai/powers", patch(patch_ai_powers))
+        .route("/api/rooms/{room_id}/ai/ask", post(ai_ask))
+        .route("/api/rooms/{room_id}/ai/resume", post(ai_resume))
+        .route("/api/ai/decisions", get(list_ai_decisions))
         .route("/api/rooms/{room_id}/calibrate/feed", post(calibrate_feed))
         .route("/api/rooms/{room_id}/zones/{zone_id}", get(get_zone_detail))
         .route(
@@ -206,6 +211,8 @@ async fn create_room(
         notify_targets: vec![],
         feed_ph_cal: None,
         feed_ec_cal: None,
+        ai_powers: AiPowers::default(),
+        ai_paused_until: None,
         hardware: HardwareMapping::default(),
         env: RoomEnvironment::default(),
         last_heartbeat: now,
@@ -452,6 +459,81 @@ async fn ai_advise(State(st): State<AppState>, Path(room_id): Path<String>) -> A
         .await
         .map_err(internal)?;
     Ok(Json(json!({ "report": report })))
+}
+
+async fn ai_run_cycle(State(st): State<AppState>, Path(room_id): Path<String>) -> ApiResult<Value> {
+    let report = ai::run_ai_cycle(&st.controller.store, &room_id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "cycle": report })))
+}
+
+async fn patch_ai_powers(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(powers): Json<AiPowers>,
+) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    let before = serde_json::to_string(&room.ai_powers).unwrap_or_default();
+    room.ai_powers = powers;
+    let after = serde_json::to_string(&room.ai_powers).unwrap_or_default();
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    let _ = st.controller.store.record_change(&ChangeLogEntry {
+        id: Uuid::new_v4().to_string(),
+        room_id: Some(room.id.clone()),
+        zone_id: None,
+        actor: "operator".into(),
+        summary: format!("Updated AI Control powers for {}", room.name),
+        entity_type: "room".into(),
+        before_json: before,
+        after_json: after,
+        reverted: false,
+        created_at: Utc::now(),
+    });
+    Ok(Json(json!({ "room": room })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiAskBody {
+    question: String,
+}
+
+async fn ai_ask(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<AiAskBody>,
+) -> ApiResult<Value> {
+    if body.question.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "question cannot be empty"));
+    }
+    let answer = ai::ask_ai(&st.controller.store, &room_id, body.question.trim())
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "answer": answer })))
+}
+
+async fn ai_resume(State(st): State<AppState>, Path(room_id): Path<String>) -> ApiResult<Value> {
+    let Some(mut room) = st.controller.store.get_room(&room_id).map_err(internal)? else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "Room not found"));
+    };
+    room.ai_paused_until = None;
+    st.controller.store.upsert_room(&room).map_err(internal)?;
+    Ok(Json(json!({ "room": room })))
+}
+
+async fn list_ai_decisions(
+    State(st): State<AppState>,
+    Query(q): Query<ShotsQuery>,
+) -> ApiResult<Value> {
+    let limit = q.limit.unwrap_or(50).min(200);
+    let decisions = st
+        .controller
+        .store
+        .list_ai_decisions(q.room_id.as_deref(), limit)
+        .map_err(internal)?;
+    Ok(Json(json!({ "decisions": decisions })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -991,9 +1073,15 @@ struct SaveSettingsBody {
     unit_volume: Option<String>,
     webhook_url: Option<String>,
     ai_enabled: Option<bool>,
+    ai_provider: Option<String>,
+    ai_dry_run: Option<bool>,
     ai_api_url: Option<String>,
     ai_model: Option<String>,
     ai_daily_budget_calls: Option<u32>,
+    ai_daily_budget_usd: Option<f64>,
+    ai_confidence_min: Option<f64>,
+    ai_strict_confidence_min: Option<f64>,
+    ai_strict_gate_active: Option<bool>,
     ai_api_key: Option<String>,
 }
 
@@ -1029,6 +1117,12 @@ async fn save_settings(
     if let Some(v) = body.ai_enabled {
         settings.ai_enabled = v;
     }
+    if let Some(v) = body.ai_provider {
+        settings.ai_provider = v;
+    }
+    if let Some(v) = body.ai_dry_run {
+        settings.ai_dry_run = v;
+    }
     if let Some(v) = body.ai_api_url {
         settings.ai_api_url = v;
     }
@@ -1036,7 +1130,19 @@ async fn save_settings(
         settings.ai_model = v;
     }
     if let Some(v) = body.ai_daily_budget_calls {
-        settings.ai_daily_budget_calls = v.clamp(1, 500);
+        settings.ai_daily_budget_calls = v.clamp(1, 5000);
+    }
+    if let Some(v) = body.ai_daily_budget_usd {
+        settings.ai_daily_budget_usd = v.clamp(0.0, 1000.0);
+    }
+    if let Some(v) = body.ai_confidence_min {
+        settings.ai_confidence_min = v.clamp(0.5, 0.99);
+    }
+    if let Some(v) = body.ai_strict_confidence_min {
+        settings.ai_strict_confidence_min = v.clamp(0.6, 0.99);
+    }
+    if let Some(v) = body.ai_strict_gate_active {
+        settings.ai_strict_gate_active = v;
     }
     if let Some(key) = body.ai_api_key
         && !key.trim().is_empty()

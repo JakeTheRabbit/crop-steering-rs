@@ -60,6 +60,57 @@ export interface RoomEnvironment {
   lights_on: boolean;
 }
 
+export interface AiPowers {
+  advance_phase: boolean;
+  ramp_control: boolean;
+  set_probe_aside: boolean;
+  ec_mode: boolean;
+  nudge_setpoints: boolean;
+  plan_catch_up: boolean;
+  set_targets_from_achievable: boolean;
+  tune_shot_sizes: boolean;
+}
+
+export interface AiDecision {
+  id: string;
+  at: string;
+  room_id: string;
+  zone_id: number | null;
+  zone_name: string | null;
+  judge: string;
+  power: string | null;
+  provider: string;
+  verdict: string;
+  confidence: number;
+  dual_agreed: boolean;
+  reasoning: string;
+  outcome: string;
+  proposed_changes: Record<string, unknown>;
+  applied_change_id: string | null;
+  cost_usd: number;
+}
+
+export interface AiCycleReport {
+  room_id: string;
+  provider: string;
+  dry_run: boolean;
+  acted_count: number;
+  would_act_count: number;
+  refused_count: number;
+  decisions: AiDecision[];
+  calls_used_today: number;
+  spend_today_usd: number;
+}
+
+export interface AiAskAnswer {
+  provider: string;
+  room_id: string;
+  question: string;
+  answer: string;
+  facts_used: string[];
+  cost_usd: number;
+}
+
 export interface Room {
   id: string;
   name: string;
@@ -88,6 +139,8 @@ export interface Room {
   notify_targets?: string[];
   feed_ph_cal?: TwoPointCalibration | null;
   feed_ec_cal?: TwoPointCalibration | null;
+  ai_powers?: AiPowers;
+  ai_paused_until?: string | null;
   hardware: HardwareMapping;
   env: RoomEnvironment;
   last_heartbeat: string;
@@ -451,10 +504,17 @@ export interface AppSettings {
   unit_volume: string;
   webhook_url: string;
   ai_enabled: boolean;
+  ai_provider: string;
+  ai_dry_run: boolean;
   ai_api_url: string;
   ai_model: string;
   ai_daily_budget_calls: number;
   ai_calls_today: number;
+  ai_daily_budget_usd: number;
+  ai_spend_today_usd: number;
+  ai_confidence_min: number;
+  ai_strict_confidence_min: number;
+  ai_strict_gate_active: boolean;
   ai_key_configured: boolean;
 }
 

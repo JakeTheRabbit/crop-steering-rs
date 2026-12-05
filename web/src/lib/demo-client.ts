@@ -1,5 +1,9 @@
 import type {
   AiAdvisoryReport,
+  AiAskAnswer,
+  AiCycleReport,
+  AiDecision,
+  AiPowers,
   AlertRecord,
   AlertRule,
   AppSettings,
@@ -161,6 +165,7 @@ interface DemoState {
   rules: AlertRule[];
   runs: GrowRun[];
   changes: ChangeLogEntry[];
+  aiDecisions: AiDecision[];
   settings: AppSettings;
 }
 
@@ -192,6 +197,17 @@ function buildInitialState(): DemoState {
     tank_min_pct: 15,
     max_concurrent_zones: 1,
     max_flow_lph: 240,
+    ai_powers: {
+      advance_phase: true,
+      ramp_control: true,
+      set_probe_aside: true,
+      ec_mode: true,
+      nudge_setpoints: true,
+      plan_catch_up: true,
+      set_targets_from_achievable: false,
+      tune_shot_sizes: false,
+    },
+    ai_paused_until: null,
     hardware: {
       pump_entity: "switch.f1_irrigation_pump",
       main_line_entity: "switch.f1_mainline_valve",
@@ -521,6 +537,62 @@ function buildInitialState(): DemoState {
       { id: "run-2026-11", room_id: "flower-1", name: "Batch #15 · Current Run (In Progress)", cultivar: "Permanent Marker / Zoap", substrate: "rockwool", started_at: isoAgo(34 * 1440), ended_at: null, total_days: 34, avg_vwc: 65.4, avg_ec: 5.1, avg_dryback_pct: 19.6, total_water_l: 792, notes: "Tighter bulk VWC band (64-70%), monitoring Zone 3 EC buildup." },
     ],
     changes: [],
+    aiDecisions: [
+      {
+        id: "aid-1",
+        at: isoAgo(12),
+        room_id: "flower-1",
+        zone_id: 3,
+        zone_name: "Table C · Zoap",
+        judge: "salt",
+        power: "ec_mode",
+        provider: "deterministic",
+        verdict: "enable_ec_pid_steer",
+        confidence: 0.89,
+        dual_agreed: true,
+        reasoning: "Pore EC 6.30 mS/cm is 26% above P2 target (5.0). Dual-phrasing consensus recommends enabling EC PID steering to dilute gently.",
+        outcome: "would_act",
+        proposed_changes: { stacking_on: true },
+        applied_change_id: null,
+        cost_usd: 0,
+      },
+      {
+        id: "aid-2",
+        at: isoAgo(14),
+        room_id: "flower-1",
+        zone_id: 1,
+        zone_name: "Table A · Permanent Marker",
+        judge: "targets",
+        power: "set_targets_from_achievable",
+        provider: "deterministic",
+        verdict: "align_targets_to_vmax",
+        confidence: 0.86,
+        dual_agreed: true,
+        reasoning: "Detected Vmax 70.0% (86% confidence). Owner full-authority power 'set_targets_from_achievable' is OFF — logged as advice.",
+        outcome: "refused_power_off",
+        proposed_changes: { field_capacity: { from: 75, to: 74 }, p1_target: { from: 70, to: 69.5 } },
+        applied_change_id: null,
+        cost_usd: 0,
+      },
+      {
+        id: "aid-3",
+        at: isoAgo(16),
+        room_id: "flower-1",
+        zone_id: null,
+        zone_name: null,
+        judge: "feed",
+        power: null,
+        provider: "deterministic",
+        verdict: "propose_feed_ec_drop",
+        confidence: 0.85,
+        dual_agreed: true,
+        reasoning: "Table C trending above EC target. Consider lowering next batch feed EC from 2.65 to 2.45 mS/cm (advisory CS-711).",
+        outcome: "advice",
+        proposed_changes: { suggested_feed_ec: 2.45 },
+        applied_change_id: null,
+        cost_usd: 0,
+      },
+    ],
     settings: {
       demo_mode: true,
       ha_url: "http://homeassistant.local:8123",
@@ -528,11 +600,18 @@ function buildInitialState(): DemoState {
       poll_interval_s: 15,
       unit_volume: "L",
       webhook_url: "",
-      ai_enabled: false,
+      ai_enabled: true,
+      ai_provider: "deterministic",
+      ai_dry_run: true,
       ai_api_url: "https://api.anthropic.com/v1/messages",
       ai_model: "claude-sonnet-4-20250514",
-      ai_daily_budget_calls: 25,
-      ai_calls_today: 0,
+      ai_daily_budget_calls: 250,
+      ai_calls_today: 3,
+      ai_daily_budget_usd: 2.0,
+      ai_spend_today_usd: 0.0,
+      ai_confidence_min: 0.7,
+      ai_strict_confidence_min: 0.85,
+      ai_strict_gate_active: false,
       ai_key_configured: false,
     },
   };
@@ -647,6 +726,208 @@ export const demoApi = {
         ],
         calls_used_today: state.settings.ai_calls_today,
         daily_budget: state.settings.ai_daily_budget_calls,
+      },
+    };
+  },
+
+  async aiDecisions(roomId?: string, limit = 50): Promise<{ decisions: AiDecision[] }> {
+    const list = roomId
+      ? state.aiDecisions.filter((d) => d.room_id === roomId)
+      : state.aiDecisions;
+    return { decisions: structuredClone(list.slice(0, limit)) };
+  },
+
+  async patchAiPowers(roomId: string, powers: AiPowers): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    b.room.ai_powers = structuredClone(powers);
+    return { room: structuredClone(b.room) };
+  },
+
+  async aiResume(roomId: string): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    b.room.ai_paused_until = null;
+    return { room: structuredClone(b.room) };
+  },
+
+  async aiRunCycle(roomId: string): Promise<{ cycle: AiCycleReport }> {
+    const b = findBundle(roomId);
+    const powers = b.room.ai_powers ?? {
+      advance_phase: true,
+      ramp_control: true,
+      set_probe_aside: true,
+      ec_mode: true,
+      nudge_setpoints: true,
+      plan_catch_up: true,
+      set_targets_from_achievable: false,
+      tune_shot_sizes: false,
+    };
+    const decisions: AiDecision[] = [];
+    let acted = 0;
+    let wouldAct = 0;
+    let refused = 0;
+
+    for (const z of b.zones) {
+      if ((z.live.ec ?? 0) > z.params.ec_target_p2 * 1.18) {
+        const nextShot = Number(Math.min(6.0, z.params.p2_shot_size + 0.5).toFixed(1));
+        let outcome = "would_act";
+        let chgId: string | null = null;
+        if (!powers.nudge_setpoints) {
+          outcome = "refused_power_off";
+          refused++;
+        } else if (state.settings.ai_dry_run) {
+          outcome = "would_act";
+          wouldAct++;
+        } else {
+          const before = JSON.stringify(z.params);
+          z.params.p2_shot_size = nextShot;
+          chgId = `chg-ai-${Date.now()}-${z.id}`;
+          state.changes.unshift({
+            id: chgId,
+            room_id: roomId,
+            zone_id: z.id,
+            actor: "ai:setpoints",
+            summary: `AI (setpoints) nudged P2 shot size to ${nextShot}% on ${z.name}`,
+            entity_type: "zone_params",
+            before_json: before,
+            after_json: JSON.stringify(z.params),
+            reverted: false,
+            created_at: new Date().toISOString(),
+          });
+          outcome = "acted";
+          acted++;
+        }
+        decisions.push({
+          id: `aid-${Date.now()}-${z.id}`,
+          at: new Date().toISOString(),
+          room_id: roomId,
+          zone_id: z.id,
+          zone_name: z.name,
+          judge: "setpoints",
+          power: "nudge_setpoints",
+          provider: state.settings.ai_provider,
+          verdict: "nudge_p2_shot_up",
+          confidence: 0.84,
+          dual_agreed: true,
+          reasoning: `Pore EC ${z.live.ec?.toFixed(2)} mS/cm exceeds P2 target ${z.params.ec_target_p2}. Nudging P2 shot size +0.5% (${z.params.p2_shot_size}% -> ${nextShot}%) restores gentle runoff.`,
+          outcome,
+          proposed_changes: { p2_shot_size: { from: z.params.p2_shot_size, to: nextShot } },
+          applied_change_id: chgId,
+          cost_usd: 0,
+        });
+      }
+
+      if (z.live.last_suggestion?.changed) {
+        const sug = z.live.last_suggestion;
+        let outcome = "would_act";
+        let chgId: string | null = null;
+        if (!powers.set_targets_from_achievable) {
+          outcome = "refused_power_off";
+          refused++;
+        } else if (state.settings.ai_dry_run) {
+          outcome = "would_act";
+          wouldAct++;
+        } else {
+          const before = JSON.stringify(z.params);
+          z.params.field_capacity = sug.field_capacity;
+          z.params.p1_target = sug.p1_target;
+          z.params.p2_threshold = sug.p2_threshold;
+          chgId = `chg-ai-tgt-${Date.now()}-${z.id}`;
+          state.changes.unshift({
+            id: chgId,
+            room_id: roomId,
+            zone_id: z.id,
+            actor: "ai:targets",
+            summary: `AI (targets) aligned ladder to Vmax ${sug.detected_vmax}% on ${z.name}`,
+            entity_type: "zone_params",
+            before_json: before,
+            after_json: JSON.stringify(z.params),
+            reverted: false,
+            created_at: new Date().toISOString(),
+          });
+          outcome = "acted";
+          acted++;
+        }
+        decisions.push({
+          id: `aid-tgt-${Date.now()}-${z.id}`,
+          at: new Date().toISOString(),
+          room_id: roomId,
+          zone_id: z.id,
+          zone_name: z.name,
+          judge: "targets",
+          power: "set_targets_from_achievable",
+          provider: state.settings.ai_provider,
+          verdict: "align_targets_to_vmax",
+          confidence: sug.confidence,
+          dual_agreed: true,
+          reasoning: sug.rationale,
+          outcome,
+          proposed_changes: {
+            field_capacity: sug.field_capacity,
+            p1_target: sug.p1_target,
+            p2_threshold: sug.p2_threshold,
+          },
+          applied_change_id: chgId,
+          cost_usd: 0,
+        });
+        break;
+      }
+    }
+
+    state.settings.ai_calls_today += 1;
+    state.aiDecisions.unshift(...decisions);
+    return {
+      cycle: {
+        room_id: roomId,
+        provider: state.settings.ai_provider,
+        dry_run: state.settings.ai_dry_run,
+        acted_count: acted,
+        would_act_count: wouldAct,
+        refused_count: refused,
+        decisions,
+        calls_used_today: state.settings.ai_calls_today,
+        spend_today_usd: state.settings.ai_spend_today_usd,
+      },
+    };
+  },
+
+  async aiAsk(roomId: string, question: string): Promise<{ answer: AiAskAnswer }> {
+    const b = findBundle(roomId);
+    const facts = b.zones.map(
+      (z) => `${z.name} [${z.live.phase}]: VWC ${z.live.vwc}%, EC ${z.live.ec} mS, ${z.live.daily_vol_l}L today`,
+    );
+    const q = question.toLowerCase();
+    const answer = q.includes("ec")
+      ? `Table C · Zoap is running 6.3 mS/cm vs 5.0 mS/cm P2 target. With 'ec_mode' or 'nudge_setpoints' enabled in Autonomous mode, AI gently lifts shot size +0.5% and enables EC PID steering to dilute without shocking roots.`
+      : q.includes("shot") || q.includes("why")
+        ? `The latest shot fired on ${state.shots[0]?.zone_name ?? "Table A"} (${state.shots[0]?.phase ?? "P2"}) for ${state.shots[0]?.duration_s ?? 210}s (${state.shots[0]?.commanded_l ?? 2.24} L): ${state.shots[0]?.reason ?? "P2 top-up"}.`
+        : `${b.room.name} (${b.room.grow_stage}, Day ${b.room.grow_day}/${b.room.grow_total_days}) is tracking cleanly. Vmax plateau confidence is 86% across Flower 1 — switch off Dry Run when ready for autonomous setpoint nudges.`;
+
+    state.aiDecisions.unshift({
+      id: `aid-why-${Date.now()}`,
+      at: new Date().toISOString(),
+      room_id: roomId,
+      zone_id: null,
+      zone_name: null,
+      judge: "why",
+      power: null,
+      provider: state.settings.ai_provider,
+      verdict: "answered",
+      confidence: 1.0,
+      dual_agreed: true,
+      reasoning: `Q: ${question}\nA: ${answer}`,
+      outcome: "advice",
+      proposed_changes: {},
+      applied_change_id: null,
+      cost_usd: 0,
+    });
+    return {
+      answer: {
+        provider: state.settings.ai_provider,
+        room_id: roomId,
+        question,
+        answer,
+        facts_used: facts,
+        cost_usd: 0,
       },
     };
   },

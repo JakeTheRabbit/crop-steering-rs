@@ -1,5 +1,5 @@
 use chrono::{Duration, Utc};
-use crop_steering_controller::{Controller, actuator, monitors, safety};
+use crop_steering_controller::{Controller, actuator, ai, monitors, safety};
 use crop_steering_engine::{AlertSeverity, TimerKind, TimerProgram, TimerWindow};
 use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::simulator::{DemoSimulator, seed_demo_data};
@@ -185,4 +185,44 @@ async fn custom_alert_rule_fires_with_cooldown() {
     let r = rules.iter().find(|r| r.id == "rule-test-tank").unwrap();
     assert!(r.last_fired_at.is_some());
     assert!(store.list_alerts(true).unwrap().iter().any(|a| a.title == "Test Tank Rule"));
+}
+
+#[tokio::test]
+async fn ai_control_respects_dry_run_powers_and_rolls_back_on_rescue() {
+    let store = Store::open_in_memory().unwrap();
+    seed_demo_data(&store).unwrap();
+
+    // 1. Default dry_run=true -> logs would_act, never mutates Zone 3 p2_shot_size
+    let before_shot = store.get_zone("flower-1", 3).unwrap().unwrap().params.p2_shot_size;
+    let dry = ai::run_ai_cycle(&store, "flower-1").await.unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.acted_count, 0);
+    assert!(dry.would_act_count >= 1);
+    assert_eq!(
+        store.get_zone("flower-1", 3).unwrap().unwrap().params.p2_shot_size,
+        before_shot
+    );
+
+    // 2. Disable dry_run (Autonomous mode) -> acts on enabled powers, refuses disabled full-authority powers
+    let mut settings = store.get_settings().unwrap();
+    settings.ai_dry_run = false;
+    store.save_settings(&settings).unwrap();
+
+    let live = ai::run_ai_cycle(&store, "flower-1").await.unwrap();
+    assert!(!live.dry_run);
+    assert!(live.acted_count >= 1);
+    assert!(
+        live.decisions
+            .iter()
+            .any(|d| d.judge == "targets" && d.outcome == "refused_power_off")
+    );
+    let after_shot = store.get_zone("flower-1", 3).unwrap().unwrap().params.p2_shot_size;
+    assert!(after_shot > before_shot);
+
+    // 3. Rescue rollback automatically reverts AI's change, pauses AI 24h, and raises CS-404
+    let mut room = store.get_room("flower-1").unwrap().unwrap();
+    let rolled = ai::rollback_ai_on_rescue(&store, &mut room, 3).unwrap();
+    assert!(rolled);
+    assert!(room.ai_paused_until.is_some());
+    assert!(store.list_alerts(true).unwrap().iter().any(|a| a.code == "CS-404"));
 }
