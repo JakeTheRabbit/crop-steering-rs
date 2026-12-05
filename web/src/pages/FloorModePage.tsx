@@ -1,32 +1,23 @@
 import * as React from "react";
 import {
-  CheckCircle2,
-  ClipboardCheck,
-  Copy,
   Droplets,
+  Fan,
   Gauge,
+  Pause,
   Play,
+  ShieldAlert,
   Smartphone,
+  Sun,
+  Wind,
   Wrench,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { api } from "@/lib/api";
-import type {
-  CatchTestResult,
-  OverviewResponse,
-  SpotCheckRecord,
-} from "@/lib/types";
-import { fmtDateTime } from "@/lib/utils";
+import type { CatchTestResult, OverviewResponse, Zone } from "@/lib/types";
 
 interface FloorModePageProps {
   overview: OverviewResponse;
@@ -36,6 +27,10 @@ interface FloorModePageProps {
   onNotify: (msg: string) => void;
 }
 
+/**
+ * Room Remote — dead-simple, zero-form-bloat 1-tap controls for when you're
+ * physically standing in the grow room with your phone.
+ */
 export function FloorModePage({
   overview,
   selectedRoomId,
@@ -47,433 +42,539 @@ export function FloorModePage({
     overview.rooms.find((b) => b.room.id === selectedRoomId) ??
     overview.rooms[0];
 
-  const [zoneId, setZoneId] = React.useState<number>(
+  const [shotZone, setShotZone] = React.useState<Zone | null>(null);
+  const [shotSec, setShotSec] = React.useState(30);
+  const [firing, setFiring] = React.useState(false);
+  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+
+  // Optional 1-tap tools (kept out of the way until tapped)
+  const [catchOpen, setCatchOpen] = React.useState(false);
+  const [catchZoneId, setCatchZoneId] = React.useState<number>(
     initialZoneId ?? bundle?.zones[0]?.id ?? 1,
   );
-  const zone =
-    bundle?.zones.find((z) => z.id === zoneId) ?? bundle?.zones[0] ?? null;
+  const [catchSec, setCatchSec] = React.useState(30);
+  const [caughtMl, setCaughtMl] = React.useState("10");
+  const [catchResult, setCatchResult] = React.useState<CatchTestResult | null>(null);
 
-  // Catch Test state
-  const [catchDuration, setCatchDuration] = React.useState(30);
-  const [measuredMl, setMeasuredMl] = React.useState("10.0");
-  const [catchResult, setCatchResult] = React.useState<CatchTestResult | null>(
-    null,
+  const [runoffOpen, setRunoffOpen] = React.useState(false);
+  const [runoffZoneId, setRunoffZoneId] = React.useState<number>(
+    initialZoneId ?? bundle?.zones[0]?.id ?? 1,
   );
-  const [testShotDialog, setTestShotDialog] = React.useState(false);
-  const [firingShot, setFiringShot] = React.useState(false);
-  const [applyingFlow, setApplyingFlow] = React.useState(false);
-
-  // Runoff Spot-Check state
-  const [runoffPh, setRunoffPh] = React.useState("5.90");
-  const [runoffEc, setRunoffEc] = React.useState("4.95");
-  const [runoffPct, setRunoffPct] = React.useState("12");
-  const [spotNote, setSpotNote] = React.useState("");
-  const [spotChecks, setSpotChecks] = React.useState<SpotCheckRecord[]>([]);
-  const [savingSpot, setSavingSpot] = React.useState(false);
+  const [runoffEc, setRunoffEc] = React.useState("");
+  const [runoffPh, setRunoffPh] = React.useState("");
 
   React.useEffect(() => {
     if (!bundle) return;
-    if (!bundle.zones.some((z) => z.id === zoneId) && bundle.zones[0]) {
-      setZoneId(bundle.zones[0].id);
+    if (bundle.zones[0] && !bundle.zones.some((z) => z.id === catchZoneId)) {
+      setCatchZoneId(bundle.zones[0].id);
+      setRunoffZoneId(bundle.zones[0].id);
     }
   }, [bundle?.room.id]);
 
-  const loadSpots = React.useCallback(async () => {
-    if (!bundle) return;
+  if (!bundle) return null;
+  const { room, zones } = bundle;
+  const env = room.env;
+  const workModeActive = !env.co2_injecting && (env.light_dimmer_pct ?? 100) <= 50;
+
+  async function runClimateAction(
+    key: string,
+    body: Parameters<typeof api.sendClimateCommand>[1],
+    msg: string,
+  ) {
+    setBusyKey(key);
     try {
-      const res = await api.listSpotChecks(bundle.room.id);
-      setSpotChecks(res.spot_checks);
-    } catch {
-      setSpotChecks([]);
-    }
-  }, [bundle?.room.id]);
-
-  React.useEffect(() => {
-    loadSpots();
-  }, [loadSpots]);
-
-  if (!bundle || !zone) return null;
-
-  async function fireCatchShot() {
-    setFiringShot(true);
-    try {
-      await api.runTestShot(bundle.room.id, zone.id, catchDuration);
-      onNotify(`Ran ${catchDuration}s catch-test shot on ${zone.name} — enter caught mL below.`);
-      setTestShotDialog(false);
+      await api.sendClimateCommand(room.id, body);
+      onNotify(msg);
       onRefresh();
     } catch (e) {
-      onNotify(e instanceof Error ? e.message : "Test shot failed");
+      onNotify(e instanceof Error ? e.message : "Command failed");
     } finally {
-      setFiringShot(false);
+      setBusyKey(null);
     }
   }
 
-  async function evaluateCatch(applyToZone: boolean) {
-    const ml = Number(measuredMl);
+  async function toggleWorkMode() {
+    if (workModeActive) {
+      await runClimateAction(
+        "work",
+        { light_dimmer_pct: 90, co2_injecting: true },
+        "Work Mode OFF — lights & CO₂ back to normal",
+      );
+    } else {
+      await runClimateAction(
+        "work",
+        { co2_injecting: false, light_dimmer_pct: 40 },
+        "Work Mode ON — CO₂ paused & lights dimmed to 40%",
+      );
+    }
+  }
+
+  async function toggleZonePause(z: Zone) {
+    setBusyKey(`zone-${z.id}`);
+    try {
+      await api.patchZoneControls(room.id, z.id, { enabled: !z.enabled });
+      onNotify(`${z.name} ${z.enabled ? "paused" : "resumed"}`);
+      onRefresh();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "Failed to update zone");
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function confirmShot() {
+    if (!shotZone) return;
+    setFiring(true);
+    try {
+      await api.runTestShot(room.id, shotZone.id, shotSec);
+      onNotify(`Ran ${shotSec}s shot on ${shotZone.name}`);
+      setShotZone(null);
+      onRefresh();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "Shot failed");
+    } finally {
+      setFiring(false);
+    }
+  }
+
+  async function handleCatch(apply: boolean) {
+    const ml = Number(caughtMl);
     if (!Number.isFinite(ml) || ml <= 0) {
-      onNotify("Enter measured mL caught from 1 dripper");
+      onNotify("Enter mL caught");
       return;
     }
-    setApplyingFlow(applyToZone);
     try {
-      const res = await api.runCatchTest(bundle.room.id, zone.id, {
+      const res = await api.runCatchTest(room.id, catchZoneId, {
         measured_ml: ml,
-        duration_s: catchDuration,
-        apply_to_zone: applyToZone,
+        duration_s: catchSec,
+        apply_to_zone: apply,
       });
       setCatchResult(res.result);
-      if (res.applied) {
-        onNotify(
-          `Updated ${zone.name} dripper flow to ${res.result.actual_lph} L/h`,
-        );
+      if (apply) {
+        onNotify(`Updated dripper flow to ${res.result.actual_lph} L/h`);
+        setCatchOpen(false);
         onRefresh();
       }
     } catch (e) {
       onNotify(e instanceof Error ? e.message : "Catch test failed");
-    } finally {
-      setApplyingFlow(false);
     }
   }
 
-  async function submitSpotCheck(e: React.FormEvent) {
+  async function saveQuickRunoff(e: React.FormEvent) {
     e.preventDefault();
-    setSavingSpot(true);
     try {
-      const res = await api.recordSpotCheck(bundle.room.id, zone.id, {
-        runoff_ph: runoffPh ? Number(runoffPh) : null,
+      const res = await api.recordSpotCheck(room.id, runoffZoneId, {
         runoff_ec: runoffEc ? Number(runoffEc) : null,
-        runoff_pct: runoffPct ? Number(runoffPct) : null,
-        note: spotNote.trim(),
+        runoff_ph: runoffPh ? Number(runoffPh) : null,
+        runoff_pct: null,
+        note: "",
       });
       const drift = res.spot_check.drift_ec;
       onNotify(
         drift !== null && Math.abs(drift) >= 0.7
-          ? `Logged spot-check — probe drift ${drift >= 0 ? "+" : ""}${drift} mS flagged on Radar!`
-          : `Logged runoff spot-check for ${zone.name}`,
+          ? `Saved — probe drift ${drift >= 0 ? "+" : ""}${drift} mS flagged`
+          : "Runoff check saved",
       );
-      setSpotNote("");
-      loadSpots();
+      setRunoffEc("");
+      setRunoffPh("");
+      setRunoffOpen(false);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Failed to save spot-check");
-    } finally {
-      setSavingSpot(false);
+      onNotify(err instanceof Error ? err.message : "Save failed");
     }
   }
 
-  function copyBenchLink() {
-    const url = `${window.location.origin}${window.location.pathname}?page=floor&room=${encodeURIComponent(bundle.room.id)}&zone=${zone.id}`;
-    navigator.clipboard?.writeText(url);
-    onNotify("Copied QR / bench deep-link URL to clipboard");
-  }
-
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="space-y-5 max-w-2xl mx-auto">
+      {/* Minimal Header */}
+      <div className="flex items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2">
             <Smartphone className="h-5 w-5 text-primary" />
-            Floor Mode · Walk-the-Room Companion
+            Room Remote · {room.name}
           </h1>
           <p className="text-sm text-muted-foreground">
-            Thumb-friendly bench workflows: 30s emitter catch tests, handheld runoff EC/pH spot checks, and live probe drift validation.
+            Quick thumb buttons for when you're standing in the room.
           </p>
         </div>
+      </div>
 
-        <Button variant="outline" size="sm" onClick={copyBenchLink}>
-          <Copy className="h-4 w-4" /> Copy Bench QR Link
+      {/* 1-Tap Room Toggles (Work Mode, Lights, CO2, Fans) */}
+      <div className="grid grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          disabled={busyKey === "work"}
+          onClick={toggleWorkMode}
+          className={`col-span-2 flex items-center justify-between rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+            workModeActive
+              ? "border-amber-500/60 bg-amber-500/10"
+              : "bg-card hover:bg-accent/40"
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <ShieldAlert
+              className={`h-5 w-5 ${workModeActive ? "text-amber-500" : "text-muted-foreground"}`}
+            />
+            <div>
+              <p className="text-sm font-semibold">
+                {workModeActive ? "Work Mode Active" : "Working in Room"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {workModeActive
+                  ? "CO₂ paused & lights dimmed — tap to resume normal"
+                  : "1 tap pauses CO₂ & dims lights to 40%"}
+              </p>
+            </div>
+          </div>
+          <Badge variant={workModeActive ? "warning" : "secondary"}>
+            {workModeActive ? "ON" : "OFF"}
+          </Badge>
+        </button>
+
+        <button
+          type="button"
+          disabled={busyKey === "co2"}
+          onClick={() =>
+            runClimateAction(
+              "co2",
+              { co2_injecting: !env.co2_injecting },
+              `CO₂ solenoid ${!env.co2_injecting ? "ON" : "OFF"}`,
+            )
+          }
+          className="flex items-center justify-between rounded-xl border bg-card p-3.5 hover:bg-accent/40 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 text-left">
+            <Wind className="h-4 w-4 text-indigo-400 shrink-0" />
+            <div>
+              <p className="text-xs font-medium">CO₂</p>
+              <p className="text-sm font-semibold tabular-nums">
+                {env.co2_ppm != null ? `${Math.round(env.co2_ppm)} ppm` : "—"}
+              </p>
+            </div>
+          </div>
+          <Badge variant={env.co2_injecting ? "success" : "secondary"}>
+            {env.co2_injecting ? "ON" : "OFF"}
+          </Badge>
+        </button>
+
+        <button
+          type="button"
+          disabled={busyKey === "dim"}
+          onClick={() => {
+            const next = (env.light_dimmer_pct ?? 85) > 50 ? 40 : 90;
+            runClimateAction("dim", { light_dimmer_pct: next }, `Lights set to ${next}%`);
+          }}
+          className="flex items-center justify-between rounded-xl border bg-card p-3.5 hover:bg-accent/40 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 text-left">
+            <Sun className="h-4 w-4 text-amber-400 shrink-0" />
+            <div>
+              <p className="text-xs font-medium">Lights</p>
+              <p className="text-sm font-semibold tabular-nums">
+                {env.light_dimmer_pct ?? 0}%
+              </p>
+            </div>
+          </div>
+          <Badge variant="outline">
+            {(env.light_dimmer_pct ?? 85) > 50 ? "Dim" : "Full"}
+          </Badge>
+        </button>
+
+        <button
+          type="button"
+          disabled={busyKey === "exhaust"}
+          onClick={() => {
+            const next = (env.exhaust_fan_pct ?? 0) > 20 ? 0 : 100;
+            runClimateAction(
+              "exhaust",
+              { exhaust_fan_pct: next },
+              next > 0 ? "Exhaust purge ON (100%)" : "Exhaust purge OFF",
+            );
+          }}
+          className="flex items-center justify-between rounded-xl border bg-card p-3.5 hover:bg-accent/40 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 text-left">
+            <Fan className="h-4 w-4 text-sky-400 shrink-0" />
+            <div>
+              <p className="text-xs font-medium">Air Purge</p>
+              <p className="text-sm font-semibold tabular-nums">
+                {env.exhaust_fan_pct ?? 0}%
+              </p>
+            </div>
+          </div>
+          <Badge variant={(env.exhaust_fan_pct ?? 0) > 20 ? "info" : "secondary"}>
+            {(env.exhaust_fan_pct ?? 0) > 20 ? "PURGE" : "IDLE"}
+          </Badge>
+        </button>
+
+        <button
+          type="button"
+          disabled={busyKey === "dehu"}
+          onClick={() =>
+            runClimateAction(
+              "dehu",
+              { dehu_1_on: !env.dehu_1_on },
+              `Dehumidifier 1 ${!env.dehu_1_on ? "ON" : "OFF"}`,
+            )
+          }
+          className="flex items-center justify-between rounded-xl border bg-card p-3.5 hover:bg-accent/40 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 text-left">
+            <Droplets className="h-4 w-4 text-cyan-400 shrink-0" />
+            <div>
+              <p className="text-xs font-medium">Dehu 1</p>
+              <p className="text-sm font-semibold tabular-nums">
+                {env.humidity_pct != null ? `${env.humidity_pct.toFixed(0)}% RH` : "—"}
+              </p>
+            </div>
+          </div>
+          <Badge variant={env.dehu_1_on ? "info" : "secondary"}>
+            {env.dehu_1_on ? "ON" : "OFF"}
+          </Badge>
+        </button>
+      </div>
+
+      {/* Bench / Zone Quick Actions */}
+      <div className="space-y-2.5">
+        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider px-0.5">
+          Benches & Valves
+        </p>
+        {zones.map((z) => (
+          <Card key={z.id}>
+            <CardContent className="p-3.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-semibold truncate">{z.name}</p>
+                  <Badge variant={z.enabled ? "outline" : "warning"} className="text-[10px]">
+                    {z.enabled ? z.live.phase : "PAUSED"}
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground tabular-nums mt-0.5">
+                  VWC {z.live.vwc?.toFixed(1) ?? "—"}% · EC {z.live.ec?.toFixed(2) ?? "—"} mS ·{" "}
+                  {z.live.daily_vol_l.toFixed(1)} L today
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busyKey === `zone-${z.id}`}
+                  onClick={() => toggleZonePause(z)}
+                  className="h-9"
+                >
+                  {z.enabled ? (
+                    <>
+                      <Pause className="h-3.5 w-3.5" /> Pause
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" /> Resume
+                    </>
+                  )}
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setShotZone(z);
+                    setShotSec(30);
+                  }}
+                  className="h-9"
+                >
+                  <Droplets className="h-3.5 w-3.5" /> Shot
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      {/* Optional Calibration Tools — tucked out of the way */}
+      <div className="flex flex-wrap gap-2 pt-2 border-t">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setCatchResult(null);
+            setCatchOpen(true);
+          }}
+        >
+          <Gauge className="h-3.5 w-3.5" /> Dripper Flow Check
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => setRunoffOpen(true)}>
+          <Wrench className="h-3.5 w-3.5" /> Check Probe Drift (EC/pH)
         </Button>
       </div>
 
-      {/* Big Thumb-Friendly Zone Strip (horizontal swipe on mobile) */}
-      <div className="flex overflow-x-auto lg:flex-wrap gap-2 pb-1 -mx-1 px-1 snap-x">
-        {bundle.zones.map((z) => {
-          const active = z.id === zone.id;
-          return (
-            <button
-              key={z.id}
-              type="button"
-              onClick={() => {
-                setZoneId(z.id);
-                setCatchResult(null);
-              }}
-              className={`flex shrink-0 snap-start items-center gap-2.5 rounded-xl border px-3.5 py-2.5 sm:px-4 sm:py-3 text-left transition-colors cursor-pointer ${
-                active
-                  ? "border-primary bg-primary/10 text-foreground"
-                  : "bg-card hover:bg-accent/60 text-muted-foreground"
-              }`}
-            >
-              <div>
-                <p className="text-sm font-semibold text-foreground">{z.name}</p>
-                <p className="text-xs tabular-nums">
-                  {z.live.vwc?.toFixed(1) ?? "—"}% VWC · {z.live.ec?.toFixed(2) ?? "—"} mS ·{" "}
-                  {z.dripper_flow_lph} L/h
-                </p>
-              </div>
-              <Badge variant={active ? "info" : "outline"}>{z.live.phase}</Badge>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Two Bench Workflows */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {/* Workflow 1: Guided 30s Emitter Catch Test */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <Gauge className="h-4 w-4 text-primary" />
-              Guided Emitter Catch Test · {zone.name}
-            </CardTitle>
-            <CardDescription>
-              Hold a graduated cup under 1 emitter, run a {catchDuration}s shot, and verify true flow vs configured{" "}
-              <strong>{zone.dripper_flow_lph} L/h</strong> spec.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              {[15, 30, 60].map((sec) => (
-                <Button
-                  key={sec}
-                  size="sm"
-                  variant={catchDuration === sec ? "default" : "outline"}
-                  onClick={() => setCatchDuration(sec)}
-                >
-                  {sec}s
-                </Button>
-              ))}
-              <Button
-                size="sm"
-                variant="secondary"
-                className="ml-auto"
-                onClick={() => setTestShotDialog(true)}
-              >
-                <Play className="h-4 w-4" /> Trigger {catchDuration}s Shot
-              </Button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 items-end">
-              <div className="space-y-1">
-                <Label>Caught Volume (mL / 1 dripper)</Label>
-                <Input
-                  type="number"
-                  step={0.5}
-                  min={1}
-                  value={measuredMl}
-                  onChange={(e) => setMeasuredMl(e.target.value)}
-                  className="h-11 text-base font-medium tabular-nums"
-                />
-              </div>
-              <Button
-                className="h-11"
-                onClick={() => evaluateCatch(false)}
-              >
-                <Droplets className="h-4 w-4" /> Calculate True L/h
-              </Button>
-            </div>
-
-            <p className="text-xs text-muted-foreground tabular-nums">
-              Expected for {zone.dripper_flow_lph} L/h in {catchDuration}s:{" "}
-              <strong>
-                {((zone.dripper_flow_lph * 1000 * catchDuration) / 3600).toFixed(1)} mL
-              </strong>{" "}
-              per emitter.
-            </p>
-
-            {catchResult && (
-              <div className="rounded-xl border p-4 space-y-3 bg-muted/30">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-xs text-muted-foreground">Measured Emitter Flow</p>
-                    <p className="text-2xl font-bold tabular-nums">
-                      {catchResult.actual_lph} L/h
-                    </p>
-                  </div>
-                  <Badge
-                    variant={
-                      catchResult.status === "ok"
-                        ? "success"
-                        : catchResult.status === "clogged"
-                          ? "destructive"
-                          : "warning"
-                    }
-                    className="uppercase"
-                  >
-                    {catchResult.status} ({catchResult.variance_pct >= 0 ? "+" : ""}
-                    {catchResult.variance_pct}%)
-                  </Badge>
-                </div>
-                <p className="text-xs text-muted-foreground">{catchResult.note}</p>
-                <Button
-                  size="sm"
-                  className="w-full"
-                  disabled={applyingFlow}
-                  onClick={() => evaluateCatch(true)}
-                >
-                  <Wrench className="h-4 w-4" />
-                  {applyingFlow
-                    ? "Updating Zone..."
-                    : `Update ${zone.name} to ${catchResult.actual_lph} L/h`}
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Workflow 2: Handheld Runoff Spot-Check */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <ClipboardCheck className="h-4 w-4 text-primary" />
-              Handheld Runoff Spot-Check · {zone.name}
-            </CardTitle>
-            <CardDescription>
-              Log manual Bluelab / tray runoff readings. Inline probe currently reads{" "}
-              <strong className="tabular-nums">{zone.live.ec?.toFixed(2) ?? "—"} mS/cm</strong> — drift ≥ 0.70 mS alerts the Radar.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form onSubmit={submitSpotCheck} className="space-y-4">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <Label>Runoff pH</Label>
-                  <Input
-                    type="number"
-                    step={0.05}
-                    value={runoffPh}
-                    onChange={(e) => setRunoffPh(e.target.value)}
-                    className="h-11 text-base tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label>Runoff EC (mS)</Label>
-                  <Input
-                    type="number"
-                    step={0.05}
-                    value={runoffEc}
-                    onChange={(e) => setRunoffEc(e.target.value)}
-                    className="h-11 text-base tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label>Runoff %</Label>
-                  <Input
-                    type="number"
-                    step={1}
-                    value={runoffPct}
-                    onChange={(e) => setRunoffPct(e.target.value)}
-                    className="h-11 text-base tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <Label>Bench Observation (optional)</Label>
-                <Input
-                  placeholder="e.g. Clean roots, tray drain matched Teros probe"
-                  value={spotNote}
-                  onChange={(e) => setSpotNote(e.target.value)}
-                />
-              </div>
-
-              <Button type="submit" className="w-full h-11" disabled={savingSpot}>
-                <CheckCircle2 className="h-4 w-4" />
-                {savingSpot ? "Saving Spot-Check..." : "Log Runoff Spot-Check"}
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Recent Spot-Checks Table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">
-            Recent Floor Spot-Checks & Probe Drift Log · {bundle.room.name}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="overflow-x-auto">
-          {spotChecks.length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted-foreground">
-              No manual runoff spot-checks logged yet for this room.
-            </p>
-          ) : (
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b text-left text-xs text-muted-foreground">
-                  <th className="py-2 pr-4 font-medium">Time</th>
-                  <th className="py-2 pr-4 font-medium">Zone</th>
-                  <th className="py-2 pr-4 font-medium text-right">Runoff pH</th>
-                  <th className="py-2 pr-4 font-medium text-right">Manual EC</th>
-                  <th className="py-2 pr-4 font-medium text-right">Inline EC</th>
-                  <th className="py-2 pr-4 font-medium text-right">Probe Drift</th>
-                  <th className="py-2 font-medium">Notes</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y tabular-nums">
-                {spotChecks.map((sc) => {
-                  const highDrift =
-                    sc.drift_ec !== null && Math.abs(sc.drift_ec) >= 0.7;
-                  return (
-                    <tr key={sc.id}>
-                      <td className="py-2.5 pr-4 text-xs text-muted-foreground whitespace-nowrap">
-                        {fmtDateTime(sc.at)}
-                      </td>
-                      <td className="py-2.5 pr-4 font-medium whitespace-nowrap">
-                        {sc.zone_name}
-                      </td>
-                      <td className="py-2.5 pr-4 text-right">
-                        {sc.runoff_ph?.toFixed(2) ?? "—"}
-                      </td>
-                      <td className="py-2.5 pr-4 text-right font-medium">
-                        {sc.runoff_ec?.toFixed(2) ?? "—"} mS
-                      </td>
-                      <td className="py-2.5 pr-4 text-right text-muted-foreground">
-                        {sc.inline_ec_at_time?.toFixed(2) ?? "—"} mS
-                      </td>
-                      <td className="py-2.5 pr-4 text-right">
-                        {sc.drift_ec !== null ? (
-                          <Badge variant={highDrift ? "warning" : "success"}>
-                            {sc.drift_ec >= 0 ? "+" : ""}
-                            {sc.drift_ec.toFixed(2)} mS
-                          </Badge>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                      <td className="py-2.5 text-xs text-muted-foreground max-w-xs truncate">
-                        {sc.note || "—"}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Confirm Catch Test Shot Dialog */}
+      {/* Manual Shot Confirmation */}
       <Dialog
-        open={testShotDialog}
-        onOpenChange={setTestShotDialog}
-        title={`Run ${catchDuration}s Catch-Test Shot · ${zone.name}?`}
-        description="Opens pump, main line, and zone solenoid with full switch readback verification so you can measure emitter output in a graduated cup."
+        open={!!shotZone}
+        onOpenChange={(o) => !o && setShotZone(null)}
+        title={`Manual Shot · ${shotZone?.name ?? ""}`}
+        description="Opens the zone valve for the selected duration with full safety checks."
         footer={
           <>
-            <Button variant="outline" onClick={() => setTestShotDialog(false)}>
+            <Button variant="outline" onClick={() => setShotZone(null)}>
               Cancel
             </Button>
-            <Button onClick={fireCatchShot} disabled={firingShot}>
+            <Button onClick={confirmShot} disabled={firing}>
               <Play className="h-4 w-4" />
-              {firingShot ? "Running..." : `Confirm ${catchDuration}s Shot`}
+              {firing ? "Running..." : `Run ${shotSec}s Shot`}
             </Button>
           </>
         }
       >
-        <p className="text-xs text-muted-foreground">
-          Target valve: <code className="font-mono">{zone.valve_entity ?? "unmapped"}</code>.
-        </p>
+        <div className="flex gap-2">
+          {[15, 30, 60, 120].map((s) => (
+            <Button
+              key={s}
+              size="sm"
+              variant={shotSec === s ? "default" : "outline"}
+              onClick={() => setShotSec(s)}
+              className="flex-1 tabular-nums"
+            >
+              {s}s
+            </Button>
+          ))}
+        </div>
+      </Dialog>
+
+      {/* Optional Dripper Flow Check */}
+      <Dialog
+        open={catchOpen}
+        onOpenChange={setCatchOpen}
+        title="Dripper Flow Check"
+        description="Catch 1 dripper in a cup during a timed shot to check for clogs."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setCatchOpen(false)}>
+              Close
+            </Button>
+            {catchResult ? (
+              <Button onClick={() => handleCatch(true)}>
+                Apply {catchResult.actual_lph} L/h
+              </Button>
+            ) : (
+              <Button onClick={() => handleCatch(false)}>Calculate L/h</Button>
+            )}
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs">Zone</Label>
+              <select
+                value={catchZoneId}
+                onChange={(e) => setCatchZoneId(Number(e.target.value))}
+                className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              >
+                {zones.map((z) => (
+                  <option key={z.id} value={z.id}>
+                    {z.name} ({z.dripper_flow_lph} L/h)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">Duration</Label>
+              <div className="flex gap-1">
+                {[15, 30, 60].map((s) => (
+                  <Button
+                    key={s}
+                    size="sm"
+                    variant={catchSec === s ? "default" : "outline"}
+                    onClick={() => setCatchSec(s)}
+                    className="flex-1 px-0"
+                  >
+                    {s}s
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Caught mL (from 1 emitter)</Label>
+            <Input
+              type="number"
+              step={0.5}
+              value={caughtMl}
+              onChange={(e) => setCaughtMl(e.target.value)}
+            />
+          </div>
+          {catchResult && (
+            <div className="rounded-lg border p-3 bg-muted/30 flex items-center justify-between text-sm tabular-nums">
+              <span>
+                Measured: <strong>{catchResult.actual_lph} L/h</strong>
+              </span>
+              <Badge
+                variant={
+                  catchResult.status === "ok"
+                    ? "success"
+                    : catchResult.status === "clogged"
+                      ? "destructive"
+                      : "warning"
+                }
+              >
+                {catchResult.status.toUpperCase()} ({catchResult.variance_pct >= 0 ? "+" : ""}
+                {catchResult.variance_pct}%)
+              </Badge>
+            </div>
+          )}
+        </div>
+      </Dialog>
+
+      {/* Optional 2-Field Probe Drift Check */}
+      <Dialog
+        open={runoffOpen}
+        onOpenChange={setRunoffOpen}
+        title="Check Probe Drift"
+        description="Optional: punch in a handheld EC/pH reading to compare against the inline probe."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setRunoffOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={saveQuickRunoff}>Compare & Save</Button>
+          </>
+        }
+      >
+        <form onSubmit={saveQuickRunoff} className="space-y-3">
+          <div className="space-y-1">
+            <Label className="text-xs">Zone</Label>
+            <select
+              value={runoffZoneId}
+              onChange={(e) => setRunoffZoneId(Number(e.target.value))}
+              className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+            >
+              {zones.map((z) => (
+                <option key={z.id} value={z.id}>
+                  {z.name} (probe {z.live.ec?.toFixed(2) ?? "—"} mS)
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs">Handheld EC (mS)</Label>
+              <Input
+                type="number"
+                step={0.05}
+                placeholder="e.g. 4.8"
+                value={runoffEc}
+                onChange={(e) => setRunoffEc(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">Handheld pH</Label>
+              <Input
+                type="number"
+                step={0.05}
+                placeholder="e.g. 5.9"
+                value={runoffPh}
+                onChange={(e) => setRunoffPh(e.target.value)}
+              />
+            </div>
+          </div>
+        </form>
       </Dialog>
     </div>
   );
