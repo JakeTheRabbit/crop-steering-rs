@@ -10,6 +10,7 @@ import {
   History,
   LayoutDashboard,
   LayoutGrid,
+  Map,
   Moon,
   OctagonX,
   Search,
@@ -36,6 +37,7 @@ import { DosingPage } from "@/pages/DosingPage";
 import { FloorModePage } from "@/pages/FloorModePage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { OverviewPage } from "@/pages/OverviewPage";
+import { ParityPage } from "@/pages/ParityPage";
 import { PlanTimersPage } from "@/pages/PlanTimersPage";
 import { RecipesPage } from "@/pages/RecipesPage";
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -55,6 +57,7 @@ type NavPage =
   | "ai"
   | "history"
   | "alerts"
+  | "parity"
   | "settings";
 
 export function App() {
@@ -78,6 +81,7 @@ export function App() {
       p === "ai" ||
       p === "history" ||
       p === "alerts" ||
+      p === "parity" ||
       p === "settings"
     ) {
       return p;
@@ -193,6 +197,12 @@ export function App() {
       mobileLabel: "Alerts",
       icon: AlertTriangle,
       badge: overview?.active_alerts.length ?? 0,
+    },
+    {
+      id: "parity",
+      label: "Facility Parity",
+      mobileLabel: "Parity",
+      icon: Map,
     },
     { id: "settings", label: "Settings", mobileLabel: "Settings", icon: Settings },
   ];
@@ -583,6 +593,8 @@ export function App() {
             />
           ) : page === "alerts" ? (
             <AlertsPage onRefresh={refresh} onNotify={notify} />
+          ) : page === "parity" ? (
+            <ParityPage />
           ) : (
             <SettingsPage
               overview={overview}
