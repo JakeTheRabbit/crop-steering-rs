@@ -1,6 +1,9 @@
 pub mod client;
 pub mod recipes_seed;
+pub mod shadow;
 pub mod simulator;
+
+pub use shadow::{ShadowAction, ShadowBackend};
 
 use anyhow::Result;
 use async_trait::async_trait;
