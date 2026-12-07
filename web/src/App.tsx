@@ -9,7 +9,6 @@ import {
   CalendarRange,
   FastForward,
   Film,
-  FlaskConical,
   History,
   LayoutDashboard,
   LayoutGrid,
@@ -22,6 +21,7 @@ import {
   Snowflake,
   Sprout,
   Sun,
+  TrendingUp,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -75,6 +75,7 @@ export function App() {
   const [error, setError] = React.useState<string | null>(null);
   const [page, setPage] = React.useState<NavPage>(() => {
     const p = initialSearch.get("page");
+    if (p === "forecast") return "twin";
     if (
       p === "overview" ||
       p === "climate" ||
@@ -196,7 +197,7 @@ export function App() {
     { id: "analytics", label: "Grow Analytics", mobileLabel: "Run Replay", icon: Film },
     { id: "recipes", label: "Strain Recipes", mobileLabel: "Recipes", icon: BookOpen },
     { id: "targets", label: "Targets", mobileLabel: "Targets", icon: Sliders },
-    { id: "twin", label: "Digital Twin & Radar", mobileLabel: "Digital Twin", icon: FlaskConical },
+    { id: "twin", label: "Forecast", mobileLabel: "Forecast", icon: TrendingUp },
     { id: "floor", label: "Room Remote", mobileLabel: "Room Remote", icon: Smartphone },
     { id: "plan", label: "Grow Plan & Timers", mobileLabel: "Grow Plan", icon: CalendarClock },
     { id: "dosing", label: "Dosing & Tank", mobileLabel: "Dosing", icon: Beaker },

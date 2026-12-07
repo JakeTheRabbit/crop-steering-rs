@@ -4,11 +4,11 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  FlaskConical,
   Radar,
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  TrendingUp,
 } from "lucide-react";
 import {
   Bar,
@@ -177,11 +177,11 @@ export function TwinLabPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2">
-            <FlaskConical className="h-5 w-5 text-primary" />
-            Digital Twin & Stress Radar · {bundle.room.name}
+            <TrendingUp className="h-5 w-5 text-primary" />
+            24h Forecast &amp; Stress Radar · {bundle.room.name}
           </h1>
           <p className="text-sm text-muted-foreground">
-            Backtest strategy changes against 24h room telemetry in pure Rust before touching a single valve, and inspect biological & plumbing anomalies.
+            Preview how target changes steer VWC, Pore EC, and daily shots before touching a valve, plus probe &amp; plumbing diagnostics.
           </p>
         </div>
 
@@ -329,14 +329,14 @@ export function TwinLabPage({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <CardTitle className="text-base">
-                  Actual vs. Simulated 24h Curve · {zone.name}
+                  Actual vs. Forecasted 24h Curve · {zone.name}
                 </CardTitle>
                 <CardDescription>
-                  Dashed zinc = actual recorded VWC · Solid blue = simulated VWC · Amber = simulated EC · Bars = simulated shots (L)
+                  Dashed zinc = actual recorded VWC · Solid blue = forecasted VWC · Amber = forecasted EC · Bars = forecasted shots (L)
                 </CardDescription>
               </div>
               <Badge variant={simulating ? "secondary" : "info"}>
-                {simulating ? "Simulating..." : "Pure Rust Twin (<5ms)"}
+                {simulating ? "Forecasting..." : "24h Forecast (<5ms)"}
               </Badge>
             </div>
           </CardHeader>
@@ -522,7 +522,7 @@ export function TwinLabPage({
                 </ResponsiveContainer>
               ) : (
                 <div className="flex h-full items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
-                  Running 24h digital twin replay...
+                  Running 24h steering forecast...
                 </div>
               )}
             </div>
@@ -643,8 +643,8 @@ export function TwinLabPage({
       <Dialog
         open={promoteOpen}
         onOpenChange={setPromoteOpen}
-        title={`Promote Simulated Targets to ${zone.name}?`}
-        description="Writes your backtested Digital Twin parameters to live zone targets. Every change is saved to the Audit Log with 1-click revert."
+        title={`Apply Forecasted Targets to ${zone.name}?`}
+        description="Writes your forecasted parameters to live zone targets. Every change is saved to the Audit Log with 1-click revert."
         footer={
           <>
             <Button variant="outline" onClick={() => setPromoteOpen(false)}>
