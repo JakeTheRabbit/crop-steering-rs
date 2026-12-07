@@ -1,11 +1,14 @@
 import * as React from "react";
 import {
+  Activity,
   AlertTriangle,
   Beaker,
   BookOpen,
   Bot,
   CalendarClock,
+  CalendarRange,
   FastForward,
+  Film,
   FlaskConical,
   History,
   LayoutDashboard,
@@ -34,10 +37,13 @@ import { AlertsPage } from "@/pages/AlertsPage";
 import { ClimatePage } from "@/pages/ClimatePage";
 import { DosingPage } from "@/pages/DosingPage";
 import { FloorModePage } from "@/pages/FloorModePage";
+import { GrowAnalyticsPage } from "@/pages/GrowAnalyticsPage";
+import { GrowSchedulerPage } from "@/pages/GrowSchedulerPage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { PlanTimersPage } from "@/pages/PlanTimersPage";
 import { RecipesPage } from "@/pages/RecipesPage";
+import { SensorGraphingPage } from "@/pages/SensorGraphingPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { TargetsPage } from "@/pages/TargetsPage";
 import { TwinLabPage } from "@/pages/TwinLabPage";
@@ -46,6 +52,9 @@ import { ZoneDetailPage } from "@/pages/ZoneDetailPage";
 type NavPage =
   | "overview"
   | "climate"
+  | "scheduler"
+  | "graphs"
+  | "analytics"
   | "recipes"
   | "targets"
   | "twin"
@@ -69,6 +78,9 @@ export function App() {
     if (
       p === "overview" ||
       p === "climate" ||
+      p === "scheduler" ||
+      p === "graphs" ||
+      p === "analytics" ||
       p === "recipes" ||
       p === "targets" ||
       p === "twin" ||
@@ -179,6 +191,9 @@ export function App() {
   }[] = [
     { id: "overview", label: "Overview", mobileLabel: "Overview", icon: LayoutDashboard },
     { id: "climate", label: "Climate & Env", mobileLabel: "Climate", icon: Snowflake },
+    { id: "scheduler", label: "Grow Scheduler", mobileLabel: "Scheduler", icon: CalendarRange },
+    { id: "graphs", label: "Sensor Graphing", mobileLabel: "Sensor Graphs", icon: Activity },
+    { id: "analytics", label: "Grow Analytics", mobileLabel: "Run Replay", icon: Film },
     { id: "recipes", label: "Strain Recipes", mobileLabel: "Recipes", icon: BookOpen },
     { id: "targets", label: "Targets", mobileLabel: "Targets", icon: Sliders },
     { id: "twin", label: "Digital Twin & Radar", mobileLabel: "Digital Twin", icon: FlaskConical },
@@ -186,7 +201,7 @@ export function App() {
     { id: "plan", label: "Grow Plan & Timers", mobileLabel: "Grow Plan", icon: CalendarClock },
     { id: "dosing", label: "Dosing & Tank", mobileLabel: "Dosing", icon: Beaker },
     { id: "ai", label: "AI Control", mobileLabel: "AI Control", icon: Bot },
-    { id: "history", label: "History & Analytics", mobileLabel: "History", icon: History },
+    { id: "history", label: "History & Logs", mobileLabel: "History", icon: History },
     {
       id: "alerts",
       label: "Alerts & Codes",
@@ -522,6 +537,27 @@ export function App() {
               overview={overview}
               selectedRoomId={selectedRoomId}
               onRefresh={refresh}
+              onNotify={notify}
+            />
+          ) : page === "scheduler" ? (
+            <GrowSchedulerPage
+              overview={overview}
+              onNotify={notify}
+              onNavigate={(nextPage) => {
+                setActiveZone(null);
+                setPage(nextPage);
+              }}
+            />
+          ) : page === "graphs" ? (
+            <SensorGraphingPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
+              onNotify={notify}
+            />
+          ) : page === "analytics" ? (
+            <GrowAnalyticsPage
+              overview={overview}
+              selectedRoomId={selectedRoomId}
               onNotify={notify}
             />
           ) : page === "recipes" ? (

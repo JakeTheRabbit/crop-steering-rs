@@ -192,6 +192,33 @@
 
 ---
 
+### 16. Grow Scheduler · Perpetual Multi-Room Harvest Gantt
+- **Full Facility Cycle Planning**: Visualizes every batch across **Rooting (14d) → Veg (14d) → Reset (3d) → Flower (56–70d) → Dry (14d) → Trim (7d)** with a live **Today** marker, `Day / Week / Month / 6 Mo` zoom levels, and room filters (`All`, `F1`, `F2`).
+- **Tap-to-Edit & Cascade Shift**: Click any phase bar to adjust start date or duration and optionally cascade-shift downstream phases automatically, plus automatic **Flower & Dry/Trim overlap conflict detection**.
+- **Upcoming 45-Day Facility Milestones**: Auto-computes upcoming flips, Day-21 defoliations, ripen/flush transitions, room resets, and harvests, with JSON Export/Import and direct links into the Athena Strain Recipe Library.
+
+![Grow Scheduler Perpetual Harvest Gantt](docs/media/20-grow-scheduler.png)
+
+---
+
+### 17. Sensor Graphing Studio · Customizable Multi-Axis Stacked Graphs
+- **Build Your Own Sensor Dashboards**: Add, edit, reorder, or remove stacked multi-sensor cards across all room & zone probes (**Climate**, **Light & Air**, **Feed & Tank**, and **Substrate VWC / Pore EC**).
+- **Synchronized Crosshair & Dual Y-Axis Unit Grouping**: Hover any card to scrub a synchronized crosshair across every stacked graph; automatic Left/Right Y-axis pairing keeps units (`°C / kPa`, `% / mS`, `µmol / ppm`, `mS / pH`) cleanly scaled.
+- **Global Timeline Bar + Stats + CSV**: Switch all cards simultaneously across `1h · 2h · 8h · 24h · 48h · 72h · 1w · 2w · 1m · Custom` with live `Now (Min–Max) Δ` pills per sensor and 1-click CSV export.
+
+![Sensor Graphing Studio](docs/media/21-sensor-graphing.png)
+
+---
+
+### 18. Grow Analytics · Compare Runs with Synchronized Time-Lapse & Sensor Graphs Underneath
+- **Dual Side-by-Side Canopy Time-Lapse Replay (`Run A` vs. `Run B`)**: Locks two runs from different dates onto a single shared integer **Grow Day (`1 → N`)** playhead with real local frame uploads, Home Assistant snapshot URL templates (`{run}`, `{day}`, `{date}`), or the built-in stage-accurate procedural canopy simulator, complete with live per-day telemetry HUD (`VWC`, `Dryback`, `Pore EC`, `Air Temp`, `VPD`, `PPFD`).
+- **Premiere-Style Timeline Scrubber & Milestone Pins**: Play/Pause (`Space`), `1 / 4 / 10 d/s` speeds, `-1d / +1d` frame stepping (`←` / `→`), Stretch/Bulk/Ripen stage bar, clickable milestone pins (`D1 Flip`, `D14 Stretch`, `D21 Defol`, `D35 Mid Bulk`, `D49 Peak Resin`, `D60 Ripen`), and a full-screen side-by-side frame lightbox.
+- **Bi-Directional Synchronized Sensor Graphs Underneath**: Four toggleable full-width comparison graphs (**VWC & Dryback**, **Pore & Feed EC**, **Air Temp & VPD**, **PPFD & CO₂**) overlaid solid (`Run A`) vs. dashed (`Run B`) with a live vertical playhead cursor — clicking any day on any sensor graph immediately seeks both canopy time-lapse viewports.
+
+![Grow Analytics Compare Runs with Time-Lapse and Synchronized Sensor Graphs](docs/media/22-grow-analytics-replay.png)
+
+---
+
 ## Video Walkthroughs
 
 ### 1. Live Overview, Simulator Step, Room Advisor, 24h VWC/EC Chart & Theme Switch
