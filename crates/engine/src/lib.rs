@@ -22,7 +22,8 @@ pub mod validation;
 
 pub use climate::{
     ClimateDecision, ClimatePidConfig, ClimateSnapshot, ClimateTargets, compute_air_vpd,
-    compute_dew_point, compute_dli_from_ppfd, compute_leaf_vpd, evaluate_climate_control, svp_kpa,
+    compute_dew_point, compute_dli_from_ppfd, compute_leaf_vpd, compute_light_acclimation_pct,
+    compute_mold_risk_index, compute_ultrasonic_tank_pct, evaluate_climate_control, svp_kpa,
 };
 pub use clock::{PhotoperiodState, compute_photoperiod};
 pub use decide::{decide, ec_adjust, ec_pid, next_shot_size, settled_reading, waiting_for};

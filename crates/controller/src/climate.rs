@@ -2,8 +2,8 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Timelike, Utc};
 use crop_steering_engine::{
     ClimatePidConfig, ClimateSnapshot, ClimateTargets, Quantity, compute_air_vpd,
-    compute_dew_point, compute_dli_from_ppfd, compute_leaf_vpd, evaluate_climate_control,
-    to_canonical,
+    compute_dew_point, compute_dli_from_ppfd, compute_leaf_vpd, compute_mold_risk_index,
+    compute_ultrasonic_tank_pct, evaluate_climate_control, to_canonical,
 };
 use crop_steering_ha::{EntityState, HardwareBackend};
 use crop_steering_store::Store;
@@ -141,6 +141,64 @@ pub async fn tick_room_climate(
         if room.hardware.dew_point_entity.is_none() || backend.is_demo() {
             room.env.dew_point_c = Some(compute_dew_point(t, rh));
         }
+        room.env.mold_risk_pct = Some(compute_mold_risk_index(t, rh));
+    }
+
+    // Ultrasonic tank depth (mm -> % -> L) & live hardware watchdogs (sump leak, keep-ON switches, Zigbee bridge)
+    if !backend.is_demo() {
+        if let Some(ent) = room.hardware.ultrasonic_tank_entity.as_deref()
+            && let Ok(Some(st)) = backend.read_entity(ent).await
+            && let Some(mm) = st.as_f64()
+        {
+            room.env.ultrasonic_mm = Some(mm);
+            let pct = compute_ultrasonic_tank_pct(
+                mm,
+                room.manifold.ultrasonic_full_mm,
+                room.manifold.ultrasonic_empty_mm,
+            );
+            room.env.tank_level_pct = Some(pct);
+            room.env.tank_litres =
+                Some(((pct / 100.0) * room.env.tank_capacity_l * 10.0).round() / 10.0);
+        }
+        if let Some(ent) = room.hardware.feed_water_temp_entity.as_deref()
+            && let Ok(Some(st)) = backend.read_entity(ent).await
+            && let Some(v) = st.as_f64()
+        {
+            room.env.feed_water_temp_c =
+                to_canonical(Quantity::Temperature, v, st.unit_of_measurement.as_deref()).value;
+        }
+        if let Some(ent) = room.hardware.zigbee_bridge_entity.as_deref()
+            && let Ok(Some(st)) = backend.read_entity(ent).await
+        {
+            room.env.zigbee_bridge_online = st.is_on();
+        }
+        if let Some(ent) = room.hardware.leak_sensor_entity.as_deref()
+            && let Ok(Some(st)) = backend.read_entity(ent).await
+        {
+            let leaking = st.is_on() == Some(true);
+            room.manifold_state.leak_detected = leaking;
+            if leaking && room.hardware_fault_latch.is_none() {
+                let msg = format!("Sump water leak detected on {ent} — STOP ALL triggered");
+                room.hardware_fault_latch = Some(msg.clone());
+                room.watering_enabled = false;
+                let _ = store.raise_alert(
+                    "CS-319",
+                    crop_steering_engine::AlertSeverity::Critical,
+                    Some(room.id.clone()),
+                    None,
+                    "Sump Water Leak Detected",
+                    msg,
+                );
+            }
+        }
+        // Keep-ON anti-tamper guard (e.g. backup exhaust sonoff switch)
+        for keep_ent in &room.hardware.keep_on_entities {
+            if let Ok(Some(st)) = backend.read_entity(keep_ent).await
+                && st.is_on() == Some(false)
+            {
+                let _ = backend.set_switch_with_readback(keep_ent, true).await;
+            }
+        }
     }
 
     let photo_hours = if room.lights_off_hour > room.lights_on_hour {
@@ -196,6 +254,15 @@ pub async fn tick_room_climate(
         exhaust_max_pct: room.climate.exhaust_max_pct,
         intake_ratio: room.climate.intake_ratio,
         night_vent_enabled: room.climate.night_vent_enabled,
+        low_co2_dim_enabled: room.climate.low_co2_dim_enabled,
+        low_co2_threshold_ppm: room.climate.low_co2_threshold_ppm,
+        low_co2_dim_pct: room.climate.low_co2_dim_pct,
+        co2_max_run_min: room.climate.co2_max_run_min,
+        acclimation_enabled: room.climate.acclimation_enabled,
+        acclimation_start_pct: room.climate.acclimation_start_pct,
+        acclimation_end_pct: room.climate.acclimation_end_pct,
+        acclimation_days: room.climate.acclimation_days,
+        grow_day: room.grow_day,
     };
 
     let dec = evaluate_climate_control(&snap, &targets, &cfg);
@@ -211,12 +278,23 @@ pub async fn tick_room_climate(
         room.env.dehu_2_on = dec.dehu_2_on;
         room.env.humidifier_on = dec.humidifier_on;
         room.env.co2_injecting = dec.co2_valve_on;
+        room.env.ceiling_vent_on = dec.ceiling_vent_on;
+        room.env.low_co2_dimmed = dec.low_co2_dimmed;
+        room.env.co2_tank_empty_warn = room.env.lights_on
+            && room.climate.target_co2_ppm >= 800.0
+            && room.env.co2_ppm.unwrap_or(room.climate.target_co2_ppm)
+                < room.climate.target_co2_ppm - 300.0;
         room.env.exhaust_fan_pct = dec.exhaust_fan_pct;
         room.env.intake_fan_pct = dec.intake_fan_pct;
         room.env.circ_fan_pct = dec.circ_fan_pct;
         room.env.light_dimmer_pct = dec.light_dimmer_pct;
 
         // Drive Home Assistant actuators
+        if let Some(ent) = room.hardware.ceiling_vent_entity.as_deref() {
+            let _ = backend
+                .set_switch_with_readback(ent, dec.ceiling_vent_on)
+                .await;
+        }
         if let Some(ent) = room.hardware.ac_climate_entity.as_deref() {
             let _ = backend
                 .set_climate(ent, &dec.ac_mode, Some(dec.ac_setpoint_c))

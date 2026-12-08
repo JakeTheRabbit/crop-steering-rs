@@ -542,6 +542,47 @@ export function ClimatePage({
                 <Badge variant="outline">
                   Hard Ceiling: {climateDraft.max_co2_safety_ppm} ppm
                 </Badge>
+                <Badge variant={env.ceiling_vent_on ? "warning" : "secondary"}>
+                  Ceiling Vent: {env.ceiling_vent_on ? "PURGING" : "Closed"}
+                </Badge>
+                <Badge variant={env.co2_tank_empty_warn ? "destructive" : "outline"}>
+                  {env.co2_tank_empty_warn
+                    ? "CO₂ Tank Low / Empty"
+                    : `Relay Cutoff: ${climateDraft.co2_max_run_min ?? 5}m`}
+                </Badge>
+                {env.mold_risk_pct != null && (
+                  <Badge
+                    variant={
+                      env.mold_risk_pct >= 60
+                        ? "destructive"
+                        : env.mold_risk_pct >= 35
+                          ? "warning"
+                          : "success"
+                    }
+                  >
+                    Mold Risk: {env.mold_risk_pct.toFixed(0)}%
+                  </Badge>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border p-3">
+                <div>
+                  <p className="text-xs font-semibold">Low-CO₂ Auto-Dim Canopy Lights</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Dims LEDs to {climateDraft.low_co2_dim_pct ?? 65}% if CO₂ drops below{" "}
+                    {climateDraft.low_co2_threshold_ppm ?? 600} ppm under lights.
+                  </p>
+                </div>
+                <Switch
+                  checked={Boolean(climateDraft.low_co2_dim_enabled ?? true)}
+                  onCheckedChange={async (v) => {
+                    const next = { ...climateDraft, low_co2_dim_enabled: v };
+                    setClimateDraft(next);
+                    await api.patchRoomClimate(room.id, { climate: next });
+                    onNotify(`Low-CO₂ auto-dim ${v ? "enabled" : "disabled"}`);
+                    onRefresh();
+                  }}
+                />
               </div>
 
               <div className="flex items-center justify-between rounded-lg border p-3">
@@ -646,6 +687,43 @@ export function ClimatePage({
                     );
                   }}
                   className="w-full accent-amber-500 cursor-pointer"
+                />
+              </div>
+
+              {/* 21-Day Light Acclimation Ramp (from active F1 Light Acclimation automation) */}
+              <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/25 p-2.5">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold">
+                    Light Acclimation Ramp ({climateDraft.acclimation_start_pct ?? 50}% →{" "}
+                    {climateDraft.acclimation_end_pct ?? 90}% · {climateDraft.acclimation_days ?? 21}d)
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Linear daily brightness ramp from flip/transplant (Day {room.grow_day} cap:{" "}
+                    {Math.min(
+                      climateDraft.acclimation_end_pct ?? 90,
+                      Math.round(
+                        (climateDraft.acclimation_start_pct ?? 50) +
+                          ((climateDraft.acclimation_end_pct ?? 90) -
+                            (climateDraft.acclimation_start_pct ?? 50)) *
+                            Math.min(
+                              1,
+                              Math.max(0, room.grow_day - 1) /
+                                Math.max(1, (climateDraft.acclimation_days ?? 21) - 1),
+                            ),
+                      ),
+                    )}
+                    %).
+                  </p>
+                </div>
+                <Switch
+                  checked={Boolean(climateDraft.acclimation_enabled)}
+                  onCheckedChange={async (v) => {
+                    const next = { ...climateDraft, acclimation_enabled: v };
+                    setClimateDraft(next);
+                    await api.patchRoomClimate(room.id, { climate: next });
+                    onNotify(`Light acclimation ramp ${v ? "enabled" : "disabled"}`);
+                    onRefresh();
+                  }}
                 />
               </div>
             </CardContent>

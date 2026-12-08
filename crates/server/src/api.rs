@@ -18,8 +18,8 @@ use crop_steering_ha::recipes_seed::{build_stage_hourly_profile, ensure_default_
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
     AiPowers, AlertRule, AppSettings, ChangeLogEntry, ClimateControlConfig, GrowPlan,
-    GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, Room, RoomBundle, RoomEnvironment,
-    SpotCheckRecord, StrainRecipe, Zone, ZoneLiveState,
+    GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, ManifoldConfig, ManifoldState, Room,
+    RoomBundle, RoomEnvironment, RoomType, SpotCheckRecord, StrainRecipe, Zone, ZoneLiveState,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,16 @@ pub fn router(state: AppState) -> Router {
             "/api/rooms/{room_id}/dosing/{pump_id}/calibrate",
             post(calibrate_pump),
         )
+        .route("/api/rooms/{room_id}/dosing/prime", post(set_pump_prime))
+        .route(
+            "/api/rooms/{room_id}/manifold/sequence",
+            post(run_manifold_sequence),
+        )
+        .route(
+            "/api/rooms/{room_id}/manifold/solenoid",
+            post(toggle_solenoid),
+        )
+        .route("/api/rooms/{room_id}/manifold/leak", post(set_sump_leak))
         .route("/api/shots", get(list_shots))
         .route("/api/runs", get(list_runs).post(save_run))
         .route("/api/runs/{run_id}/golden", post(set_golden_run))
@@ -216,6 +226,7 @@ async fn create_room(
     let room = Room {
         id: room_id.clone(),
         name: body.name.trim().to_string(),
+        room_type: RoomType::Flower,
         active: true,
         watering_enabled: false, // Safety-first: new rooms always start with Watering OFF!
         hardware_fault_latch: None,
@@ -247,6 +258,8 @@ async fn create_room(
         ai_powers: AiPowers::default(),
         ai_paused_until: None,
         climate: ClimateControlConfig::default(),
+        manifold: ManifoldConfig::default(),
+        manifold_state: ManifoldState::default(),
         hardware: HardwareMapping::default(),
         env: RoomEnvironment::default(),
         last_heartbeat: now,
@@ -267,6 +280,7 @@ async fn create_room(
             drippers_per_plant: 2,
             dripper_flow_lph: 1.2,
             valve_entity: None,
+            flush_valve_entity: None,
             probes: vec![],
             params: body.substrate.default_params(),
             live: ZoneLiveState::default(),
@@ -307,6 +321,7 @@ async fn add_zone(
         drippers_per_plant: 2,
         dripper_flow_lph: 1.2,
         valve_entity: body.valve_entity,
+        flush_valve_entity: None,
         probes: vec![],
         params: room.substrate.default_params(),
         live: ZoneLiveState::default(),
@@ -348,6 +363,7 @@ async fn get_room_bundle(
 #[derive(Debug, Deserialize)]
 struct PatchRoomBody {
     name: Option<String>,
+    room_type: Option<RoomType>,
     active: Option<bool>,
     watering_enabled: Option<bool>,
     substrate: Option<SubstrateProfile>,
@@ -358,12 +374,15 @@ struct PatchRoomBody {
     lights_off_hour: Option<f64>,
     tz_offset_minutes: Option<i32>,
     max_shot_duration_s: Option<f64>,
+    pump_prime_s: Option<f64>,
+    main_line_lead_s: Option<f64>,
     feed_ph_min: Option<f64>,
     feed_ph_max: Option<f64>,
     feed_ec_min: Option<f64>,
     feed_ec_max: Option<f64>,
     tank_min_pct: Option<f64>,
     notify_targets: Option<Vec<String>>,
+    manifold: Option<ManifoldConfig>,
     hardware: Option<HardwareMapping>,
 }
 
@@ -378,6 +397,9 @@ async fn patch_room(
     let before = serde_json::to_string(&room).unwrap_or_default();
     if let Some(v) = body.name {
         room.name = v;
+    }
+    if let Some(v) = body.room_type {
+        room.room_type = v;
     }
     if let Some(v) = body.active {
         room.active = v;
@@ -409,6 +431,12 @@ async fn patch_room(
     if let Some(v) = body.max_shot_duration_s {
         room.max_shot_duration_s = v.clamp(5.0, 3600.0);
     }
+    if let Some(v) = body.pump_prime_s {
+        room.pump_prime_s = v.clamp(0.0, 30.0);
+    }
+    if let Some(v) = body.main_line_lead_s {
+        room.main_line_lead_s = v.clamp(0.0, 30.0);
+    }
     if let Some(v) = body.feed_ph_min {
         room.feed_ph_min = v;
     }
@@ -426,6 +454,9 @@ async fn patch_room(
     }
     if let Some(v) = body.notify_targets {
         room.notify_targets = v;
+    }
+    if let Some(m) = body.manifold {
+        room.manifold = m;
     }
     if let Some(hw) = body.hardware {
         room.hardware = hw;
@@ -739,6 +770,7 @@ struct ZoneControlsBody {
     drippers_per_plant: Option<u32>,
     dripper_flow_lph: Option<f64>,
     valve_entity: Option<String>,
+    flush_valve_entity: Option<String>,
 }
 
 async fn patch_zone_controls(
@@ -780,6 +812,9 @@ async fn patch_zone_controls(
     }
     if let Some(v) = body.valve_entity {
         zone.valve_entity = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = body.flush_valve_entity {
+        zone.flush_valve_entity = if v.trim().is_empty() { None } else { Some(v) };
     }
     st.controller.store.upsert_zone(&zone).map_err(internal)?;
     Ok(Json(json!({ "zone": zone })))
@@ -923,6 +958,8 @@ async fn apply_plan_stage(
 #[derive(Debug, Deserialize)]
 struct DoseBody {
     dose_ml: f64,
+    #[serde(default)]
+    bench_calibration: bool,
 }
 
 async fn run_dose(
@@ -932,10 +969,94 @@ async fn run_dose(
 ) -> ApiResult<Value> {
     let room = st
         .controller
-        .run_dose(&room_id, &pump_id, body.dose_ml)
+        .run_dose(&room_id, &pump_id, body.dose_ml, body.bench_calibration)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "room": room, "dosed_ml": body.dose_ml })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifoldSequenceBody {
+    action: String,
+    zone_id: Option<u32>,
+    duration_s: Option<u32>,
+    #[serde(default)]
+    skip_fill: bool,
+}
+
+async fn run_manifold_sequence(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<ManifoldSequenceBody>,
+) -> ApiResult<Value> {
+    let room = st
+        .controller
+        .run_manifold_sequence(
+            &room_id,
+            &body.action,
+            body.zone_id,
+            body.duration_s,
+            body.skip_fill,
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "room": room, "action": body.action })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SolenoidToggleBody {
+    solenoid: String,
+    on: bool,
+    zone_id: Option<u32>,
+}
+
+async fn toggle_solenoid(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<SolenoidToggleBody>,
+) -> ApiResult<Value> {
+    let room = st
+        .controller
+        .toggle_solenoid(&room_id, &body.solenoid, body.on, body.zone_id)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "room": room })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PumpPrimeBody {
+    pump_id: Option<String>,
+    active: bool,
+}
+
+async fn set_pump_prime(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<PumpPrimeBody>,
+) -> ApiResult<Value> {
+    st.controller
+        .set_pump_prime(&room_id, body.pump_id.as_deref(), body.active)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SumpLeakBody {
+    leaking: bool,
+}
+
+async fn set_sump_leak(
+    State(st): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(body): Json<SumpLeakBody>,
+) -> ApiResult<Value> {
+    let room = st
+        .controller
+        .set_sump_leak(&room_id, body.leaking)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "room": room })))
 }
 
 #[derive(Debug, Deserialize)]

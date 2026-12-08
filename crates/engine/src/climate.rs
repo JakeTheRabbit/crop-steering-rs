@@ -36,6 +36,55 @@ pub fn compute_dli_from_ppfd(ppfd_umol: f64, photoperiod_hours: f64) -> f64 {
     (dli * 10.0).round() / 10.0
 }
 
+/// Mold Risk Index (0–100%) based on relative humidity, dew-point proximity, and temperature.
+/// Matches practical cannabis flower & dry-vault condensation/botrytis thresholds.
+pub fn compute_mold_risk_index(temp_c: f64, rh_pct: f64) -> f64 {
+    let rh = rh_pct.clamp(10.0, 100.0);
+    let dp = compute_dew_point(temp_c, rh);
+    let dp_margin = (temp_c - dp).max(0.0);
+    // Below 55% RH mold risk is near zero; ramps sharply above 62% and near dew point
+    let rh_component = if rh <= 55.0 {
+        (rh / 55.0) * 10.0
+    } else if rh <= 65.0 {
+        10.0 + ((rh - 55.0) / 10.0) * 28.0
+    } else if rh <= 75.0 {
+        38.0 + ((rh - 65.0) / 10.0) * 36.0
+    } else {
+        74.0 + ((rh - 75.0) / 25.0) * 26.0
+    };
+    let margin_boost = if dp_margin < 4.0 {
+        (4.0 - dp_margin) * 6.5
+    } else {
+        0.0
+    };
+    ((rh_component + margin_boost).clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
+
+/// Linear multi-day light acclimation dimmer cap (e.g. 50% -> 90% over 21 days).
+pub fn compute_light_acclimation_pct(
+    grow_day: u32,
+    start_pct: f64,
+    end_pct: f64,
+    ramp_days: u32,
+) -> u8 {
+    let s = start_pct.clamp(10.0, 100.0);
+    let e = end_pct.clamp(s, 100.0);
+    if ramp_days <= 1 {
+        return e.round() as u8;
+    }
+    let progress = ((grow_day.saturating_sub(1)) as f64 / (ramp_days - 1) as f64).clamp(0.0, 1.0);
+    (s + (e - s) * progress).round().clamp(10.0, 100.0) as u8
+}
+
+/// Ultrasonic tank distance (mm) -> % full (e.g. 50mm = 100% full, 800mm = 0% empty).
+pub fn compute_ultrasonic_tank_pct(distance_mm: f64, full_mm: f64, empty_mm: f64) -> f64 {
+    if empty_mm <= full_mm {
+        return 0.0;
+    }
+    let pct = ((empty_mm - distance_mm) / (empty_mm - full_mm) * 100.0).clamp(0.0, 100.0);
+    (pct * 10.0).round() / 10.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClimateTargets {
     pub lights_on: bool,
@@ -78,7 +127,33 @@ pub struct ClimatePidConfig {
     pub exhaust_max_pct: f64,
     pub intake_ratio: f64,
     pub night_vent_enabled: bool,
+    #[serde(default)]
+    pub low_co2_dim_enabled: bool,
+    #[serde(default = "default_low_co2_ppm")]
+    pub low_co2_threshold_ppm: f64,
+    #[serde(default = "default_low_co2_dim")]
+    pub low_co2_dim_pct: u8,
+    #[serde(default = "default_co2_max_run")]
+    pub co2_max_run_min: f64,
+    #[serde(default)]
+    pub acclimation_enabled: bool,
+    #[serde(default = "default_accl_start")]
+    pub acclimation_start_pct: f64,
+    #[serde(default = "default_accl_end")]
+    pub acclimation_end_pct: f64,
+    #[serde(default = "default_accl_days")]
+    pub acclimation_days: u32,
+    #[serde(default = "default_grow_day")]
+    pub grow_day: u32,
 }
+
+fn default_low_co2_ppm() -> f64 { 600.0 }
+fn default_low_co2_dim() -> u8 { 65 }
+fn default_co2_max_run() -> f64 { 5.0 }
+fn default_accl_start() -> f64 { 50.0 }
+fn default_accl_end() -> f64 { 90.0 }
+fn default_accl_days() -> u32 { 21 }
+fn default_grow_day() -> u32 { 1 }
 
 impl Default for ClimatePidConfig {
     fn default() -> Self {
@@ -98,6 +173,15 @@ impl Default for ClimatePidConfig {
             exhaust_max_pct: 100.0,
             intake_ratio: 0.85,
             night_vent_enabled: true,
+            low_co2_dim_enabled: true,
+            low_co2_threshold_ppm: 600.0,
+            low_co2_dim_pct: 65,
+            co2_max_run_min: 5.0,
+            acclimation_enabled: false,
+            acclimation_start_pct: 50.0,
+            acclimation_end_pct: 90.0,
+            acclimation_days: 21,
+            grow_day: 1,
         }
     }
 }
@@ -114,6 +198,8 @@ pub struct ClimateDecision {
     pub dehu_target_rh: f64,
     pub humidifier_on: bool,
     pub co2_valve_on: bool,
+    pub ceiling_vent_on: bool,
+    pub low_co2_dimmed: bool,
     pub exhaust_fan_pct: u8,
     pub intake_fan_pct: u8,
     pub circ_fan_pct: u8,
@@ -190,16 +276,19 @@ pub fn evaluate_climate_control(
         cfg.exhaust_min_pct
     };
 
+    let mut ceiling_vent_on = false;
     if co2 >= cfg.max_co2_safety_ppm {
         exhaust_pct = cfg.exhaust_max_pct;
+        ceiling_vent_on = true;
         reasons.push(format!(
-            "Emergency CO2 purge: {:.0} ppm >= {:.0} ppm safety ceiling -> Exhaust {:.0}%",
+            "Emergency CO2 purge: {:.0} ppm >= {:.0} ppm safety ceiling -> Ceiling Vent OPEN + Exhaust {:.0}%",
             co2, cfg.max_co2_safety_ppm, exhaust_pct
         ));
     } else if temp >= cfg.high_temp_dim_c {
         exhaust_pct = cfg.exhaust_max_pct;
+        ceiling_vent_on = true;
         reasons.push(format!(
-            "High-temp vent purge: {:.1}°C >= {:.1}°C -> Exhaust {:.0}%",
+            "High-temp vent purge: {:.1}°C >= {:.1}°C -> Ceiling Vent OPEN + Exhaust {:.0}%",
             temp, cfg.high_temp_dim_c, exhaust_pct
         ));
     } else if rh > targets.rh_pct + 9.0 {
@@ -235,7 +324,7 @@ pub fn evaluate_climate_control(
         false
     };
 
-    // 5. Canopy Lighting & Thermal Dimming Safety
+    // 5. Canopy Lighting, Light Acclimation Ramp, Low-CO2 Auto-Dim & Thermal Safety
     let mut lights_on = targets.lights_on && targets.ppfd > 10.0;
     let mut dimmer = if lights_on && cfg.max_fixture_ppfd > 0.0 {
         ((targets.ppfd / cfg.max_fixture_ppfd) * 100.0)
@@ -244,6 +333,33 @@ pub fn evaluate_climate_control(
     } else {
         0
     };
+    if lights_on && cfg.acclimation_enabled {
+        let cap = compute_light_acclimation_pct(
+            cfg.grow_day,
+            cfg.acclimation_start_pct,
+            cfg.acclimation_end_pct,
+            cfg.acclimation_days,
+        );
+        if dimmer > cap {
+            dimmer = cap;
+            reasons.push(format!(
+                "Light acclimation ramp (Day {}/{}): capped to {}%",
+                cfg.grow_day, cfg.acclimation_days, cap
+            ));
+        }
+    }
+    let mut low_co2_dimmed = false;
+    if lights_on && cfg.low_co2_dim_enabled && targets.co2_ppm >= 800.0 && co2 < cfg.low_co2_threshold_ppm {
+        let cap = cfg.low_co2_dim_pct.clamp(25, 95);
+        if dimmer > cap {
+            dimmer = cap;
+            low_co2_dimmed = true;
+            reasons.push(format!(
+                "Low-CO2 auto-dim: {:.0} ppm < {:.0} ppm -> Lights dimmed to {}%",
+                co2, cfg.low_co2_threshold_ppm, dimmer
+            ));
+        }
+    }
     if lights_on && temp >= cfg.high_temp_cutoff_c {
         lights_on = false;
         dimmer = 0;
@@ -284,6 +400,8 @@ pub fn evaluate_climate_control(
         dehu_target_rh: targets.rh_pct.clamp(30.0, 80.0),
         humidifier_on,
         co2_valve_on,
+        ceiling_vent_on,
+        low_co2_dimmed,
         exhaust_fan_pct: exhaust_u8,
         intake_fan_pct: intake_u8,
         circ_fan_pct: circ_pct,
@@ -358,7 +476,38 @@ mod tests {
             &cfg,
         );
         assert_eq!(d2.exhaust_fan_pct, 100);
+        assert!(d2.ceiling_vent_on);
         assert!(!d2.co2_valve_on);
         assert!(d2.light_dimmer_pct <= 60);
+
+        // Mold risk, ultrasonic tank calibration, and 21-day acclimation ramp
+        assert!(compute_mold_risk_index(18.5, 58.0) < 25.0);
+        assert!(compute_mold_risk_index(24.0, 78.0) > 75.0);
+        assert_eq!(compute_ultrasonic_tank_pct(50.0, 50.0, 800.0), 100.0);
+        assert_eq!(compute_ultrasonic_tank_pct(800.0, 50.0, 800.0), 0.0);
+        assert_eq!(compute_ultrasonic_tank_pct(425.0, 50.0, 800.0), 50.0);
+        assert_eq!(compute_light_acclimation_pct(1, 50.0, 90.0, 21), 50);
+        assert_eq!(compute_light_acclimation_pct(11, 50.0, 90.0, 21), 70);
+        assert_eq!(compute_light_acclimation_pct(21, 50.0, 90.0, 21), 90);
+
+        // Low-CO2 auto-dimming when CO2 drops below 600 ppm under lights
+        let d3 = evaluate_climate_control(
+            &ClimateSnapshot {
+                air_temp_c: Some(26.5),
+                leaf_temp_c: Some(25.0),
+                humidity_pct: Some(58.0),
+                co2_ppm: Some(450.0),
+                ppfd_umol: Some(1000.0),
+                air_velocity_ms: Some(0.55),
+                lights_on: true,
+                prev_integral: 0.0,
+                prev_error: 0.0,
+                dt_minutes: 1.0,
+            },
+            &targets,
+            &cfg,
+        );
+        assert!(d3.low_co2_dimmed);
+        assert_eq!(d3.light_dimmer_pct, 65);
     }
 }

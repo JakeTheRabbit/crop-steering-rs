@@ -198,6 +198,7 @@ function buildInitialState(): DemoState {
   const flowerRoom: Room = {
     id: "flower-1",
     name: "Flower Room 1",
+    room_type: "flower",
     active: true,
     watering_enabled: true,
     hardware_fault_latch: null,
@@ -256,28 +257,102 @@ function buildInitialState(): DemoState {
       exhaust_max_pct: 100,
       intake_ratio: 0.85,
       night_vent_enabled: true,
+      low_co2_dim_enabled: true,
+      low_co2_threshold_ppm: 600,
+      low_co2_dim_pct: 65,
+      co2_max_run_min: 5,
+      acclimation_enabled: false,
+      acclimation_start_pct: 50,
+      acclimation_end_pct: 90,
+      acclimation_days: 21,
       last_decision_reasons: [
         "Following Permanent Marker · Day 34 hourly targets",
         "AC cooling gently (PID +28%, trim setpoint 26.8°C)",
         "CO2 injecting to 1400 ppm (exhaust low at 12%)",
       ],
     },
+    manifold: {
+      mix_min_watts: 100,
+      recirc_premix_s: 120,
+      stabilize_between_pumps_s: 90,
+      recirc_postmix_s: 300,
+      flush_duration_s: 15,
+      fill_timeout_min: 15,
+      manifold_max_run_min: 30,
+      auto_refill_enabled: false,
+      auto_ph_correct_enabled: true,
+      ph_target_low: 5.8,
+      ph_target_high: 6.2,
+      ec_min_for_ph_correct: 2.5,
+      double_dose_max_ec: 2.0,
+      max_ph_attempts: 5,
+      batch_recipe_stage: "Flower",
+      ultrasonic_full_mm: 50,
+      ultrasonic_empty_mm: 800,
+    },
+    manifold_state: {
+      pump_power_on: false,
+      pump_master_on: false,
+      pump_watts: 0,
+      recirc_valve_on: false,
+      manifold_intake_on: false,
+      main_line_on: false,
+      fill_valve_on: false,
+      waste_valve_on: false,
+      flush_valve_on: false,
+      tank_full_sensor: false,
+      leak_detected: false,
+      zone_valves_on: [],
+      zone_flush_valves_on: [],
+      tank_last_filled: isoAgo(19 * 60),
+      active_sequence: null,
+      sequence_log: [
+        {
+          id: "seq-seed-1",
+          at: isoAgo(19 * 60),
+          action: "Batch Refill · Flower",
+          outcome: "ok",
+          steps: [
+            "Isolated mainline + 4 table solenoids OFF",
+            "RO Fill Valve ON → Tank Full sensor confirmed (11m 20s) → Fill Valve OFF",
+            "Recirc (Relay 1-1) + Manifold Intake (Relay 2-4) ON (readback confirmed)",
+            "Pump Power + Master ON → 286 W confirmed (>100 W min)",
+            "Dosed Balance (180 mL) → Core (480 mL) → Bloom (800 mL) → Cleanse (100 mL)",
+            "Post-mix 5 min → pH 5.88 / EC 2.65 mS/cm verified",
+            "Pump OFF → Recirc & Manifold Intake OFF",
+          ],
+        },
+      ],
+    },
     hardware: {
-      pump_entity: "switch.f1_irrigation_pump",
-      main_line_entity: "switch.f1_mainline_valve",
+      pump_entity: "switch.f1_irrigation_pump_master_switch",
+      pump_power_switch_entity: "switch.pump_power_switch",
+      pump_power_sensor_entity: "sensor.pump_power_switch_power",
+      main_line_entity: "switch.espoe_irrigation_relay_1_2",
+      recirc_valve_entity: "switch.espoe_irrigation_relay_1_1",
+      manifold_intake_entity: "switch.espoe_irrigation_relay_2_4",
+      fill_valve_entity: "switch.espoe_irrigation_relay_1_4",
+      full_sensor_entity: "sensor.tank_sensor_tank_status",
+      flush_valve_entity: "switch.espoe_irrigation_relay_2_2",
       waste_valve_entity: "switch.f1_waste_valve",
       feed_ec_entity: "sensor.f1_feed_ec",
       feed_ph_entity: "sensor.f1_feed_ph",
+      feed_water_temp_entity: "sensor.aquapro_water_temp",
       tank_level_entity: "sensor.f1_tank_level",
+      ultrasonic_tank_entity: "sensor.200l_ultransonic",
       flow_meter_entity: "sensor.f1_flow_meter",
+      leak_sensor_entity: "binary_sensor.f1_sump_pump_leak_water_leak",
       lights_entity: "light.f1_canopy",
       air_temp_entity: "sensor.f1_air_temp",
       humidity_entity: "sensor.f1_humidity",
       external_hold_entities: [],
       watchdog_helper_entity: "input_text.f1_active_shot",
+      keep_on_entities: ["switch.f1_exhuast_backup_sonoff"],
+      zigbee_bridge_entity: "binary_sensor.zigbee2mqtt_running",
       leaf_temp_entity: "sensor.f1_leaf_temp",
       root_temp_entity: "sensor.f1_root_temp",
       co2_entity: "sensor.f1_co2",
+      co2_secondary_entity: "sensor.f1_scd410_back_left_co2",
       ppfd_entity: "sensor.f1_ppfd",
       dli_entity: "sensor.f1_dli",
       air_velocity_entity: "sensor.f1_air_velocity",
@@ -288,6 +363,7 @@ function buildInitialState(): DemoState {
       heater_entity: null,
       dehumidifier_1_entity: "humidifier.f1_dehu_primary",
       dehumidifier_2_entity: "switch.f1_dehu_secondary",
+      ceiling_vent_entity: "switch.f1_ceiling_vents_control",
       humidifier_entity: "switch.f1_humidifier",
       co2_valve_entity: "switch.f1_co2_solenoid",
       exhaust_fan_entity: "fan.f1_exhaust_vent",
@@ -645,10 +721,12 @@ function buildInitialState(): DemoState {
           updated_at: isoAgo(120),
         },
         dosing_pumps: [
-          { id: "dose-f1-a", room_id: "flower-1", name: "Pump 1 · Core", product: "Athena Pro Core", volume_entity: "number.dose_f1_a_ml", start_entity: "button.dose_f1_a_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 14.5, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-b", room_id: "flower-1", name: "Pump 2 · Bloom", product: "Athena Pro Bloom", volume_entity: "number.dose_f1_b_ml", start_entity: "button.dose_f1_b_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 11.2, stock_capacity_l: 20, target_ml_per_100l: 200, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-bal", room_id: "flower-1", name: "Pump 3 · Balance", product: "Athena Balance (pH Up)", volume_entity: "number.dose_f1_bal_ml", start_entity: "button.dose_f1_bal_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 17.8, stock_capacity_l: 20, target_ml_per_100l: 45, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-cln", room_id: "flower-1", name: "Pump 4 · Cleanse", product: "Athena Cleanse", volume_entity: "number.dose_f1_cln_ml", start_entity: "button.dose_f1_cln_start", calibrated_ml_per_s: 2.5, stock_remaining_l: 16.0, stock_capacity_l: 20, target_ml_per_100l: 25, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-bal", room_id: "flower-1", name: "Pump 7 · Balance", product: "Athena Balance (pH Up)", volume_entity: "number.dose_f1_bal_ml", start_entity: "button.dose_f1_bal_start", power_entity: "switch.dose_f1_bal_power", prime_active: false, recipe_role: "balance", batch_ml: 180, calibrated_ml_per_s: 2.5, stock_remaining_l: 17.8, stock_capacity_l: 20, target_ml_per_100l: 45, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-core", room_id: "flower-1", name: "Pump 3 · Core", product: "Athena Pro Core", volume_entity: "number.dose_f1_core_ml", start_entity: "button.dose_f1_core_start", power_entity: "switch.dose_f1_core_power", prime_active: false, recipe_role: "core", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 14.5, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-bloom", room_id: "flower-1", name: "Pump 2 · Bloom", product: "Athena Pro Bloom", volume_entity: "number.dose_f1_bloom_ml", start_entity: "button.dose_f1_bloom_start", power_entity: "switch.dose_f1_bloom_power", prime_active: false, recipe_role: "bloom", batch_ml: 800, calibrated_ml_per_s: 2.5, stock_remaining_l: 11.2, stock_capacity_l: 20, target_ml_per_100l: 200, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-fade", room_id: "flower-1", name: "Pump 4 · Fade", product: "Athena Fade (Ripen)", volume_entity: "number.dose_f1_fade_ml", start_entity: "button.dose_f1_fade_start", power_entity: "switch.dose_f1_fade_power", prime_active: false, recipe_role: "fade", batch_ml: 640, calibrated_ml_per_s: 2.5, stock_remaining_l: 18.6, stock_capacity_l: 20, target_ml_per_100l: 160, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-grow", room_id: "flower-1", name: "Pump 5 · Grow", product: "Athena Pro Grow", volume_entity: "number.dose_f1_grow_ml", start_entity: "button.dose_f1_grow_start", power_entity: "switch.dose_f1_grow_power", prime_active: false, recipe_role: "grow", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 15.2, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
+          { id: "dose-f1-cln", room_id: "flower-1", name: "Pump 6 · Cleanse", product: "Athena Cleanse", volume_entity: "number.dose_f1_cln_ml", start_entity: "button.dose_f1_cln_start", power_entity: "switch.dose_f1_cln_power", prime_active: false, recipe_role: "cleanse", batch_ml: 100, calibrated_ml_per_s: 2.5, stock_remaining_l: 16.0, stock_capacity_l: 20, target_ml_per_100l: 25, last_dose_at: isoAgo(300) },
         ],
       },
       {
@@ -657,6 +735,119 @@ function buildInitialState(): DemoState {
         timers: [
           { id: "timer-veg-clones", room_id: "veg-1", name: "Teen Bench · Lights-on 4x", kind: "simple", zones: [2], duration_s: 45, active: true, window: { kind: "lights_on" }, frequency_per_day: 4 },
         ],
+        plan: null,
+        dosing_pumps: [],
+      },
+      {
+        room: {
+          id: "dry-vault-1",
+          name: "Drying Vault",
+          room_type: "dry_cure",
+          active: true,
+          watering_enabled: false,
+          hardware_fault_latch: null,
+          dosing_hold: false,
+          substrate: "generic",
+          steering_mode: "generative",
+          grow_stage: "Dry & Cure",
+          grow_day: 6,
+          grow_total_days: 14,
+          lights_on_hour: 0,
+          lights_off_hour: 0,
+          max_shot_duration_s: 60,
+          pump_prime_s: 0,
+          main_line_lead_s: 0,
+          feed_ph_min: 5.5,
+          feed_ph_max: 6.5,
+          feed_ec_min: 0,
+          feed_ec_max: 0,
+          tank_min_pct: 0,
+          max_concurrent_zones: 0,
+          max_flow_lph: null,
+          climate: {
+            enabled: true,
+            follow_recipe_id: null,
+            target_temp_c: 17.5,
+            target_rh_pct: 59.0,
+            target_vpd_kpa: 0.82,
+            target_co2_ppm: 450,
+            target_ppfd: 0,
+            target_air_velocity_ms: 0.25,
+            leaf_temp_offset_c: -0.3,
+            max_fixture_ppfd: 0,
+            ac_kp: 18,
+            ac_ki: 1.2,
+            ac_kd: 4,
+            temp_deadband_c: 0.4,
+            rh_deadband_pct: 2.0,
+            co2_deadband_ppm: 100,
+            min_ac_cycle_min: 5,
+            co2_exhaust_interlock: false,
+            max_co2_safety_ppm: 1800,
+            high_temp_dim_c: 30,
+            high_temp_cutoff_c: 34,
+            exhaust_min_pct: 10,
+            exhaust_max_pct: 100,
+            intake_ratio: 0.8,
+            night_vent_enabled: false,
+            dry_temp_min_c: 15.5,
+            dry_temp_max_c: 19.5,
+            dry_rh_min_pct: 55,
+            dry_rh_max_pct: 63,
+            last_decision_reasons: ["Holding 60/60 Dry & Cure target band (17.8°C / 59.4% RH)"],
+          },
+          hardware: {
+            pump_entity: null,
+            main_line_entity: null,
+            waste_valve_entity: null,
+            feed_ec_entity: null,
+            feed_ph_entity: null,
+            tank_level_entity: null,
+            flow_meter_entity: null,
+            lights_entity: null,
+            air_temp_entity: "sensor.drying_vault_scd41_enviii_atom_temperature_env_iii",
+            humidity_entity: "sensor.drying_vault_scd41_enviii_atom_humidity_env_iii",
+            external_hold_entities: [],
+            ac_climate_entity: "climate.dryingroom_vault_ac",
+            dehumidifier_1_entity: "humidifier.drying_vault_dehu",
+            circ_fan_entity: "fan.drying_vault_circ",
+          },
+          env: {
+            air_temp_c: 17.8,
+            humidity_pct: 59.4,
+            vpd_kpa: 0.83,
+            feed_ec: null,
+            feed_ph: null,
+            tank_level_pct: null,
+            tank_litres: null,
+            tank_capacity_l: 0,
+            lights_on: false,
+            leaf_temp_c: 17.5,
+            root_temp_c: null,
+            leaf_vpd_kpa: 0.79,
+            dew_point_c: 9.7,
+            co2_ppm: 465,
+            ppfd_umol: 0,
+            dli_mol: 0,
+            air_velocity_ms: 0.24,
+            ac_mode: "cool",
+            ac_setpoint_c: 17.5,
+            ac_pid_output_pct: 18,
+            dehu_1_on: true,
+            dehu_2_on: false,
+            humidifier_on: false,
+            co2_injecting: false,
+            exhaust_fan_pct: 10,
+            intake_fan_pct: 8,
+            circ_fan_pct: 35,
+            light_dimmer_pct: 0,
+            mold_risk_pct: 22.3,
+            zigbee_bridge_online: true,
+          },
+          last_heartbeat: isoAgo(0),
+        },
+        zones: [],
+        timers: [],
         plan: null,
         dosing_pumps: [],
       },
@@ -1814,18 +2005,250 @@ export const demoApi = {
     return { room: structuredClone(b.room), zones_updated: b.zones.length };
   },
 
-  async runDose(roomId: string, pumpId: string, dose_ml: number): Promise<{ room: Room; dosed_ml: number }> {
+  async runDose(
+    roomId: string,
+    pumpId: string,
+    dose_ml: number,
+    bench_calibration = false,
+  ): Promise<{ room: Room; dosed_ml: number }> {
     const b = findBundle(roomId);
     const p = b.dosing_pumps.find((x) => x.id === pumpId);
     if (!p) throw new Error("Pump not found");
+    const st = (b.room.manifold_state ??= {
+      pump_power_on: false,
+      pump_master_on: false,
+      pump_watts: 0,
+      recirc_valve_on: false,
+      manifold_intake_on: false,
+      main_line_on: false,
+      fill_valve_on: false,
+      waste_valve_on: false,
+      flush_valve_on: false,
+      tank_full_sensor: false,
+      leak_detected: false,
+      zone_valves_on: [],
+      zone_flush_valves_on: [],
+      tank_last_filled: null,
+      active_sequence: null,
+      sequence_log: [],
+    });
+    if (st.leak_detected) throw new Error("Blocked: active sump water leak detected");
     p.stock_remaining_l = Math.max(0, Number((p.stock_remaining_l - dose_ml / 1000).toFixed(2)));
     p.last_dose_at = new Date().toISOString();
-    if (p.product.toLowerCase().includes("balance") && b.room.env.feed_ph) {
-      b.room.env.feed_ph = Number(Math.min(6.4, b.room.env.feed_ph + 0.08).toFixed(2));
-    } else if (b.room.env.feed_ec) {
-      b.room.env.feed_ec = Number(Math.min(3.8, b.room.env.feed_ec + (dose_ml / 1000) * 0.3).toFixed(2));
+    if (!bench_calibration) {
+      if ((p.recipe_role === "balance" || p.product.toLowerCase().includes("balance")) && b.room.env.feed_ph) {
+        b.room.env.feed_ph = Number(Math.min(6.4, b.room.env.feed_ph + 0.08).toFixed(2));
+      } else if (b.room.env.feed_ec) {
+        b.room.env.feed_ec = Number(Math.min(3.8, b.room.env.feed_ec + (dose_ml / 1000) * 0.35).toFixed(2));
+      }
     }
+    st.sequence_log.unshift({
+      id: `seq-${Date.now()}`,
+      at: new Date().toISOString(),
+      action: `${bench_calibration ? "Bench Calibration" : "Sequenced Dose"} · ${p.name} (${dose_ml} mL)`,
+      outcome: "ok",
+      steps: bench_calibration
+        ? ["Bench Calibration mode: recirculation bypassed (tube disconnected)", `Dosed ${dose_ml} mL via ${p.name}`]
+        : [
+            `Isolated mainline & ${b.zones.length} table solenoids OFF`,
+            "Opened Recirculation + Manifold Intake solenoids (readback ON)",
+            "Started Pump Power + Master Relay (286 W confirmed >= 100 W min)",
+            `Pre-mix complete (${b.room.manifold?.recirc_premix_s ?? 120}s) → Dosed ${dose_ml} mL via ${p.name}`,
+            `Post-mix complete (${b.room.manifold?.recirc_postmix_s ?? 300}s) → Pump OFF → Recirc OFF`,
+          ],
+    });
+    st.sequence_log = st.sequence_log.slice(0, 20);
     return { room: structuredClone(b.room), dosed_ml: dose_ml };
+  },
+
+  async runManifoldSequence(
+    roomId: string,
+    body: { action: string; zone_id?: number; duration_s?: number; skip_fill?: boolean },
+  ): Promise<{ room: Room; action: string }> {
+    const b = findBundle(roomId);
+    const st = (b.room.manifold_state ??= {
+      pump_power_on: false,
+      pump_master_on: false,
+      pump_watts: 0,
+      recirc_valve_on: false,
+      manifold_intake_on: false,
+      main_line_on: false,
+      fill_valve_on: false,
+      waste_valve_on: false,
+      flush_valve_on: false,
+      tank_full_sensor: false,
+      leak_detected: false,
+      zone_valves_on: [],
+      zone_flush_valves_on: [],
+      tank_last_filled: null,
+      active_sequence: null,
+      sequence_log: [],
+    });
+    if (body.action === "all_off") {
+      b.room.watering_enabled = false;
+      b.room.dosing_hold = false;
+      Object.assign(st, {
+        pump_power_on: false,
+        pump_master_on: false,
+        pump_watts: 0,
+        recirc_valve_on: false,
+        manifold_intake_on: false,
+        main_line_on: false,
+        fill_valve_on: false,
+        waste_valve_on: false,
+        flush_valve_on: false,
+        zone_valves_on: [],
+        zone_flush_valves_on: [],
+        active_sequence: null,
+      });
+      b.zones.forEach((z) => (z.live.valve_open = false));
+      return { room: structuredClone(b.room), action: body.action };
+    }
+    if (st.leak_detected) throw new Error("Blocked: active sump water leak detected");
+    if (body.action === "batch_refill") {
+      const maxEc = b.room.manifold?.double_dose_max_ec ?? 2.0;
+      if (body.skip_fill && (b.room.env.feed_ec ?? 0) >= maxEc) {
+        throw new Error(`Double-dose guard: Tank EC is already ${(b.room.env.feed_ec ?? 0).toFixed(2)} mS/cm (>= ${maxEc} mS/cm).`);
+      }
+      const stage = b.room.manifold?.batch_recipe_stage ?? "Flower";
+      if (!body.skip_fill) {
+        b.room.env.tank_level_pct = 98;
+        b.room.env.tank_litres = Number((0.98 * b.room.env.tank_capacity_l).toFixed(1));
+        st.tank_full_sensor = true;
+      }
+      b.room.env.feed_ec = stage === "Veg" ? 2.25 : stage === "Ripen" ? 2.05 : 2.85;
+      b.room.env.feed_ph = 5.9;
+      st.tank_last_filled = new Date().toISOString();
+      st.sequence_log.unshift({
+        id: `seq-${Date.now()}`,
+        at: new Date().toISOString(),
+        action: `${body.skip_fill ? "Full-Tank Dose" : "Batch Refill"} · ${stage}`,
+        outcome: "ok",
+        steps: [
+          "Isolated mainline & all table solenoids OFF",
+          body.skip_fill ? "Skipped RO fill (tank full, EC verified)" : "RO Fill Valve ON → Tank Full confirmed → Fill OFF",
+          "Recirc + Manifold Intake ON → Pump Power ON (286 W confirmed)",
+          `Ordered ${stage} recipe dosed → Post-mix 5 min → pH 5.90 / EC ${b.room.env.feed_ec} mS verified`,
+          "Pump OFF → Recirc & Manifold Intake OFF",
+        ],
+      });
+    } else {
+      const secs = body.duration_s ?? 15;
+      const zName = b.zones.find((z) => z.id === body.zone_id)?.name;
+      st.sequence_log.unshift({
+        id: `seq-${Date.now()}`,
+        at: new Date().toISOString(),
+        action: body.action === "flush_table" ? `Flush ${zName ?? "Table"} (${secs}s)` : `${body.action} (${secs}s)`,
+        outcome: "ok",
+        steps: [
+          "Isolated non-target solenoids OFF",
+          `Opened target path → Pump ON (286 W) → Held ${secs}s`,
+          "Reverse shutdown: Pump OFF → Solenoids OFF",
+        ],
+      });
+    }
+    st.sequence_log = st.sequence_log.slice(0, 20);
+    return { room: structuredClone(b.room), action: body.action };
+  },
+
+  async toggleSolenoid(
+    roomId: string,
+    body: { solenoid: string; on: boolean; zone_id?: number },
+  ): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    const st = (b.room.manifold_state ??= {
+      pump_power_on: false,
+      pump_master_on: false,
+      pump_watts: 0,
+      recirc_valve_on: false,
+      manifold_intake_on: false,
+      main_line_on: false,
+      fill_valve_on: false,
+      waste_valve_on: false,
+      flush_valve_on: false,
+      tank_full_sensor: false,
+      leak_detected: false,
+      zone_valves_on: [],
+      zone_flush_valves_on: [],
+      tank_last_filled: null,
+      active_sequence: null,
+      sequence_log: [],
+    });
+    const hasPath = (s: typeof st) =>
+      s.recirc_valve_on ||
+      s.waste_valve_on ||
+      s.flush_valve_on ||
+      (s.main_line_on && (s.zone_valves_on.length > 0 || s.zone_flush_valves_on.length > 0));
+    if (body.on && (body.solenoid === "pump_master" || body.solenoid === "pump_power") && !hasPath(st)) {
+      throw new Error("Dead-head protection: open Recirculation, Mainline + Table, Flush, or Waste BEFORE Pump Power!");
+    }
+    const apply = (s: typeof st) => {
+      if (body.solenoid === "pump_power") s.pump_power_on = body.on;
+      else if (body.solenoid === "pump_master") s.pump_master_on = body.on;
+      else if (body.solenoid === "recirc") s.recirc_valve_on = body.on;
+      else if (body.solenoid === "manifold_intake") s.manifold_intake_on = body.on;
+      else if (body.solenoid === "fill") s.fill_valve_on = body.on;
+      else if (body.solenoid === "main_line") s.main_line_on = body.on;
+      else if (body.solenoid === "flush") s.flush_valve_on = body.on;
+      else if (body.solenoid === "waste") s.waste_valve_on = body.on;
+      else if (body.solenoid === "zone_valve" && body.zone_id) {
+        s.zone_valves_on = body.on
+          ? Array.from(new Set([...s.zone_valves_on, body.zone_id]))
+          : s.zone_valves_on.filter((x) => x !== body.zone_id);
+      } else if (body.solenoid === "zone_flush" && body.zone_id) {
+        s.zone_flush_valves_on = body.on
+          ? Array.from(new Set([...s.zone_flush_valves_on, body.zone_id]))
+          : s.zone_flush_valves_on.filter((x) => x !== body.zone_id);
+      }
+    };
+    apply(st);
+    if (!body.on && !hasPath(st)) {
+      st.pump_master_on = false;
+      st.pump_power_on = false;
+    }
+    st.pump_watts = st.pump_master_on ? 284 : 0;
+    return { room: structuredClone(b.room) };
+  },
+
+  async setPumpPrime(
+    roomId: string,
+    body: { pump_id?: string; active: boolean },
+  ): Promise<{ ok: boolean }> {
+    const b = findBundle(roomId);
+    for (const p of b.dosing_pumps) {
+      if (!body.pump_id || p.id === body.pump_id) {
+        p.prime_active = body.active;
+      }
+    }
+    return { ok: true };
+  },
+
+  async setSumpLeak(roomId: string, leaking: boolean): Promise<{ room: Room }> {
+    const b = findBundle(roomId);
+    const st = (b.room.manifold_state ??= {
+      pump_power_on: false,
+      pump_master_on: false,
+      pump_watts: 0,
+      recirc_valve_on: false,
+      manifold_intake_on: false,
+      main_line_on: false,
+      fill_valve_on: false,
+      waste_valve_on: false,
+      flush_valve_on: false,
+      tank_full_sensor: false,
+      leak_detected: false,
+      zone_valves_on: [],
+      zone_flush_valves_on: [],
+      tank_last_filled: null,
+      active_sequence: null,
+      sequence_log: [],
+    });
+    st.leak_detected = leaking;
+    if (leaking) {
+      await this.runManifoldSequence(roomId, { action: "all_off" });
+      b.room.hardware_fault_latch = "Sump water leak detected — STOP ALL executed (CS-319)";
+    }
+    return { room: structuredClone(b.room) };
   },
 
   async listShots(roomId?: string, limit = 100): Promise<{ shots: ShotEvent[] }> {

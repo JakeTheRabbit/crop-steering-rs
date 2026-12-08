@@ -32,6 +32,14 @@ import {
 } from "@/components/ui/metric-inspector";
 import { Progress } from "@/components/ui/progress";
 import { Sheet } from "@/components/ui/sheet";
+import {
+  BandTrackVisual,
+  DryCureVaultCard,
+  MiniCurveVisual,
+  SlabFillVisual,
+  SteeringQuadrantMap,
+  type OverviewVizMode,
+} from "@/components/ZoneSteeringVisuals";
 import { api } from "@/lib/api";
 import type {
   AiAdvisoryReport,
@@ -85,11 +93,31 @@ export function OverviewPage({
   const [advisorReport, setAdvisorReport] =
     React.useState<AiAdvisoryReport | null>(null);
   const [advisorLoading, setAdvisorLoading] = React.useState(false);
+  const [vizMode, setVizMode] = React.useState<OverviewVizMode>(() => {
+    const saved = localStorage.getItem("cs-overview-viz-mode");
+    return saved === "curve" || saved === "map" ? saved : "slab";
+  });
 
-  const visibleBundles: RoomBundle[] =
+  function updateVizMode(next: OverviewVizMode) {
+    setVizMode(next);
+    try {
+      localStorage.setItem("cs-overview-viz-mode", next);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const visibleBundles: RoomBundle[] = (
     selectedRoomId === "all"
       ? overview.rooms
-      : overview.rooms.filter((b) => b.room.id === selectedRoomId);
+      : overview.rooms.filter((b) => b.room.id === selectedRoomId)
+  )
+    .slice()
+    .sort((a, b) => {
+      const aDry = a.room.room_type === "dry_cure" ? 1 : 0;
+      const bDry = b.room.room_type === "dry_cure" ? 1 : 0;
+      return aDry - bDry;
+    });
 
   async function saveQuickEdit() {
     if (!quickZone) return;
@@ -256,6 +284,17 @@ export function OverviewPage({
 
       {/* Rooms & Zone Cards */}
       {visibleBundles.map(({ room, zones }) => {
+        if (room.room_type === "dry_cure") {
+          return (
+            <section key={room.id}>
+              <DryCureVaultCard
+                room={room}
+                onOpenClimate={() => onNavigate?.("climate", room.id)}
+              />
+            </section>
+          );
+        }
+
         const dayPct = Math.min(
           100,
           Math.round((room.grow_day / Math.max(1, room.grow_total_days)) * 100),
@@ -318,12 +357,50 @@ export function OverviewPage({
                       {!room.watering_enabled && (
                         <Badge variant="destructive">Watering Off</Badge>
                       )}
+                      {room.manifold_state?.leak_detected && (
+                        <Badge variant="destructive">Sump Leak</Badge>
+                      )}
+                      {room.env.co2_tank_empty_warn && (
+                        <Badge variant="warning">CO₂ Tank Low</Badge>
+                      )}
+                      {room.env.low_co2_dimmed && (
+                        <Badge variant="warning">Low-CO₂ Dim</Badge>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 max-w-xs">
-                      <Progress value={dayPct} className="h-1.5" />
-                      <span className="text-xs text-muted-foreground tabular-nums">
-                        {dayPct}%
-                      </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex items-center gap-2 w-40 sm:w-52">
+                        <Progress value={dayPct} className="h-1.5" />
+                        <span className="text-xs text-muted-foreground tabular-nums">
+                          {dayPct}%
+                        </span>
+                      </div>
+                      {/* 3-Mode VWC & Pore EC Visual Switcher */}
+                      <div
+                        role="group"
+                        aria-label="Zone visual display mode"
+                        className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]"
+                      >
+                        {(
+                          [
+                            ["slab", "Slab Fill"],
+                            ["curve", "24h Curve"],
+                            ["map", "Steering Map"],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => updateVizMode(id)}
+                            className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                              vizMode === id
+                                ? "bg-background text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
 
@@ -400,6 +477,15 @@ export function OverviewPage({
               </CardContent>
             </Card>
 
+            {/* Room-level 2D Steering Map when 'map' mode is active */}
+            {vizMode === "map" && zones.length > 0 && (
+              <SteeringQuadrantMap
+                roomName={room.name}
+                zones={zones}
+                onSelectZone={(zid) => onSelectZone(room.id, zid)}
+              />
+            )}
+
             {/* Zone Cards Grid */}
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
               {zones.map((zone) => {
@@ -438,6 +524,11 @@ export function OverviewPage({
                             {zone.live.backed_up && (
                               <Badge variant="destructive">Drain CS-310</Badge>
                             )}
+                            {ecHigh && (
+                              <Badge variant="warning">
+                                <Flame className="h-3 w-3" /> High EC
+                              </Badge>
+                            )}
                             {zone.live.last_suggestion?.changed && (
                               <Badge
                                 variant="info"
@@ -470,41 +561,13 @@ export function OverviewPage({
                     </CardHeader>
 
                     <CardContent className="space-y-4">
-                      <div className="grid grid-cols-2 gap-3">
-                        <div className="rounded-lg bg-muted/60 p-3">
-                          <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                            VWC
-                          </span>
-                          <div className="mt-0.5 text-2xl font-semibold tracking-tight tabular-nums">
-                            {zone.live.vwc !== null
-                              ? `${zone.live.vwc.toFixed(1)}%`
-                              : "—"}
-                          </div>
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
-                            Band {zone.params.p2_threshold}–{zone.params.p1_target}%
-                          </span>
-                        </div>
-
-                        <div className="rounded-lg bg-muted/60 p-3">
-                          <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                            Pore EC
-                            {ecHigh && (
-                              <Flame className="h-3 w-3 text-amber-500" />
-                            )}
-                          </span>
-                          <div className="mt-0.5 text-2xl font-semibold tracking-tight tabular-nums">
-                            {zone.live.ec !== null
-                              ? `${zone.live.ec.toFixed(1)}`
-                              : "—"}
-                            <span className="text-xs font-normal text-muted-foreground ml-1">
-                              mS
-                            </span>
-                          </div>
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
-                            Target {zone.params.ec_target_p2.toFixed(1)} mS
-                          </span>
-                        </div>
-                      </div>
+                      {vizMode === "slab" ? (
+                        <SlabFillVisual zone={zone} />
+                      ) : vizMode === "curve" ? (
+                        <MiniCurveVisual zone={zone} />
+                      ) : (
+                        <BandTrackVisual zone={zone} />
+                      )}
 
                       <div className="space-y-1.5 text-xs">
                         <div className="flex items-center justify-between text-muted-foreground tabular-nums">

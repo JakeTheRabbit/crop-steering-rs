@@ -438,7 +438,8 @@ fn latch_fault(store: &Store, room: &mut Room, code: &str, msg: String) -> Resul
     Ok(())
 }
 
-/// Immediately switch off every zone valve, main line, and pump in a room and disable watering.
+/// Immediately switch off every pump power relay, zone/table valve, flush valve,
+/// main line, recirculation, manifold intake, fill, and waste solenoid in a room and disable watering.
 pub async fn stop_all_room(
     store: &Store,
     backend: &dyn HardwareBackend,
@@ -450,24 +451,76 @@ pub async fn stop_all_room(
     room.watering_enabled = false;
     room.dosing_hold = false;
 
+    // 1. Cut pump power first so no line stays pressurized
+    if let Some(pump) = room.hardware.pump_entity.as_deref() {
+        let _ = backend.set_switch_with_readback(pump, false).await;
+    }
+    if let Some(pwr) = room.hardware.pump_power_switch_entity.as_deref() {
+        let _ = backend.set_switch_with_readback(pwr, false).await;
+    }
+
+    // 2. Close every table solenoid and table flush solenoid
     let mut zones = store.list_zones(room_id)?;
     for z in &mut zones {
         if let Some(v) = z.valve_entity.as_deref() {
             let _ = backend.set_switch_with_readback(v, false).await;
         }
+        if let Some(fv) = z.flush_valve_entity.as_deref() {
+            let _ = backend.set_switch_with_readback(fv, false).await;
+        }
         z.live.valve_open = false;
         store.upsert_zone(z)?;
     }
-    if let Some(main_line) = room.hardware.main_line_entity.as_deref() {
-        let _ = backend.set_switch_with_readback(main_line, false).await;
+
+    // 3. Close mainline, flush, recirc, manifold intake, RO fill, and waste solenoids
+    for ent in [
+        room.hardware.main_line_entity.as_deref(),
+        room.hardware.flush_valve_entity.as_deref(),
+        room.hardware.recirc_valve_entity.as_deref(),
+        room.hardware.manifold_intake_entity.as_deref(),
+        room.hardware.fill_valve_entity.as_deref(),
+        room.hardware.waste_valve_entity.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = backend.set_switch_with_readback(ent, false).await;
     }
-    if let Some(pump) = room.hardware.pump_entity.as_deref() {
-        let _ = backend.set_switch_with_readback(pump, false).await;
+
+    // 4. Stop any active dosing pump primes & kill dosing pump power relays
+    if let Ok(mut pumps) = store.list_dosing_pumps(room_id) {
+        for p in &mut pumps {
+            if let Some(pe) = p.power_entity.as_deref() {
+                let _ = backend.set_switch_with_readback(pe, false).await;
+            }
+            if p.prime_active {
+                p.prime_active = false;
+                let _ = store.upsert_dosing_pump(p);
+            }
+        }
     }
+
+    // 5. Reset live manifold state flags
+    room.manifold_state.pump_power_on = false;
+    room.manifold_state.pump_master_on = false;
+    room.manifold_state.pump_watts = 0.0;
+    room.manifold_state.recirc_valve_on = false;
+    room.manifold_state.manifold_intake_on = false;
+    room.manifold_state.main_line_on = false;
+    room.manifold_state.fill_valve_on = false;
+    room.manifold_state.waste_valve_on = false;
+    room.manifold_state.flush_valve_on = false;
+    room.manifold_state.zone_valves_on.clear();
+    room.manifold_state.zone_flush_valves_on.clear();
+    room.manifold_state.active_sequence = None;
+
     if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
         let _ = backend.set_input_text(helper, "").await;
     }
     store.upsert_room(&room)?;
-    info!(room = %room_id, "STOP ALL executed: valves, mainline, and pump switched OFF");
+    info!(
+        room = %room_id,
+        "STOP ALL executed: pump power, master pump, all table/flush/mainline/recirc/fill/waste solenoids switched OFF"
+    );
     Ok(room)
 }

@@ -398,11 +398,64 @@ export const api = {
       { method: "POST", body: JSON.stringify({ stage_name }) },
     ),
 
-  runDose: (roomId: string, pumpId: string, dose_ml: number) =>
+  runDose: (
+    roomId: string,
+    pumpId: string,
+    dose_ml: number,
+    bench_calibration = false,
+  ) =>
     req<{ room: Room; dosed_ml: number }>(
       `/api/rooms/${roomId}/dosing/${pumpId}/dose`,
-      () => demoApi.runDose(roomId, pumpId, dose_ml),
-      { method: "POST", body: JSON.stringify({ dose_ml }) },
+      () => demoApi.runDose(roomId, pumpId, dose_ml, bench_calibration),
+      { method: "POST", body: JSON.stringify({ dose_ml, bench_calibration }) },
+    ),
+
+  runManifoldSequence: (
+    roomId: string,
+    body: {
+      action:
+        | "batch_refill"
+        | "recirculate"
+        | "flush_mainline"
+        | "flush_table"
+        | "drain_waste"
+        | "all_off";
+      zone_id?: number;
+      duration_s?: number;
+      skip_fill?: boolean;
+    },
+  ) =>
+    req<{ room: Room; action: string }>(
+      `/api/rooms/${roomId}/manifold/sequence`,
+      () => demoApi.runManifoldSequence(roomId, body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  toggleSolenoid: (
+    roomId: string,
+    body: { solenoid: string; on: boolean; zone_id?: number },
+  ) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/manifold/solenoid`,
+      () => demoApi.toggleSolenoid(roomId, body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  setPumpPrime: (
+    roomId: string,
+    body: { pump_id?: string; active: boolean },
+  ) =>
+    req<{ ok: boolean }>(
+      `/api/rooms/${roomId}/dosing/prime`,
+      () => demoApi.setPumpPrime(roomId, body),
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  setSumpLeak: (roomId: string, leaking: boolean) =>
+    req<{ room: Room }>(
+      `/api/rooms/${roomId}/manifold/leak`,
+      () => demoApi.setSumpLeak(roomId, leaking),
+      { method: "POST", body: JSON.stringify({ leaking }) },
     ),
 
   listShots: (roomId?: string, limit = 100) => {

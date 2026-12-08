@@ -180,6 +180,7 @@ export function App() {
 
   const activeBundle =
     overview?.rooms.find((r) => r.room.id === selectedRoomId) ??
+    overview?.rooms.find((r) => r.room.room_type !== "dry_cure") ??
     overview?.rooms[0] ??
     null;
 

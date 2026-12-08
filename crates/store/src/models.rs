@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum RoomType {
+    #[default]
+    Flower,
+    Veg,
+    Propagation,
+    DryCure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum IrrigationMode {
     #[default]
     Steering,
@@ -16,12 +26,32 @@ pub enum IrrigationMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HardwareMapping {
     pub pump_entity: Option<String>,
+    #[serde(default)]
+    pub pump_power_switch_entity: Option<String>,
+    #[serde(default)]
+    pub pump_power_sensor_entity: Option<String>,
     pub main_line_entity: Option<String>,
+    #[serde(default)]
+    pub recirc_valve_entity: Option<String>,
+    #[serde(default)]
+    pub manifold_intake_entity: Option<String>,
+    #[serde(default)]
+    pub fill_valve_entity: Option<String>,
+    #[serde(default)]
+    pub full_sensor_entity: Option<String>,
+    #[serde(default)]
+    pub flush_valve_entity: Option<String>,
     pub waste_valve_entity: Option<String>,
     pub feed_ec_entity: Option<String>,
     pub feed_ph_entity: Option<String>,
+    #[serde(default)]
+    pub feed_water_temp_entity: Option<String>,
     pub tank_level_entity: Option<String>,
+    #[serde(default)]
+    pub ultrasonic_tank_entity: Option<String>,
     pub flow_meter_entity: Option<String>,
+    #[serde(default)]
+    pub leak_sensor_entity: Option<String>,
     pub lights_entity: Option<String>,
     pub air_temp_entity: Option<String>,
     pub humidity_entity: Option<String>,
@@ -30,6 +60,12 @@ pub struct HardwareMapping {
     /// Optional HA input_text entity for the external dead-man watchdog blueprint (CS-617).
     #[serde(default)]
     pub watchdog_helper_entity: Option<String>,
+    /// Critical switches kept ON automatically (anti-tamper guard, e.g. backup exhaust).
+    #[serde(default)]
+    pub keep_on_entities: Vec<String>,
+    /// Optional Zigbee2MQTT bridge health binary_sensor.
+    #[serde(default)]
+    pub zigbee_bridge_entity: Option<String>,
     // ---- Extended Environmental Sensors (HA) ----
     #[serde(default)]
     pub leaf_temp_entity: Option<String>,
@@ -37,6 +73,8 @@ pub struct HardwareMapping {
     pub root_temp_entity: Option<String>,
     #[serde(default)]
     pub co2_entity: Option<String>,
+    #[serde(default)]
+    pub co2_secondary_entity: Option<String>,
     #[serde(default)]
     pub ppfd_entity: Option<String>,
     #[serde(default)]
@@ -62,6 +100,8 @@ pub struct HardwareMapping {
     pub humidifier_entity: Option<String>,
     #[serde(default)]
     pub co2_valve_entity: Option<String>,
+    #[serde(default)]
+    pub ceiling_vent_entity: Option<String>,
     #[serde(default)]
     pub exhaust_fan_entity: Option<String>,
     #[serde(default)]
@@ -123,6 +163,20 @@ pub struct RoomEnvironment {
     pub circ_fan_pct: u8,
     #[serde(default)]
     pub light_dimmer_pct: u8,
+    #[serde(default)]
+    pub feed_water_temp_c: Option<f64>,
+    #[serde(default)]
+    pub ultrasonic_mm: Option<f64>,
+    #[serde(default)]
+    pub mold_risk_pct: Option<f64>,
+    #[serde(default)]
+    pub ceiling_vent_on: bool,
+    #[serde(default)]
+    pub low_co2_dimmed: bool,
+    #[serde(default)]
+    pub co2_tank_empty_warn: bool,
+    #[serde(default)]
+    pub zigbee_bridge_online: Option<bool>,
 }
 
 impl Default for RoomEnvironment {
@@ -156,8 +210,107 @@ impl Default for RoomEnvironment {
             intake_fan_pct: 12,
             circ_fan_pct: 65,
             light_dimmer_pct: 85,
+            feed_water_temp_c: Some(20.4),
+            ultrasonic_mm: Some(245.0),
+            mold_risk_pct: Some(26.8),
+            ceiling_vent_on: false,
+            low_co2_dimmed: false,
+            co2_tank_empty_warn: false,
+            zigbee_bridge_online: Some(true),
         }
     }
+}
+
+/// Hydraulic manifold & batch-dosing sequence configuration per room.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifoldConfig {
+    /// Minimum pump wattage required within 20s to confirm pump is actually moving water (default 100W).
+    pub mix_min_watts: f64,
+    /// Pre-mix circulation seconds before firing any dosing pump (default 120s).
+    pub recirc_premix_s: u32,
+    /// Stabilize delay between sequential concentrate pumps in a batch (default 90s).
+    pub stabilize_between_pumps_s: u32,
+    /// Post-dose circulation mix seconds before shutting down pump (default 300s).
+    pub recirc_postmix_s: u32,
+    /// Default flush pulse seconds for mainline or table flush (default 15s).
+    pub flush_duration_s: u32,
+    /// Max RO tank fill minutes before timeout (default 15 min).
+    pub fill_timeout_min: u32,
+    /// Max circulation manifold runtime before auto-shutoff warning/kill (default 30 min).
+    pub manifold_max_run_min: u32,
+    /// Auto-trigger batch refill when tank hits empty sensor (default false for safety).
+    pub auto_refill_enabled: bool,
+    /// Run closed-loop Balance/pH-Up correction after batch mix (default true).
+    pub auto_ph_correct_enabled: bool,
+    pub ph_target_low: f64,
+    pub ph_target_high: f64,
+    /// Skip pH correction & alert stock-out if EC < threshold after dosing (default 2.5 mS/cm).
+    pub ec_min_for_ph_correct: f64,
+    /// Refuse Full-Tank Manual Dose if tank EC already >= threshold (prevents double-dosing; default 2.0).
+    pub double_dose_max_ec: f64,
+    pub max_ph_attempts: u32,
+    /// Active batch recipe stage: "Veg" | "Flower" | "Ripen"
+    pub batch_recipe_stage: String,
+    /// Ultrasonic sensor calibration: distance in mm when tank is 100% full vs 0% empty.
+    pub ultrasonic_full_mm: f64,
+    pub ultrasonic_empty_mm: f64,
+}
+
+impl Default for ManifoldConfig {
+    fn default() -> Self {
+        Self {
+            mix_min_watts: 100.0,
+            recirc_premix_s: 120,
+            stabilize_between_pumps_s: 90,
+            recirc_postmix_s: 300,
+            flush_duration_s: 15,
+            fill_timeout_min: 15,
+            manifold_max_run_min: 30,
+            auto_refill_enabled: false,
+            auto_ph_correct_enabled: true,
+            ph_target_low: 5.8,
+            ph_target_high: 6.2,
+            ec_min_for_ph_correct: 2.5,
+            double_dose_max_ec: 2.0,
+            max_ph_attempts: 5,
+            batch_recipe_stage: "Flower".into(),
+            ultrasonic_full_mm: 50.0,
+            ultrasonic_empty_mm: 800.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequenceLogEntry {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub action: String,
+    pub outcome: String, // "ok" | "aborted" | "blocked"
+    pub steps: Vec<String>,
+}
+
+/// Live readback state of every solenoid, pump relay, leak sensor, and active hydraulic sequence.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ManifoldState {
+    pub pump_power_on: bool,
+    pub pump_master_on: bool,
+    pub pump_watts: f64,
+    pub recirc_valve_on: bool,
+    pub manifold_intake_on: bool,
+    pub main_line_on: bool,
+    pub fill_valve_on: bool,
+    pub waste_valve_on: bool,
+    pub flush_valve_on: bool,
+    pub tank_full_sensor: bool,
+    pub leak_detected: bool,
+    #[serde(default)]
+    pub zone_valves_on: Vec<u32>,
+    #[serde(default)]
+    pub zone_flush_valves_on: Vec<u32>,
+    pub tank_last_filled: Option<DateTime<Utc>>,
+    pub active_sequence: Option<String>,
+    #[serde(default)]
+    pub sequence_log: Vec<SequenceLogEntry>,
 }
 
 /// Per-room Closed-Loop Climate & Environmental Automation configuration (AC PID, Dehus, CO2, Venting, Dimming).
@@ -189,7 +342,32 @@ pub struct ClimateControlConfig {
     pub exhaust_min_pct: f64,
     pub exhaust_max_pct: f64,
     pub intake_ratio: f64,
+    #[serde(default)]
     pub night_vent_enabled: bool,
+    #[serde(default = "default_true")]
+    pub low_co2_dim_enabled: bool,
+    #[serde(default = "default_low_co2_ppm")]
+    pub low_co2_threshold_ppm: f64,
+    #[serde(default = "default_low_co2_dim")]
+    pub low_co2_dim_pct: u8,
+    #[serde(default = "default_co2_max_run")]
+    pub co2_max_run_min: f64,
+    #[serde(default)]
+    pub acclimation_enabled: bool,
+    #[serde(default = "default_accl_start")]
+    pub acclimation_start_pct: f64,
+    #[serde(default = "default_accl_end")]
+    pub acclimation_end_pct: f64,
+    #[serde(default = "default_accl_days")]
+    pub acclimation_days: u32,
+    #[serde(default = "default_dry_t_min")]
+    pub dry_temp_min_c: f64,
+    #[serde(default = "default_dry_t_max")]
+    pub dry_temp_max_c: f64,
+    #[serde(default = "default_dry_rh_min")]
+    pub dry_rh_min_pct: f64,
+    #[serde(default = "default_dry_rh_max")]
+    pub dry_rh_max_pct: f64,
     #[serde(default)]
     pub pid_integral: f64,
     #[serde(default)]
@@ -197,6 +375,17 @@ pub struct ClimateControlConfig {
     #[serde(default)]
     pub last_decision_reasons: Vec<String>,
 }
+
+fn default_low_co2_ppm() -> f64 { 600.0 }
+fn default_low_co2_dim() -> u8 { 65 }
+fn default_co2_max_run() -> f64 { 5.0 }
+fn default_accl_start() -> f64 { 50.0 }
+fn default_accl_end() -> f64 { 90.0 }
+fn default_accl_days() -> u32 { 21 }
+fn default_dry_t_min() -> f64 { 15.5 }
+fn default_dry_t_max() -> f64 { 19.5 }
+fn default_dry_rh_min() -> f64 { 55.0 }
+fn default_dry_rh_max() -> f64 { 63.0 }
 
 impl Default for ClimateControlConfig {
     fn default() -> Self {
@@ -226,6 +415,18 @@ impl Default for ClimateControlConfig {
             exhaust_max_pct: 100.0,
             intake_ratio: 0.85,
             night_vent_enabled: true,
+            low_co2_dim_enabled: true,
+            low_co2_threshold_ppm: 600.0,
+            low_co2_dim_pct: 65,
+            co2_max_run_min: 5.0,
+            acclimation_enabled: false,
+            acclimation_start_pct: 50.0,
+            acclimation_end_pct: 90.0,
+            acclimation_days: 21,
+            dry_temp_min_c: 15.5,
+            dry_temp_max_c: 19.5,
+            dry_rh_min_pct: 55.0,
+            dry_rh_max_pct: 63.0,
             pid_integral: 0.0,
             pid_prev_error: 0.0,
             last_decision_reasons: vec!["Climate holding inside target deadbands".into()],
@@ -311,6 +512,8 @@ pub struct AiDecision {
 pub struct Room {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub room_type: RoomType,
     pub active: bool,
     pub watering_enabled: bool,
     pub hardware_fault_latch: Option<String>,
@@ -352,6 +555,10 @@ pub struct Room {
     pub ai_paused_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub climate: ClimateControlConfig,
+    #[serde(default)]
+    pub manifold: ManifoldConfig,
+    #[serde(default)]
+    pub manifold_state: ManifoldState,
     pub hardware: HardwareMapping,
     pub env: RoomEnvironment,
     pub last_heartbeat: DateTime<Utc>,
@@ -475,6 +682,8 @@ pub struct Zone {
     pub drippers_per_plant: u32,
     pub dripper_flow_lph: f64,
     pub valve_entity: Option<String>,
+    #[serde(default)]
+    pub flush_valve_entity: Option<String>,
     pub probes: Vec<ZoneProbeMapping>,
     pub params: ZoneParams,
     pub live: ZoneLiveState,
@@ -640,6 +849,16 @@ pub struct DosingPump {
     pub product: String,
     pub volume_entity: Option<String>,
     pub start_entity: Option<String>,
+    #[serde(default)]
+    pub power_entity: Option<String>,
+    #[serde(default)]
+    pub prime_active: bool,
+    /// Optional recipe role: "balance" | "core" | "bloom" | "grow" | "fade" | "cleanse" | "ph_up"
+    #[serde(default)]
+    pub recipe_role: Option<String>,
+    /// Default batch dose volume (mL) for this pump during a full tank refill batch.
+    #[serde(default)]
+    pub batch_ml: f64,
     pub calibrated_ml_per_s: f64,
     pub stock_remaining_l: f64,
     pub stock_capacity_l: f64,

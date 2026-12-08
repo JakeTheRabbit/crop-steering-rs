@@ -1,6 +1,7 @@
 pub mod actuator;
 pub mod ai;
 pub mod climate;
+pub mod manifold;
 pub mod monitors;
 pub mod safety;
 
@@ -769,90 +770,99 @@ impl Controller {
         Ok(room)
     }
 
-    /// Execute an operator-confirmed dosing pump action (real HA number+button entities with overrun guard CS-801).
-    pub async fn run_dose(&self, room_id: &str, pump_id: &str, dose_ml: f64) -> Result<Room> {
-        if !dose_ml.is_finite() || dose_ml <= 0.0 || dose_ml > 5000.0 {
-            anyhow::bail!("dose_ml must be between 1 and 5000 mL");
-        }
-        let mut room = self
-            .store
-            .get_room(room_id)?
-            .ok_or_else(|| anyhow::anyhow!("room {room_id} not found"))?;
-        let mut pumps = self.store.list_dosing_pumps(room_id)?;
-        let Some(pump) = pumps.iter_mut().find(|p| p.id == pump_id) else {
-            anyhow::bail!("dosing pump {pump_id} not found");
-        };
+    /// Execute an operator-confirmed dosing pump action with mandatory hydraulic sequence
+    /// (isolate mainline/tables -> recirc -> pump power + watt check -> pre-mix -> dose -> post-mix -> reverse close),
+    /// unless `bench_calibration` is explicitly true for out-of-tank graduated-cylinder calibration.
+    pub async fn run_dose(
+        &self,
+        room_id: &str,
+        pump_id: &str,
+        dose_ml: f64,
+        bench_calibration: bool,
+    ) -> Result<Room> {
+        let room = manifold::run_sequenced_dose(
+            &self.store,
+            self.backend.as_ref(),
+            room_id,
+            pump_id,
+            dose_ml,
+            bench_calibration,
+        )
+        .await?;
+        let _ = self.events.send(ControllerEvent::StateUpdated {
+            room_id: room_id.to_string(),
+            at: Utc::now().to_rfc3339(),
+        });
+        Ok(room)
+    }
 
-        let expected_s = dose_ml / pump.calibrated_ml_per_s.max(0.1);
-        if expected_s > 600.0 {
-            let _ = monitors::dispatch_alert(
-                &self.store,
-                self.backend.as_ref(),
-                &room,
-                "CS-801",
-                AlertSeverity::Critical,
-                None,
-                "Dosing pump overrun prevented",
-                format!(
-                    "Requested {:.0} mL on {} would take {:.0}s (> 600s max safety limit).",
-                    dose_ml, pump.name, expected_s
-                ),
-            )
-            .await;
-            anyhow::bail!("Dose rejected: exceeds 600s max dosing runtime (CS-801)");
-        }
+    pub async fn run_manifold_sequence(
+        &self,
+        room_id: &str,
+        action: &str,
+        zone_id: Option<u32>,
+        duration_s: Option<u32>,
+        skip_fill: bool,
+    ) -> Result<Room> {
+        let room = manifold::run_manifold_sequence(
+            &self.store,
+            self.backend.as_ref(),
+            room_id,
+            action,
+            zone_id,
+            duration_s,
+            skip_fill,
+        )
+        .await?;
+        let _ = self.events.send(ControllerEvent::StateUpdated {
+            room_id: room_id.to_string(),
+            at: Utc::now().to_rfc3339(),
+        });
+        Ok(room)
+    }
 
-        room.dosing_hold = true;
-        self.store.upsert_room(&room)?;
+    pub async fn toggle_solenoid(
+        &self,
+        room_id: &str,
+        solenoid: &str,
+        on: bool,
+        zone_id: Option<u32>,
+    ) -> Result<Room> {
+        let room = manifold::toggle_solenoid(
+            &self.store,
+            self.backend.as_ref(),
+            room_id,
+            solenoid,
+            on,
+            zone_id,
+        )
+        .await?;
+        let _ = self.events.send(ControllerEvent::StateUpdated {
+            room_id: room_id.to_string(),
+            at: Utc::now().to_rfc3339(),
+        });
+        Ok(room)
+    }
 
-        let result: Result<()> = async {
-            if let Some(vol_ent) = pump.volume_entity.as_deref() {
-                self.backend.set_number(vol_ent, dose_ml).await?;
-            }
-            if let Some(start_ent) = pump.start_entity.as_deref() {
-                self.backend.press_button(start_ent).await?;
-            }
-            if self.backend.is_demo() {
-                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-            }
-            Ok(())
-        }
-        .await;
+    pub async fn set_pump_prime(
+        &self,
+        room_id: &str,
+        pump_id: Option<&str>,
+        active: bool,
+    ) -> Result<()> {
+        manifold::set_pump_prime(&self.store, self.backend.as_ref(), room_id, pump_id, active)
+            .await?;
+        let _ = self.events.send(ControllerEvent::StateUpdated {
+            room_id: room_id.to_string(),
+            at: Utc::now().to_rfc3339(),
+        });
+        Ok(())
+    }
 
-        room.dosing_hold = false;
-        if let Err(e) = result {
-            let _ = self.store.upsert_room(&room);
-            let _ = monitors::dispatch_alert(
-                &self.store,
-                self.backend.as_ref(),
-                &room,
-                "CS-802",
-                AlertSeverity::Warning,
-                None,
-                "Dose not confirmed",
-                format!("Dosing command on {} failed: {e}", pump.name),
-            )
-            .await;
-            return Err(e);
-        }
-
-        pump.stock_remaining_l = (pump.stock_remaining_l - dose_ml / 1000.0).max(0.0);
-        pump.last_dose_at = Some(Utc::now());
-        self.store.upsert_dosing_pump(pump)?;
-
-        if self.backend.is_demo() {
-            if pump.product.to_lowercase().contains("balance") {
-                if let Some(ph) = room.env.feed_ph {
-                    room.env.feed_ph = Some(((ph + 0.08).min(6.4) * 100.0).round() / 100.0);
-                }
-            } else if let Some(ec) = room.env.feed_ec {
-                room.env.feed_ec =
-                    Some(((ec + (dose_ml / 1000.0) * 0.3).min(4.0) * 100.0).round() / 100.0);
-            }
-        }
-        self.store.upsert_room(&room)?;
-
-        info!(room = %room_id, pump = %pump_id, dose_ml, "Dosing pump run completed");
+    pub async fn set_sump_leak(&self, room_id: &str, leaking: bool) -> Result<Room> {
+        let room =
+            manifold::set_sump_leak_state(&self.store, self.backend.as_ref(), room_id, leaking)
+                .await?;
         let _ = self.events.send(ControllerEvent::StateUpdated {
             room_id: room_id.to_string(),
             at: Utc::now().to_rfc3339(),

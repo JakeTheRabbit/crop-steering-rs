@@ -2,6 +2,7 @@ export type Phase = "P0" | "P1" | "P2" | "P3";
 export type P2Mode = "moisture" | "timed" | "timed_guarded";
 export type SteeringMode = "vegetative" | "generative";
 export type SubstrateProfile = "generic" | "rockwool" | "coco";
+export type RoomType = "flower" | "veg" | "propagation" | "dry_cure";
 export type IrrigationMode = "steering" | "timer";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type SafetyLabel =
@@ -35,21 +36,34 @@ export interface SetpointSuggestion {
 
 export interface HardwareMapping {
   pump_entity: string | null;
+  pump_power_switch_entity?: string | null;
+  pump_power_sensor_entity?: string | null;
   main_line_entity: string | null;
+  recirc_valve_entity?: string | null;
+  manifold_intake_entity?: string | null;
+  fill_valve_entity?: string | null;
+  full_sensor_entity?: string | null;
+  flush_valve_entity?: string | null;
   waste_valve_entity: string | null;
   feed_ec_entity: string | null;
   feed_ph_entity: string | null;
+  feed_water_temp_entity?: string | null;
   tank_level_entity: string | null;
+  ultrasonic_tank_entity?: string | null;
   flow_meter_entity: string | null;
+  leak_sensor_entity?: string | null;
   lights_entity: string | null;
   air_temp_entity: string | null;
   humidity_entity: string | null;
   external_hold_entities: string[];
   watchdog_helper_entity?: string | null;
+  keep_on_entities?: string[];
+  zigbee_bridge_entity?: string | null;
   // Extended Environmental Sensors (HA)
   leaf_temp_entity?: string | null;
   root_temp_entity?: string | null;
   co2_entity?: string | null;
+  co2_secondary_entity?: string | null;
   ppfd_entity?: string | null;
   dli_entity?: string | null;
   air_velocity_entity?: string | null;
@@ -63,10 +77,58 @@ export interface HardwareMapping {
   dehumidifier_2_entity?: string | null;
   humidifier_entity?: string | null;
   co2_valve_entity?: string | null;
+  ceiling_vent_entity?: string | null;
   exhaust_fan_entity?: string | null;
   intake_fan_entity?: string | null;
   circ_fan_entity?: string | null;
   light_dimmer_entity?: string | null;
+}
+
+export interface ManifoldConfig {
+  mix_min_watts: number;
+  recirc_premix_s: number;
+  stabilize_between_pumps_s: number;
+  recirc_postmix_s: number;
+  flush_duration_s: number;
+  fill_timeout_min: number;
+  manifold_max_run_min: number;
+  auto_refill_enabled: boolean;
+  auto_ph_correct_enabled: boolean;
+  ph_target_low: number;
+  ph_target_high: number;
+  ec_min_for_ph_correct: number;
+  double_dose_max_ec: number;
+  max_ph_attempts: number;
+  batch_recipe_stage: string;
+  ultrasonic_full_mm: number;
+  ultrasonic_empty_mm: number;
+}
+
+export interface SequenceLogEntry {
+  id: string;
+  at: string;
+  action: string;
+  outcome: "ok" | "aborted" | "blocked" | string;
+  steps: string[];
+}
+
+export interface ManifoldState {
+  pump_power_on: boolean;
+  pump_master_on: boolean;
+  pump_watts: number;
+  recirc_valve_on: boolean;
+  manifold_intake_on: boolean;
+  main_line_on: boolean;
+  fill_valve_on: boolean;
+  waste_valve_on: boolean;
+  flush_valve_on: boolean;
+  tank_full_sensor: boolean;
+  leak_detected: boolean;
+  zone_valves_on: number[];
+  zone_flush_valves_on: number[];
+  tank_last_filled: string | null;
+  active_sequence: string | null;
+  sequence_log: SequenceLogEntry[];
 }
 
 export interface RoomEnvironment {
@@ -100,6 +162,13 @@ export interface RoomEnvironment {
   intake_fan_pct?: number;
   circ_fan_pct?: number;
   light_dimmer_pct?: number;
+  feed_water_temp_c?: number | null;
+  ultrasonic_mm?: number | null;
+  mold_risk_pct?: number | null;
+  ceiling_vent_on?: boolean;
+  low_co2_dimmed?: boolean;
+  co2_tank_empty_warn?: boolean;
+  zigbee_bridge_online?: boolean | null;
 }
 
 export interface ClimateControlConfig {
@@ -128,6 +197,18 @@ export interface ClimateControlConfig {
   exhaust_max_pct: number;
   intake_ratio: number;
   night_vent_enabled: boolean;
+  low_co2_dim_enabled?: boolean;
+  low_co2_threshold_ppm?: number;
+  low_co2_dim_pct?: number;
+  co2_max_run_min?: number;
+  acclimation_enabled?: boolean;
+  acclimation_start_pct?: number;
+  acclimation_end_pct?: number;
+  acclimation_days?: number;
+  dry_temp_min_c?: number;
+  dry_temp_max_c?: number;
+  dry_rh_min_pct?: number;
+  dry_rh_max_pct?: number;
   pid_integral?: number;
   pid_prev_error?: number;
   last_decision_reasons?: string[];
@@ -277,6 +358,7 @@ export interface AiAskAnswer {
 export interface Room {
   id: string;
   name: string;
+  room_type?: RoomType;
   active: boolean;
   watering_enabled: boolean;
   hardware_fault_latch: string | null;
@@ -305,6 +387,8 @@ export interface Room {
   ai_powers?: AiPowers;
   ai_paused_until?: string | null;
   climate?: ClimateControlConfig;
+  manifold?: ManifoldConfig;
+  manifold_state?: ManifoldState;
   hardware: HardwareMapping;
   env: RoomEnvironment;
   last_heartbeat: string;
@@ -425,6 +509,7 @@ export interface Zone {
   drippers_per_plant: number;
   dripper_flow_lph: number;
   valve_entity: string | null;
+  flush_valve_entity?: string | null;
   probes: ZoneProbeMapping[];
   params: ZoneParams;
   live: ZoneLiveState;
@@ -680,6 +765,10 @@ export interface DosingPump {
   product: string;
   volume_entity: string | null;
   start_entity: string | null;
+  power_entity?: string | null;
+  prime_active?: boolean;
+  recipe_role?: string | null;
+  batch_ml?: number;
   calibrated_ml_per_s: number;
   stock_remaining_l: number;
   stock_capacity_l: number;
