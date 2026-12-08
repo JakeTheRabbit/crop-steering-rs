@@ -4,9 +4,9 @@ mod assets;
 use anyhow::Result;
 use clap::Parser;
 use crop_steering_controller::Controller;
-use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_ha::simulator::{DemoSimulator, seed_demo_data};
+use crop_steering_ha::{HardwareBackend, ShadowBackend};
 use crop_steering_store::Store;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +43,10 @@ struct Args {
     /// Force built-in physics demo simulator mode
     #[arg(long, env = "CROP_STEERING_DEMO", default_value_t = false)]
     demo: bool,
+
+    /// Read hardware state but do not write it. Every actuation is logged and dropped.
+    #[arg(long, env = "CROP_STEERING_SHADOW", default_value_t = false)]
+    shadow: bool,
 }
 
 #[tokio::main]
@@ -78,6 +82,15 @@ async fn main() -> Result<()> {
         info!("Starting in built-in DEMO simulator mode (pass --ha-url & --ha-token for live Home Assistant)");
         seed_demo_data(&store)?;
         Arc::new(DemoSimulator::new())
+    };
+
+    let backend: Arc<dyn HardwareBackend> = if args.shadow {
+        info!(
+            "SHADOW MODE is on — hardware reads pass through; actuations are logged and not written"
+        );
+        Arc::new(ShadowBackend::new(backend))
+    } else {
+        backend
     };
 
     let controller = Controller::new(store, backend);
