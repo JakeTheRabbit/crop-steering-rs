@@ -61,6 +61,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     needs: [rust, web]
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-latest }
@@ -78,5 +79,5 @@ jobs:
           docker run -d --name cs --init -v "$PWD/data:/data" -e SUPERVISOR_TOKEN=not-a-real-token addon
           for i in $(seq 20); do docker exec cs crop-steering healthcheck && break; sleep 1; done
           docker exec cs crop-steering healthcheck
-          docker top cs -eo uid,args | grep -E '^ *10001 .*crop-steering'
+          docker top cs -eo pid,uid,args | grep -E '^ *[0-9]+ +10001 +.*crop-steering'
           docker stop -t 60 cs
