@@ -8,6 +8,7 @@ import {
   Gauge,
   OctagonX,
   Play,
+  Plus,
   Power,
   RefreshCw,
   Save,
@@ -15,6 +16,7 @@ import {
   Waves,
   Wrench,
 } from "lucide-react";
+import { DosingPumpDialog, PumpSetupBadge, pumpGaps } from "@/components/DosingPumpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,6 +52,17 @@ interface DosingPageProps {
   selectedRoomId: string | "all";
   onRefresh: () => void;
   onNotify: (msg: string) => void;
+}
+
+function bandBadge(
+  value: number | null,
+  min: number,
+  max: number,
+): { label: string; variant: "success" | "destructive" | "warning" } {
+  if (value === null) return { label: "No reading", variant: "warning" };
+  return value >= min && value <= max
+    ? { label: "In Band", variant: "success" }
+    : { label: "Out of Band (CS-808)", variant: "destructive" };
 }
 
 export function DosingPage({
@@ -104,6 +117,7 @@ export function DosingPage({
     null,
   );
 
+  const [pumpSetup, setPumpSetup] = React.useState<{ pump: DosingPump | null } | null>(null);
   // Pump Catch-Test State
   const [calPumpId, setCalPumpId] = React.useState("");
   const [catchMl, setCatchMl] = React.useState(150);
@@ -158,11 +172,14 @@ export function DosingPage({
     1,
     zones.reduce((sum, z) => sum + z.live.daily_vol_l, 0),
   );
-  const usableTankL = Math.max(
-    0,
-    (room.env.tank_litres ?? 0) - (room.tank_min_pct / 100) * room.env.tank_capacity_l,
-  );
-  const daysUntilCutoff = Number((usableTankL / dailyRoomL).toFixed(1));
+  const usableTankL =
+    room.env.tank_litres === null
+      ? null
+      : Math.max(0, room.env.tank_litres - (room.tank_min_pct / 100) * room.env.tank_capacity_l);
+  const daysUntilCutoff =
+    usableTankL === null ? null : Number((usableTankL / dailyRoomL).toFixed(1));
+  const feedEcBadge = bandBadge(room.env.feed_ec, room.feed_ec_min, room.feed_ec_max);
+  const feedPhBadge = bandBadge(room.env.feed_ph, room.feed_ph_min, room.feed_ph_max);
 
   function openInspector(
     next: { kind: "tank" } | { kind: "ec" } | { kind: "ph" } | { kind: "pump"; pump: DosingPump },
@@ -371,7 +388,7 @@ export function DosingPage({
           <div className="flex items-center gap-2 text-destructive font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              ACTIVE SUMP WATER LEAK DETECTED (CS-319) — All pumps &amp; solenoids locked OFF.
+              ACTIVE SUMP WATER LEAK DETECTED (CS-321) — All pumps &amp; solenoids locked OFF.
             </span>
           </div>
           <Button
@@ -418,7 +435,7 @@ export function DosingPage({
                 <Progress value={room.env.tank_level_pct ?? 0} />
                 <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
                   <span>Cutoff: {room.tank_min_pct}% (CS-901)</span>
-                  <span className="text-foreground/80">~{daysUntilCutoff}d left</span>
+                  <span className="text-foreground/80">{daysUntilCutoff === null ? "Level unknown" : `~${daysUntilCutoff}d left`}</span>
                 </div>
                 {mState?.tank_last_filled && (
                   <p className="text-[11px] text-muted-foreground tabular-nums">
@@ -683,11 +700,19 @@ export function DosingPage({
             </div>
           )}
 
+          {!overview.demo_mode && (
+            <div className="flex justify-end">
+              <Button size="sm" variant="outline" onClick={() => setPumpSetup({ pump: null })}>
+                <Plus className="h-3.5 w-3.5" /> Add Pump
+              </Button>
+            </div>
+          )}
+
           <div className="grid gap-4 md:grid-cols-2">
             {dosing_pumps.length === 0 ? (
               <Card className="md:col-span-2">
                 <CardContent className="p-8 text-center text-sm text-muted-foreground">
-                  No dosing pumps configured for {room.name}. Switch to Flower Room 1 to inspect dosing pumps.
+                  No dosing pumps configured for {room.name}.
                 </CardContent>
               </Card>
             ) : (
@@ -744,10 +769,12 @@ export function DosingPage({
                         </span>
                         <span>Last: {fmtDateTime(pump.last_dose_at)}</span>
                       </div>
+                      {!overview.demo_mode && <PumpSetupBadge pump={pump} />}
                       <div className="flex flex-wrap items-center gap-2">
                         <Button
                           size="sm"
                           variant="outline"
+                          disabled={!overview.demo_mode && pumpGaps(pump).length > 0}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDosePump(pump);
@@ -768,6 +795,18 @@ export function DosingPage({
                           <Power className="h-3.5 w-3.5" />
                           {pump.prime_active ? "Stop Prime" : "Prime Line"}
                         </Button>
+                        {!overview.demo_mode && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPumpSetup({ pump });
+                            }}
+                          >
+                            <Wrench className="h-3.5 w-3.5" /> Set Up
+                          </Button>
+                        )}
                       </div>
                     </CardContent>
                   </Card>
@@ -800,7 +839,7 @@ export function DosingPage({
                       await api.setSumpLeak(room.id, next);
                       onNotify(
                         next
-                          ? "Simulated sump leak: STOP ALL + CS-319 fault latch triggered!"
+                          ? "Simulated sump leak: STOP ALL + CS-321 fault latch triggered!"
                           : "Cleared sump leak state",
                       );
                       onRefresh();
@@ -1310,6 +1349,17 @@ export function DosingPage({
         </div>
       )}
 
+      {pumpSetup && (
+        <DosingPumpDialog
+          open
+          roomId={room.id}
+          pump={pumpSetup.pump}
+          onOpenChange={(o) => !o && setPumpSetup(null)}
+          onNotify={onNotify}
+          onRefresh={onRefresh}
+        />
+      )}
+
       {/* In-Situ Metric Inspectors (Tank, Feed EC, Feed pH, Stock Pump) */}
       <MetricInspector
         open={inspector?.kind === "tank"}
@@ -1318,8 +1368,8 @@ export function DosingPage({
         subtitle={`Capacity ${room.env.tank_capacity_l} L · Room draw ~${dailyRoomL.toFixed(1)} L/day`}
         liveValue={`${room.env.tank_level_pct?.toFixed(0) ?? "—"}%`}
         badge={{
-          label: `~${daysUntilCutoff} days to cutoff`,
-          variant: daysUntilCutoff < 1.5 ? "warning" : "success",
+          label: daysUntilCutoff === null ? "No reading" : `~${daysUntilCutoff} days to cutoff`,
+          variant: daysUntilCutoff === null || daysUntilCutoff < 1.5 ? "warning" : "success",
         }}
         tooltip="Irrigation automatically pauses with CS-901 whenever reservoir level drops below the minimum cutoff to prevent running the main pump dry."
         footer={
@@ -1349,9 +1399,10 @@ export function DosingPage({
         />
         <InspectorTrendChart
           key="tank-level"
+          source={{ roomId: room.id, sensor: "tank_level_entity" }}
           title="Reservoir Level History (%)"
           seriesSpec={{
-            current: room.env.tank_level_pct ?? 76,
+            current: room.env.tank_level_pct,
             amplitude: 4,
             seedOffset: 1.2,
             minClamp: 0,
@@ -1369,7 +1420,7 @@ export function DosingPage({
         <div className="grid grid-cols-2 gap-3 text-xs tabular-nums">
           <div className="rounded-lg border p-2.5">
             <span className="text-muted-foreground block">Usable Volume</span>
-            <strong className="text-sm">{usableTankL.toFixed(0)} L</strong>
+            <strong className="text-sm">{usableTankL?.toFixed(0) ?? "—"} L</strong>
           </div>
           <div className="rounded-lg border p-2.5">
             <span className="text-muted-foreground block">HA Sensor</span>
@@ -1395,20 +1446,13 @@ export function DosingPage({
         open={inspector?.kind === "ec"}
         onOpenChange={(o) => !o && setInspector(null)}
         title={`Feed Tank EC · ${room.name}`}
-        subtitle={`Est. TDS ${Math.round((room.env.feed_ec ?? 0) * 500)} ppm (500) · ${Math.round((room.env.feed_ec ?? 0) * 700)} ppm (700)`}
+        subtitle={
+          room.env.feed_ec === null
+            ? "No feed EC reading"
+            : `Est. TDS ${Math.round(room.env.feed_ec * 500)} ppm (500) · ${Math.round(room.env.feed_ec * 700)} ppm (700)`
+        }
         liveValue={`${room.env.feed_ec?.toFixed(2) ?? "—"} mS`}
-        badge={{
-          label:
-            (room.env.feed_ec ?? 0) >= room.feed_ec_min &&
-            (room.env.feed_ec ?? 0) <= room.feed_ec_max
-              ? "In Band"
-              : "Out of Band (CS-808)",
-          variant:
-            (room.env.feed_ec ?? 0) >= room.feed_ec_min &&
-            (room.env.feed_ec ?? 0) <= room.feed_ec_max
-              ? "success"
-              : "destructive",
-        }}
+        badge={feedEcBadge}
         tooltip="The source-water guard (CS-808) blocks irrigation fail-closed if Feed EC drifts outside this allowed safety window."
         footer={
           <>
@@ -1452,9 +1496,10 @@ export function DosingPage({
         />
         <InspectorTrendChart
           key="feed-ec"
+          source={{ roomId: room.id, sensor: "feed_ec_entity" }}
           title="Feed EC History (mS/cm)"
           seriesSpec={{
-            current: room.env.feed_ec ?? 2.65,
+            current: room.env.feed_ec,
             amplitude: 0.14,
             seedOffset: 2.1,
             minClamp: 0.5,
@@ -1496,18 +1541,7 @@ export function DosingPage({
         title={`Feed Tank pH · ${room.name}`}
         subtitle={`Sensor: ${room.hardware.feed_ph_entity ?? "unmapped"}`}
         liveValue={`${room.env.feed_ph?.toFixed(2) ?? "—"} pH`}
-        badge={{
-          label:
-            (room.env.feed_ph ?? 0) >= room.feed_ph_min &&
-            (room.env.feed_ph ?? 0) <= room.feed_ph_max
-              ? "In Band"
-              : "Out of Band (CS-808)",
-          variant:
-            (room.env.feed_ph ?? 0) >= room.feed_ph_min &&
-            (room.env.feed_ph ?? 0) <= room.feed_ph_max
-              ? "success"
-              : "destructive",
-        }}
+        badge={feedPhBadge}
         tooltip="Athena mineral schedules target 5.8–6.0 pH in Rockwool and Coco for optimal Ca/Mg and micronutrient uptake. Out-of-band pH holds shots automatically."
         footer={
           <>
@@ -1552,9 +1586,10 @@ export function DosingPage({
         />
         <InspectorTrendChart
           key="feed-ph"
+          source={{ roomId: room.id, sensor: "feed_ph_entity" }}
           title="Feed pH History"
           seriesSpec={{
-            current: room.env.feed_ph ?? 5.88,
+            current: room.env.feed_ph,
             amplitude: 0.12,
             seedOffset: 4.3,
             minClamp: 4.5,
@@ -1637,7 +1672,7 @@ export function DosingPage({
                   setDosePump(p);
                   setDoseMl(
                     Math.round(
-                      (p.target_ml_per_100l * (room.env.tank_litres ?? 100)) / 100,
+                      (p.target_ml_per_100l * (room.env.tank_litres ?? 0)) / 100,
                     ),
                   );
                 }}

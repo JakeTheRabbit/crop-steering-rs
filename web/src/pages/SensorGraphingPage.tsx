@@ -38,6 +38,7 @@ import {
   type TimelinePresetId,
 } from "@/components/ui/metric-inspector";
 import type { OverviewResponse } from "@/lib/types";
+import { useHistory, type HistorySource } from "@/lib/history";
 import { cn } from "@/lib/utils";
 
 interface SensorCatalogItem {
@@ -104,6 +105,28 @@ function defaultCards(zoneIds: number[]): GraphCardConfig[] {
   ];
 }
 
+const SENSOR_FIELDS: Record<string, string> = {
+  air_temp: "air_temp_entity",
+  leaf_temp: "leaf_temp_entity",
+  root_temp: "root_temp_entity",
+  humidity: "humidity_entity",
+  dew_point: "dew_point_entity",
+  air_vpd: "vpd_entity",
+  leaf_vpd: "leaf_vpd_entity",
+  co2: "co2_entity",
+  ppfd: "ppfd_entity",
+  air_vel: "air_velocity_entity",
+  feed_ec: "feed_ec_entity",
+  feed_ph: "feed_ph_entity",
+  tank_pct: "tank_level_entity",
+};
+
+function sourceOf(roomId: string, id: string): HistorySource | null {
+  const zone = /^z(\d+)_(vwc|ec)$/.exec(id);
+  if (zone) return { roomId, zoneId: Number(zone[1]), field: zone[2] as "vwc" | "ec" };
+  return SENSOR_FIELDS[id] ? { roomId, sensor: SENSOR_FIELDS[id] } : null;
+}
+
 function layoutKey(roomId: string): string {
   return `cs-sensor-graphs-layout-v1-${roomId}`;
 }
@@ -145,7 +168,7 @@ export function SensorGraphingPage({
         unit: "°C",
         color: "#ef4444",
         spec: {
-          current: env.air_temp_c ?? 26.8,
+          current: env.air_temp_c ?? null,
           amplitude: 1.8,
           seedOffset: 1,
           minClamp: 14,
@@ -158,12 +181,12 @@ export function SensorGraphingPage({
       },
       {
         id: "leaf_temp",
-        label: "Leaf IR Temp",
+        label: room.hardware.leaf_temp_entity ? "Leaf Temp" : "Leaf Temp (estimated)",
         group: "Climate",
         unit: "°C",
         color: "#fb923c",
         spec: {
-          current: env.leaf_temp_c ?? 25.4,
+          current: env.leaf_temp_c ?? null,
           amplitude: 1.6,
           seedOffset: 2,
           minClamp: 14,
@@ -181,7 +204,7 @@ export function SensorGraphingPage({
         unit: "°C",
         color: "#38bdf8",
         spec: {
-          current: env.root_temp_c ?? 21.4,
+          current: env.root_temp_c ?? null,
           amplitude: 0.9,
           seedOffset: 3,
           minClamp: 14,
@@ -197,7 +220,7 @@ export function SensorGraphingPage({
         unit: "%",
         color: "#06b6d4",
         spec: {
-          current: env.humidity_pct ?? 62,
+          current: env.humidity_pct ?? null,
           amplitude: 4.5,
           seedOffset: 4,
           minClamp: 25,
@@ -215,7 +238,7 @@ export function SensorGraphingPage({
         unit: "°C",
         color: "#0284c7",
         spec: {
-          current: env.dew_point_c ?? 18.8,
+          current: env.dew_point_c ?? null,
           amplitude: 1.2,
           seedOffset: 4.5,
           minClamp: 8,
@@ -231,7 +254,7 @@ export function SensorGraphingPage({
         unit: "kPa",
         color: "#10b981",
         spec: {
-          current: env.vpd_kpa ?? 1.28,
+          current: env.vpd_kpa ?? null,
           amplitude: 0.18,
           seedOffset: 5,
           minClamp: 0.3,
@@ -244,12 +267,12 @@ export function SensorGraphingPage({
       },
       {
         id: "leaf_vpd",
-        label: "Leaf VPD",
+        label: room.hardware.leaf_vpd_entity || room.hardware.leaf_temp_entity ? "Leaf VPD" : "Leaf VPD (estimated)",
         group: "Climate",
         unit: "kPa",
         color: "#14b8a6",
         spec: {
-          current: env.leaf_vpd_kpa ?? 1.04,
+          current: env.leaf_vpd_kpa ?? null,
           amplitude: 0.16,
           seedOffset: 6,
           minClamp: 0.25,
@@ -267,7 +290,7 @@ export function SensorGraphingPage({
         unit: "ppm",
         color: "#8b5cf6",
         spec: {
-          current: env.co2_ppm ?? 1320,
+          current: env.co2_ppm ?? null,
           amplitude: 180,
           seedOffset: 7,
           minClamp: 380,
@@ -285,7 +308,7 @@ export function SensorGraphingPage({
         unit: "µmol",
         color: "#f59e0b",
         spec: {
-          current: env.ppfd_umol ?? 1020,
+          current: env.ppfd_umol ?? null,
           amplitude: 90,
           seedOffset: 8,
           minClamp: 0,
@@ -303,7 +326,7 @@ export function SensorGraphingPage({
         unit: "m/s",
         color: "#60a5fa",
         spec: {
-          current: env.air_velocity_ms ?? 0.58,
+          current: env.air_velocity_ms ?? null,
           amplitude: 0.08,
           seedOffset: 9,
           minClamp: 0,
@@ -319,7 +342,7 @@ export function SensorGraphingPage({
         unit: "mS",
         color: "#0ea5e9",
         spec: {
-          current: env.feed_ec ?? 2.65,
+          current: env.feed_ec ?? null,
           amplitude: 0.14,
           seedOffset: 10,
           minClamp: 0.4,
@@ -335,7 +358,7 @@ export function SensorGraphingPage({
         unit: "pH",
         color: "#22c55e",
         spec: {
-          current: env.feed_ph ?? 5.88,
+          current: env.feed_ph ?? null,
           amplitude: 0.12,
           seedOffset: 11,
           minClamp: 4.5,
@@ -351,7 +374,7 @@ export function SensorGraphingPage({
         unit: "%",
         color: "#38bdf8",
         spec: {
-          current: env.tank_level_pct ?? 76,
+          current: env.tank_level_pct ?? null,
           amplitude: 5,
           seedOffset: 12,
           minClamp: 0,
@@ -371,7 +394,7 @@ export function SensorGraphingPage({
         unit: "%",
         color: PALETTE[idx % PALETTE.length],
         spec: {
-          current: z.live.vwc ?? 64,
+          current: z.live.vwc ?? null,
           amplitude: Math.max(4, z.params.dryback_target * 0.5),
           seedOffset: 20 + idx * 1.7,
           minClamp: 20,
@@ -389,7 +412,7 @@ export function SensorGraphingPage({
         unit: "mS",
         color: PALETTE[(idx + 3) % PALETTE.length],
         spec: {
-          current: z.live.ec ?? 4.8,
+          current: z.live.ec ?? null,
           amplitude: 0.7,
           seedOffset: 30 + idx * 1.9,
           minClamp: 0.5,
@@ -461,14 +484,28 @@ export function SensorGraphingPage({
     return { startMs: nowAnchor - p.hours * 3_600_000, endMs: nowAnchor };
   }, [preset, customStart, customEnd, nowAnchor]);
 
+  // Only what is on a card is read from the server
+  const sources = React.useMemo(() => {
+    const out: Record<string, HistorySource> = {};
+    for (const id of bundle ? cards.flatMap((c) => c.sensors) : []) {
+      const source = sourceOf(bundle.room.id, id);
+      if (source) out[id] = source;
+    }
+    return out;
+  }, [bundle?.room.id, cards]);
+  const { series: recorded, loading, failed } = useHistory(
+    sources,
+    (Date.now() - startMs) / 3_600_000,
+  );
+
   // Precompute all plotted series once per window change
   const seriesCache = React.useMemo(() => {
     const out = new Map<string, ReturnType<typeof buildTimelineSeries>>();
     for (const item of catalog) {
-      out.set(item.id, buildTimelineSeries(item.spec, startMs, endMs));
+      out.set(item.id, buildTimelineSeries(item.spec, startMs, endMs, recorded[item.id]));
     }
     return out;
-  }, [catalog, startMs, endMs]);
+  }, [catalog, startMs, endMs, recorded]);
 
   if (!bundle) return null;
 
@@ -509,7 +546,12 @@ export function SensorGraphingPage({
       catalogById.has(id),
     );
     if (allIds.length === 0) return;
-    const baseSeries = seriesCache.get(allIds[0]) ?? [];
+    const baseSeries =
+      allIds.map((id) => seriesCache.get(id) ?? []).find((pts) => pts.length > 0) ?? [];
+    if (baseSeries.length === 0) {
+      onNotify("No readings recorded in this time");
+      return;
+    }
     const header = [
       "Timestamp",
       ...allIds.map((id) => {
@@ -649,14 +691,16 @@ export function SensorGraphingPage({
           const rightUnit = units.length > 1 ? units[1] : null;
 
           const basePts =
-            validSensors.length > 0 ? seriesCache.get(validSensors[0].id) ?? [] : [];
+            validSensors
+              .map((x) => seriesCache.get(x.id) ?? [])
+              .find((pts) => pts.length > 0) ?? [];
           const mergedData = basePts.map((pt, i) => {
-            const row: Record<string, string | number> = {
+            const row: Record<string, string | number | null> = {
               label: pt.label,
               fullLabel: pt.fullLabel ?? pt.label,
             };
             for (const s of validSensors) {
-              row[s.id] = seriesCache.get(s.id)?.[i]?.value ?? 0;
+              row[s.id] = seriesCache.get(s.id)?.[i]?.value ?? null;
             }
             return row;
           });
@@ -727,12 +771,15 @@ export function SensorGraphingPage({
                 <div className="flex flex-wrap gap-2 pt-2">
                   {validSensors.map((s) => {
                     const pts = seriesCache.get(s.id) ?? [];
-                    const vals = pts.map((p) => p.value);
-                    const min = vals.length ? Math.min(...vals) : 0;
-                    const max = vals.length ? Math.max(...vals) : 0;
-                    const now = vals.length ? vals[vals.length - 1] : 0;
-                    const first = vals.length ? vals[0] : now;
-                    const delta = Number((now - first).toFixed(s.spec.decimals ?? 1));
+                    const vals = pts
+                      .map((p) => p.value)
+                      .filter((v): v is number => v !== null);
+                    const live = s.spec.current;
+                    const now = live === null ? "—" : Number(live.toFixed(s.spec.decimals ?? 1));
+                    const delta =
+                      vals.length > 1
+                        ? Number((vals[vals.length - 1] - vals[0]).toFixed(s.spec.decimals ?? 1))
+                        : 0;
                     return (
                       <div
                         key={s.id}
@@ -748,7 +795,7 @@ export function SensorGraphingPage({
                           {s.unit}
                         </strong>
                         <span className="text-muted-foreground hidden sm:inline">
-                          ({min}–{max})
+                          {vals.length > 0 ? `(${Math.min(...vals)}–${Math.max(...vals)})` : "(no history)"}
                         </span>
                         <span
                           className={cn(
@@ -770,6 +817,11 @@ export function SensorGraphingPage({
 
               <CardContent className="pt-2">
                 <div className="h-56 sm:h-64 w-full">
+                  {basePts.length === 0 ? (
+                    <div className="flex h-full items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
+                      {loading ? "Reading history..." : (failed ?? "No readings recorded in this time")}
+                    </div>
+                  ) : (
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart
                       data={mergedData}
@@ -837,6 +889,7 @@ export function SensorGraphingPage({
                       ))}
                     </LineChart>
                   </ResponsiveContainer>
+                  )}
                 </div>
               </CardContent>
             </Card>

@@ -13,6 +13,8 @@ import {
 } from "recharts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { isDemoData } from "@/lib/api";
+import { useHistory, type HistorySource, type RecordedSeries } from "@/lib/history";
 import { cn } from "@/lib/utils";
 
 /** Shared className for any card/pill that opens an in-situ inspector on tap. */
@@ -276,7 +278,8 @@ export interface TrendPoint {
   ts?: number;
   label: string;
   fullLabel?: string;
-  value: number;
+  /** null: nothing was recorded then. */
+  value: number | null;
 }
 
 export type TimelinePresetId =
@@ -312,7 +315,8 @@ export const TIMELINE_PRESETS: TimelinePreset[] = [
 ];
 
 export interface MetricSeriesSpec {
-  current: number;
+  /** null: no reading. */
+  current: number | null;
   amplitude: number;
   seedOffset?: number;
   minClamp?: number;
@@ -363,14 +367,46 @@ function formatDurationLabel(spanHours: number): string {
   return `${Number(days.toFixed(1))}d`;
 }
 
-/** Deterministic multi-scale time-series generator (1h → 1m & custom ranges). */
+/** Points on an even time grid, so several series in one window line up. Gaps are null. */
+function recordedSeries(
+  recorded: RecordedSeries | undefined,
+  decimals: number,
+  startMs: number,
+  endMs: number,
+): TrendPoint[] {
+  const raw = (recorded?.points ?? []).filter((p) => p.ts <= endMs).sort((a, b) => a.ts - b.ts);
+  if (!recorded || !raw.some((p) => p.value !== null)) return [];
+  const spanHours = (endMs - startMs) / 3_600_000;
+  const buckets = 144;
+  const now = Date.now();
+  let next = 0;
+  let last: { ts: number; value: number | null } | null = null;
+  const out: TrendPoint[] = [];
+  for (let i = 0; i <= buckets; i++) {
+    const ts = startMs + ((endMs - startMs) * i) / buckets;
+    while (next < raw.length && raw[next].ts <= ts) last = raw[next++];
+    const known = last !== null && ts <= now && ts - last.ts <= recorded.holdMs;
+    out.push({
+      ts,
+      label: formatAxisTick(ts, spanHours),
+      fullLabel: formatFullTimestamp(ts),
+      value: known && last!.value !== null ? Number(last!.value.toFixed(decimals)) : null,
+    });
+  }
+  return out;
+}
+
+/** What was recorded in the window. Only demo data is ever drawn from a formula. */
 export function buildTimelineSeries(
   spec: MetricSeriesSpec,
   startMs: number,
   endMs: number,
-  rawPoints?: Array<{ ts: number; value: number }>,
+  recorded?: RecordedSeries,
 ): TrendPoint[] {
   const safeEnd = Math.max(endMs, startMs + 60_000);
+  if (!isDemoData()) return recordedSeries(recorded, spec.decimals ?? 2, startMs, safeEnd);
+  const current = spec.current;
+  if (current === null) return [];
   const spanMs = safeEnd - startMs;
   const spanHours = spanMs / 3_600_000;
   const decimals = spec.decimals ?? 2;
@@ -393,28 +429,6 @@ export function buildTimelineSeries(
             ? 42
             : 48;
 
-  const sortedRaw = rawPoints
-    ? [...rawPoints]
-        .filter((p) => Number.isFinite(p.value) && p.ts >= startMs && p.ts <= safeEnd)
-        .sort((a, b) => a.ts - b.ts)
-    : [];
-
-  // If we have rich real telemetry covering >= 70% of the requested span, render real points directly
-  if (
-    sortedRaw.length >= 6 &&
-    sortedRaw[sortedRaw.length - 1].ts - sortedRaw[0].ts >= spanMs * 0.65
-  ) {
-    const stride = Math.max(1, Math.floor(sortedRaw.length / 72));
-    return sortedRaw
-      .filter((_, i) => i % stride === 0 || i === sortedRaw.length - 1)
-      .map((p) => ({
-        ts: p.ts,
-        label: formatAxisTick(p.ts, spanHours),
-        fullLabel: formatFullTimestamp(p.ts),
-        value: Number(p.value.toFixed(decimals)),
-      }));
-  }
-
   const now = Date.now();
   const points: TrendPoint[] = [];
 
@@ -427,22 +441,7 @@ export function buildTimelineSeries(
     // Converge cleanly to exact live `current` reading as ts approaches now
     const liveBlend = Math.min(1, hoursAgo / Math.max(0.25, Math.min(2, spanHours * 0.2)));
 
-    // Use nearest real point if one exists close to this bucket
-    if (sortedRaw.length > 0) {
-      const bucketHalf = spanMs / pointCount;
-      const near = sortedRaw.find((r) => Math.abs(r.ts - ts) <= bucketHalf * 0.65);
-      if (near) {
-        points.push({
-          ts,
-          label: formatAxisTick(ts, spanHours),
-          fullLabel: formatFullTimestamp(ts),
-          value: Number(near.value.toFixed(decimals)),
-        });
-        continue;
-      }
-    }
-
-    let val = spec.current;
+    let val = current;
 
     if (mode === "ppfd") {
       const isLit =
@@ -454,30 +453,30 @@ export function buildTimelineSeries(
           Math.min(1, Math.abs(hourOfDay - lightsOn) * 2) *
           Math.min(1, Math.abs(lightsOff - hourOfDay) * 2);
         const ripple = Math.sin(ts / 900_000 + seed) * (spec.amplitude * 0.14);
-        const dayPeak = Math.max(spec.current, 600);
+        const dayPeak = Math.max(current, 600);
         val = dayPeak * (0.88 + 0.12 * ramp) + ripple;
       } else {
         val = 0;
       }
       if (i === pointCount - 1 && Math.abs(now - safeEnd) < 300_000) {
-        val = spec.current;
+        val = current;
       }
     } else if (mode === "drawdown") {
       const dailyRate = spec.drawdownRatePerDay ?? 14;
       const cycleHours = Math.max(24, (75 / Math.max(1, dailyRate)) * 24);
       const phaseHours = hoursAgo % cycleHours;
-      const rawLevel = spec.current + (phaseHours / 24) * dailyRate;
+      const rawLevel = current + (phaseHours / 24) * dailyRate;
       const microRipple = Math.sin(ts / 1_800_000 + seed) * 0.4;
       val = rawLevel > maxClamp * 0.98 ? maxClamp - ((rawLevel - maxClamp) % (maxClamp * 0.45)) : rawLevel;
       val += microRipple * liveBlend;
       if (i === pointCount - 1 && Math.abs(now - safeEnd) < 300_000) {
-        val = spec.current;
+        val = current;
       }
     } else if (mode === "steady") {
       const fine = Math.sin(ts / 600_000 + seed * 1.7) * spec.amplitude * 0.35;
       const slow = Math.cos(ts / 14_400_000 + seed) * spec.amplitude * 0.65;
       const drift = Math.sin(ts / 172_800_000 + seed * 0.5) * spec.amplitude * 0.4;
-      val = spec.current + (fine + slow + drift) * liveBlend;
+      val = current + (fine + slow + drift) * liveBlend;
     } else {
       // Diurnal environmental curve: realistic lights-on plateau near current/target + gentle lights-off dip + PID ripple
       const pidRipple =
@@ -498,7 +497,7 @@ export function buildTimelineSeries(
         spanHours > 48
           ? Math.sin(ts / 259_200_000 + seed * 1.3) * spec.amplitude * 0.22
           : 0;
-      val = spec.current + (diurnalOffset + pidRipple + multiDayDrift) * liveBlend;
+      val = current + (diurnalOffset + pidRipple + multiDayDrift) * liveBlend;
     }
 
     val = Math.max(minClamp, Math.min(maxClamp, val));
@@ -513,32 +512,14 @@ export function buildTimelineSeries(
   return points;
 }
 
-/** Backwards-compatible 24h helper */
-export function build24hTrendSeries(
-  current: number,
-  amplitude: number,
-  seedOffset = 0,
-  minClamp = 0,
-  maxClamp = 9999,
-  decimals = 2,
-): TrendPoint[] {
-  const end = Date.now();
-  return buildTimelineSeries(
-    { current, amplitude, seedOffset, minClamp, maxClamp, decimals },
-    end - 24 * 3_600_000,
-    end,
-  );
-}
-
 /**
  * Interactive Recharts Trend Graph with built-in Timeline Picker:
  * 1h · 2h · 8h · 24h · 48h · 72h · 1w · 2w · 1m · Custom (date/time start → end)
  * plus live Min / Avg / Max / In-Band summary stats & Expand Graph button.
  */
 export function InspectorTrendChart({
-  data,
   seriesSpec,
-  rawPoints,
+  source,
   title,
   unit,
   color = "#3b82f6",
@@ -548,9 +529,9 @@ export function InspectorTrendChart({
   domain,
   defaultPreset = "24h",
 }: {
-  data?: TrendPoint[];
-  seriesSpec?: MetricSeriesSpec;
-  rawPoints?: Array<{ ts: number; value: number }>;
+  seriesSpec: MetricSeriesSpec;
+  /** Where the recorded readings are. Without one, only demo data draws a curve. */
+  source?: HistorySource;
   title?: string;
   unit: string;
   color?: string;
@@ -591,16 +572,18 @@ export function InspectorTrendChart({
     };
   }, [preset, customStart, customEnd, nowAnchor]);
 
-  const points = React.useMemo<TrendPoint[]>(() => {
-    if (seriesSpec) {
-      return buildTimelineSeries(seriesSpec, startMs, endMs, rawPoints);
-    }
-    return data ?? [];
-  }, [seriesSpec, startMs, endMs, rawPoints, data]);
+  const { series, loading, failed } = useHistory(
+    source ? { it: source } : {},
+    (Date.now() - startMs) / 3_600_000,
+  );
+  const points = React.useMemo<TrendPoint[]>(
+    () => buildTimelineSeries(seriesSpec, startMs, endMs, series.it),
+    [seriesSpec, startMs, endMs, series],
+  );
 
   const stats = React.useMemo(() => {
-    if (points.length === 0) return null;
-    const vals = points.map((p) => p.value);
+    const vals = points.map((p) => p.value).filter((v): v is number => v !== null);
+    if (vals.length === 0) return null;
     const min = Math.min(...vals);
     const max = Math.max(...vals);
     const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
@@ -610,14 +593,14 @@ export function InspectorTrendChart({
             (vals.filter((v) => v >= bandMin && v <= bandMax).length / vals.length) * 100,
           )
         : null;
-    const decimals = seriesSpec?.decimals ?? (Math.abs(max) >= 100 ? 0 : 2);
+    const decimals = seriesSpec.decimals ?? (Math.abs(max) >= 100 ? 0 : 2);
     return {
       min: Number(min.toFixed(decimals)),
       avg: Number(avg.toFixed(decimals)),
       max: Number(max.toFixed(decimals)),
       inBandPct,
     };
-  }, [points, bandMin, bandMax, seriesSpec?.decimals]);
+  }, [points, bandMin, bandMax, seriesSpec.decimals]);
 
   const activePresetMeta = TIMELINE_PRESETS.find((p) => p.id === preset);
 
@@ -653,37 +636,35 @@ export function InspectorTrendChart({
       </div>
 
       {/* Interactive Timeline Selector Pills (1h, 2h, 8h, 24h, 48h, 72h, 1w, 2w, 1m, Custom) */}
-      {seriesSpec && (
-        <div
-          role="group"
-          aria-label="Graph timeline range"
-          className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar"
-        >
-          {TIMELINE_PRESETS.map((p) => {
-            const active = preset === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                title={p.title}
-                onClick={() => setPreset(p.id)}
-                className={cn(
-                  "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium tabular-nums transition-colors cursor-pointer shrink-0 border",
-                  active
-                    ? "bg-primary text-primary-foreground border-primary shadow-xs"
-                    : "bg-muted/40 text-muted-foreground border-transparent hover:bg-muted hover:text-foreground",
-                )}
-              >
-                {p.id === "custom" && <Calendar className="h-3 w-3" />}
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div
+        role="group"
+        aria-label="Graph timeline range"
+        className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar"
+      >
+        {TIMELINE_PRESETS.map((p) => {
+          const active = preset === p.id;
+          return (
+            <button
+              key={p.id}
+              type="button"
+              title={p.title}
+              onClick={() => setPreset(p.id)}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium tabular-nums transition-colors cursor-pointer shrink-0 border",
+                active
+                  ? "bg-primary text-primary-foreground border-primary shadow-xs"
+                  : "bg-muted/40 text-muted-foreground border-transparent hover:bg-muted hover:text-foreground",
+              )}
+            >
+              {p.id === "custom" && <Calendar className="h-3 w-3" />}
+              {p.label}
+            </button>
+          );
+        })}
+      </div>
 
       {/* Custom Date/Time Range Controls */}
-      {seriesSpec && preset === "custom" && (
+      {preset === "custom" && (
         <div className="rounded-lg border bg-muted/30 p-2.5 space-y-2">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label className="space-y-1 text-[10px] text-muted-foreground block">
@@ -777,6 +758,11 @@ export function InspectorTrendChart({
 
       {/* Main Chart */}
       <div className={cn("w-full transition-all", expanded ? "h-72 sm:h-80" : "h-44")}>
+        {stats === null ? (
+          <div className="flex h-full items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
+            {loading ? "Reading history..." : (failed ?? "No readings recorded in this time")}
+          </div>
+        ) : (
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={points} margin={{ top: 8, right: 10, left: -4, bottom: 0 }}>
             <defs>
@@ -837,6 +823,7 @@ export function InspectorTrendChart({
             />
           </AreaChart>
         </ResponsiveContainer>
+        )}
       </div>
     </div>
   );

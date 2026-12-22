@@ -79,6 +79,19 @@ const DEFAULT_CLIMATE: ClimateControlConfig = {
   night_vent_enabled: true,
 };
 
+/** The mapped sensor behind each card, whose history Home Assistant keeps. */
+const SENSOR_FIELDS: Record<string, string> = {
+  "Air Temp": "air_temp_entity",
+  "Leaf Temp": "leaf_temp_entity",
+  "Root Zone Temp": "root_temp_entity",
+  "Humidity (RH)": "humidity_entity",
+  "Air VPD": "vpd_entity",
+  "Leaf VPD": "leaf_vpd_entity",
+  "CO₂ Level": "co2_entity",
+  "Canopy PPFD": "ppfd_entity",
+  "Air Velocity": "air_velocity_entity",
+};
+
 export function ClimatePage({
   overview,
   selectedRoomId,
@@ -223,7 +236,7 @@ export function ClimatePage({
     {
       label: "Canopy PPFD",
       value: env.ppfd_umol != null ? `${Math.round(env.ppfd_umol)} µmol` : "—",
-      sub: `Dimmer ${env.light_dimmer_pct ?? 0}% · Target ${Math.round(climateDraft.target_ppfd)}`,
+      sub: `Dimmer ${hwDraft.light_dimmer_entity ? (env.light_dimmer_pct ?? "—") : "—"}% · Target ${Math.round(climateDraft.target_ppfd)}`,
       icon: Sun,
       accent: "text-amber-400",
     },
@@ -237,7 +250,7 @@ export function ClimatePage({
     {
       label: "Air Velocity",
       value: env.air_velocity_ms != null ? `${env.air_velocity_ms.toFixed(2)} m/s` : "—",
-      sub: `Circ Fans ${env.circ_fan_pct ?? 0}% · Target ${climateDraft.target_air_velocity_ms} m/s`,
+      sub: `Circ Fans ${hwDraft.circ_fan_entity ? (env.circ_fan_pct ?? "—") : "—"}% · Target ${climateDraft.target_air_velocity_ms} m/s`,
       icon: Fan,
       accent: "text-sky-300",
     },
@@ -617,7 +630,7 @@ export function ClimatePage({
               <div className="space-y-1">
                 <div className="flex justify-between">
                   <span>Exhaust Vent Fan ({hwDraft.exhaust_fan_entity ?? "unmapped"})</span>
-                  <strong>{env.exhaust_fan_pct ?? 0}%</strong>
+                  <strong>{hwDraft.exhaust_fan_entity ? `${env.exhaust_fan_pct ?? "—"}%` : "—"}</strong>
                 </div>
                 <input
                   type="range"
@@ -642,7 +655,7 @@ export function ClimatePage({
               <div className="space-y-1">
                 <div className="flex justify-between">
                   <span>Canopy Circulation Fans ({hwDraft.circ_fan_entity ?? "unmapped"})</span>
-                  <strong>{env.circ_fan_pct ?? 0}%</strong>
+                  <strong>{hwDraft.circ_fan_entity ? `${env.circ_fan_pct ?? "—"}%` : "—"}</strong>
                 </div>
                 <input
                   type="range"
@@ -664,7 +677,7 @@ export function ClimatePage({
                 <div className="flex justify-between items-center">
                   <span>Canopy LED Dimmer ({hwDraft.light_dimmer_entity ?? hwDraft.lights_entity ?? "unmapped"})</span>
                   <div className="flex items-center gap-2">
-                    <strong>{env.light_dimmer_pct ?? 0}% ({Math.round(env.ppfd_umol ?? 0)} µmol)</strong>
+                    <strong>{hwDraft.light_dimmer_entity ? (env.light_dimmer_pct ?? "—") : "—"}% ({env.ppfd_umol != null ? Math.round(env.ppfd_umol) : "—"} µmol)</strong>
                     <Switch
                       checked={env.lights_on}
                       onCheckedChange={(v) =>
@@ -690,7 +703,7 @@ export function ClimatePage({
                 />
               </div>
 
-              {/* 21-Day Light Acclimation Ramp (from active F1 Light Acclimation automation) */}
+              {/* 21-Day Light Acclimation Ramp (lights step up over the first weeks) */}
               <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/25 p-2.5">
                 <div className="min-w-0">
                   <p className="text-xs font-semibold">
@@ -882,7 +895,7 @@ export function ClimatePage({
                   <Label className="text-[11px]">{label}</Label>
                   <Input
                     value={String(hwDraft[key] ?? "")}
-                    placeholder="e.g. climate.f1_ac"
+                    placeholder="e.g. climate.flower_ac"
                     onChange={(e) =>
                       setHwDraft({
                         ...hwDraft,
@@ -1105,8 +1118,13 @@ export function ClimatePage({
             <InspectorTrendChart
               key={activeSensor}
               title={`${activeSensor} History`}
+              source={
+                SENSOR_FIELDS[activeSensor]
+                  ? { roomId: room.id, sensor: SENSOR_FIELDS[activeSensor] }
+                  : undefined
+              }
               seriesSpec={{
-                current: m.value ?? m.target ?? 0,
+                current: m.value ?? null,
                 amplitude: m.amp,
                 seedOffset: m.seed,
                 minClamp: m.dMin,
@@ -1333,7 +1351,7 @@ export function ClimatePage({
                   <div className="space-y-1">
                     <div className="flex justify-between">
                       <span>Live Canopy Circulation Fans</span>
-                      <strong>{env.circ_fan_pct ?? 0}%</strong>
+                      <strong>{hwDraft.circ_fan_entity ? `${env.circ_fan_pct ?? "—"}%` : "—"}</strong>
                     </div>
                     <input
                       type="range"

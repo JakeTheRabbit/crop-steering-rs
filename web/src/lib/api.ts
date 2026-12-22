@@ -11,6 +11,8 @@ import type {
   CatchTestResult,
   ChangeLogEntry,
   ClimateControlConfig,
+  ControlMode,
+  DecisionRecord,
   DosingPump,
   ErrorCodeInfo,
   GrowPlan,
@@ -21,7 +23,10 @@ import type {
   ManualClimateCommand,
   OverviewResponse,
   PlannedIntent,
+  RawPoint,
   Room,
+  RunoffResponse,
+  ServerStatus,
   ShotEvent,
   SpotCheckRecord,
   StrainRecipe,
@@ -36,50 +41,130 @@ import type {
   ZoneParams,
 } from "./types";
 
-let staticDemoMode =
+/** A build or link that has no server at all: everything on screen is made up in the browser. */
+const staticDemoMode =
   import.meta.env.VITE_STATIC_DEMO === "1" ||
-  (typeof window !== "undefined" &&
-    (new URLSearchParams(window.location.search).get("demo") === "1" ||
-      window.location.hostname.endsWith(".github.io")));
+  (typeof window !== "undefined" && window.location.hostname.endsWith(".github.io"));
+
+/** Until a server has said it is the demo, nothing may be drawn that was not measured. */
+let serverIsDemo = false;
 
 export function isStaticDemo(): boolean {
   return staticDemoMode;
 }
 
-async function req<T>(
-  path: string,
-  fallback: () => Promise<T>,
-  init?: RequestInit,
-): Promise<T> {
-  if (staticDemoMode) {
-    return fallback();
-  }
-  try {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-      ...init,
-    });
-    const contentType = res.headers.get("content-type") ?? "";
-    if (!contentType.includes("application/json")) {
-      staticDemoMode = true;
-      return fallback();
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
-    }
-    return data as T;
-  } catch (err) {
-    if (err instanceof TypeError) {
-      staticDemoMode = true;
-      return fallback();
-    }
-    throw err;
+/** True only where made-up readings are expected: the static demo and a server run with --demo. */
+export function isDemoData(): boolean {
+  return staticDemoMode || serverIsDemo;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
   }
 }
 
+/** Relative to the page, so it also works under Home Assistant's ingress path. */
+function address(path: string): string {
+  return new URL(`.${path}`, document.baseURI).toString();
+}
+
+export function socketAddress(): string {
+  return address("/api/ws").replace(/^http/, "ws");
+}
+
+async function req<T>(
+  path: string,
+  demo: () => Promise<T>,
+  init?: RequestInit,
+): Promise<T> {
+  if (staticDemoMode) return demo();
+  let res: Response;
+  try {
+    res = await fetch(address(path), {
+      headers: { "Content-Type": "application/json" },
+      ...init,
+    });
+  } catch {
+    throw new ApiError("The controller does not answer", 0, "offline");
+  }
+  const json = (res.headers.get("content-type") ?? "").includes("application/json");
+  const data = json ? await res.json().catch(() => null) : null;
+  if (!res.ok) {
+    throw new ApiError(data?.error || `Request failed (${res.status})`, res.status, data?.code);
+  }
+  if (data === null) throw new ApiError("The controller gave an unreadable answer", res.status);
+  return data as T;
+}
+
+const noServer = (): Promise<never> =>
+  Promise.reject(new ApiError("Not part of the browser demo", 0));
+
+/** What a person sets on a dosing pump. The server keeps the rest. */
+export type DosingPumpSetupBody = Omit<
+  DosingPump,
+  "id" | "room_id" | "prime_active" | "last_dose_at" | "calibrated_ml_per_s"
+> & { calibrated_ml_per_s: number | null };
+
 export const api = {
-  overview: () => req<OverviewResponse>("/api/overview", () => demoApi.overview()),
+  overview: async () => {
+    const data = await req<OverviewResponse>("/api/overview", () => demoApi.overview());
+    serverIsDemo = data.demo_mode;
+    return data;
+  },
+
+  status: () => req<ServerStatus>("/api/status", noServer),
+
+  login: (token: string) =>
+    req<{ ok: boolean }>("/api/login", noServer, {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+
+  setControlMode: (
+    roomId: string,
+    body: { mode: ControlMode; confirm?: string; other_controller_is_off?: boolean },
+  ) =>
+    req<{ room: Room }>(`/api/rooms/${roomId}/control-mode`, noServer, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  decisions: (roomId: string, hours = 24, limit = 100) =>
+    req<{ decisions: DecisionRecord[] }>(
+      `/api/rooms/${roomId}/decisions?events=true&hours=${hours}&limit=${limit}`,
+      () => Promise.resolve({ decisions: [] }),
+    ),
+
+  runoff: (roomId: string) =>
+    req<RunoffResponse>(`/api/rooms/${roomId}/runoff`, () =>
+      Promise.resolve({ sump_power_entity: null, sump: null }),
+    ),
+
+  comparePython: (roomId: string, hours = 24) =>
+    req<{ report: string }>(`/api/rooms/${roomId}/compare?hours=${hours}`, noServer),
+
+  importPython: (body: {
+    room?: string;
+    options?: unknown;
+    write?: boolean;
+    replace?: boolean;
+    incomplete?: boolean;
+  }) =>
+    req<{ room_id: string; saved: boolean; report: string; missing: string[] }>("/api/import/python", noServer, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  sensorHistory: (roomId: string, sensor: string, hours: number) =>
+    req<{ entity_id: string | null; points: RawPoint[] }>(
+      `/api/rooms/${roomId}/history?sensor=${sensor}&hours=${Math.min(744, Math.max(1, Math.ceil(hours)))}`,
+      () => Promise.resolve({ entity_id: null, points: [] }),
+    ),
 
   createRoom: (body: {
     name: string;
@@ -308,6 +393,21 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
 
+  createDosingPump: (roomId: string, body: DosingPumpSetupBody) =>
+    req<{ pump: DosingPump }>(`/api/rooms/${roomId}/dosing`, noServer, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateDosingPump: (roomId: string, pumpId: string, body: DosingPumpSetupBody) =>
+    req<{ pump: DosingPump }>(`/api/rooms/${roomId}/dosing/${pumpId}`, noServer, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  removeDosingPump: (roomId: string, pumpId: string) =>
+    req<{ ok: boolean }>(`/api/rooms/${roomId}/dosing/${pumpId}`, noServer, { method: "DELETE" }),
+
   calibratePump: (
     roomId: string,
     pumpId: string,
@@ -322,7 +422,7 @@ export const api = {
 
   zoneDetail: (roomId: string, zoneId: number, hours = 24) =>
     req<ZoneDetailResponse>(
-      `/api/rooms/${roomId}/zones/${zoneId}?hours=${hours}`,
+      `/api/rooms/${roomId}/zones/${zoneId}?hours=${Math.min(168, Math.ceil(hours))}`,
       () => demoApi.zoneDetail(roomId, zoneId),
     ),
 
@@ -541,7 +641,7 @@ export const api = {
   saveSettings: (
     body: Partial<AppSettings> & { ha_token?: string; ai_api_key?: string },
   ) =>
-    req<{ settings: AppSettings }>(
+    req<{ settings: AppSettings; restart_required?: boolean }>(
       "/api/settings",
       () => demoApi.saveSettings(body),
       { method: "PUT", body: JSON.stringify(body) },
@@ -556,7 +656,7 @@ export const api = {
   },
 
   testHaConnection: (ha_url: string, ha_token?: string) =>
-    req<{ connected: boolean }>(
+    req<{ connected: boolean; problem?: string | null }>(
       "/api/ha/test",
       () => demoApi.testHaConnection(),
       { method: "POST", body: JSON.stringify({ ha_url, ha_token }) },

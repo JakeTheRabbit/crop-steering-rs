@@ -10,7 +10,7 @@ export type SafetyLabel =
   | "ec_unknown"
   | "approaching_saturation"
   | "approaching_ec_limit"
-  | "over_saturation"
+  | "over_saturated"
   | "ec_limit_exceeded";
 
 export interface TwoPointCalibration {
@@ -35,6 +35,8 @@ export interface SetpointSuggestion {
 }
 
 export interface HardwareMapping {
+  sump_power_entity?: string | null;
+  other_controller_switch_entity?: string | null;
   pump_entity: string | null;
   pump_power_switch_entity?: string | null;
   pump_power_sensor_entity?: string | null;
@@ -355,6 +357,62 @@ export interface AiAskAnswer {
   cost_usd: number;
 }
 
+export type ControlMode = "shadow" | "live";
+
+export interface RawPoint {
+  ts: number;
+  value: number | null;
+}
+
+export interface SumpStatus {
+  checked_at: string | null;
+  running: boolean | null;
+  last_run_at: string | null;
+  runs_today: number;
+  litres_per_run: number | null;
+  litres_per_run_source: string;
+  /** "learning", "unresolvable", or the runoff percentage. */
+  estimate: number | string | null;
+}
+
+export interface RoomRuntime {
+  last_pass_at: string | null;
+  control_note: string;
+  sump: SumpStatus;
+}
+
+export interface RunoffResponse {
+  sump_power_entity: string | null;
+  sump: SumpStatus | null;
+}
+
+/** One pass's decision for one zone. */
+export interface DecisionRecord {
+  at: string;
+  room_id: string;
+  zone_id: number;
+  control_mode: ControlMode;
+  phase_before: Phase;
+  phase: Phase;
+  fire: boolean;
+  kind: string;
+  reason: string;
+  size_pct: number;
+  duration_s: number;
+  litres: number;
+  blocked_by: string | null;
+  outcome: "idle" | "held" | "fired" | "would_fire" | "failed";
+}
+
+export interface ServerStatus {
+  version: string;
+  demo_mode: boolean;
+  shadow: boolean;
+  backend_connected: boolean;
+  backend_problem: string | null;
+  now: string;
+}
+
 export interface Room {
   id: string;
   name: string;
@@ -392,6 +450,9 @@ export interface Room {
   hardware: HardwareMapping;
   env: RoomEnvironment;
   last_heartbeat: string;
+  timezone?: string;
+  control_mode?: ControlMode;
+  runtime?: RoomRuntime;
 }
 
 export interface ZoneParams {
@@ -483,6 +544,8 @@ export interface ZoneLiveState {
   phase_minutes: number;
   minutes_since_shot: number;
   last_shot_at: string | null;
+  /** True while last_shot_at only marks when watching began, not a real shot. */
+  last_shot_is_anchor?: boolean;
   safety: SafetyLabel;
   status_label: string;
   last_reason: string;
@@ -494,6 +557,8 @@ export interface ZoneLiveState {
   next_shot_s: number;
   valve_open: boolean;
   backed_up?: boolean;
+  /** Moisture readings with their times, oldest first. */
+  vwc_window?: [string, number][];
   last_suggestion?: SetpointSuggestion | null;
 }
 
@@ -774,6 +839,15 @@ export interface DosingPump {
   stock_capacity_l: number;
   target_ml_per_100l: number;
   last_dose_at: string | null;
+  /** Reads on, or a text starting with dosing_prefix, while the pump runs. */
+  dosing_entity?: string | null;
+  dosing_prefix?: string | null;
+  flow_entity?: string | null;
+  max_ml?: number | null;
+  max_daily_ml?: number | null;
+  restore_volume?: boolean;
+  calibrated_at?: string | null;
+  calibration_max_age_days?: number | null;
 }
 
 export interface ChangeLogEntry {
@@ -813,6 +887,8 @@ export interface RoomBundle {
 
 export interface OverviewResponse {
   demo_mode: boolean;
+  /** The server was started with --shadow: no room can go live. */
+  shadow?: boolean;
   safety: {
     status: string;
     unsafe_count: number;
