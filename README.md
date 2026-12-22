@@ -1,15 +1,15 @@
 # Crop Steering (`crop-steering-rs`)
 
-**A fast, single-binary Rust crop steering & precision substrate irrigation engine for Home Assistant — with an embedded shadcn/ui dashboard, instant Digital Twin backtester, Plant Stress & Hardware Anomaly Radar, Golden-Run Ghost Overlay, Mobile Floor Mode, and Full Autonomous AI Control.**
+**A crop steering and irrigation controller for Home Assistant: one Rust program with its dashboard built in. It can run beside the Python controller and only watch, until you hand a room over.**
 
 [![Live Interactive Demo](https://img.shields.io/badge/Live%20Demo-Launch%20Interactive%20App-10b981?style=for-the-badge)](https://jaketherabbit.github.io/crop-steering-rs/)
-[![Rust Workspace](https://img.shields.io/badge/Rust-6%20Crates%20%7C%2042%20Tests-orange?style=for-the-badge&logo=rust)](#architecture)
+[![Rust Workspace](https://img.shields.io/badge/Rust-6%20Crates-orange?style=for-the-badge&logo=rust)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
 > **[Launch the Live Full Interactive Demo → `https://jaketherabbit.github.io/crop-steering-rs/`](https://jaketherabbit.github.io/crop-steering-rs/)**
-> Runs 100% interactively in your browser — explore the 5 Athena Strain Recipes down to every hour of every day, control Room Climate (AC PID, Dehumidifiers, CO₂, Venting, Canopy Dimmer), backtest strategies in the Digital Twin, run a 30s Emitter Catch Test in Floor Mode, pin a Golden Run, and run AI Control cycles.
+> Runs in your browser on made-up rooms and readings. Explore the 5 Athena Strain Recipes down to every hour of every day, control Room Climate (AC PID, Dehumidifiers, CO₂, Venting, Canopy Dimmer), backtest strategies in the Digital Twin, run a 30s Emitter Catch Test in Floor Mode, pin a Golden Run, and run AI Control cycles.
 
-**[What's Different](#how-it-differs)** · **[Full Feature List & Screenshots](#full-feature-list-with-screenshots)** · **[Video Walkthroughs](#video-walkthroughs)** · **[Quick Start](#quick-start)** · **[Architecture](#architecture)**
+**[What's Different](#how-it-differs)** · **[Full Feature List & Screenshots](#full-feature-list-with-screenshots)** · **[Video Walkthroughs](#video-walkthroughs)** · **[Quick Start](#quick-start)** · **[Beside the Python Controller](#try-it-safely-beside-the-python-controller)** · **[Architecture](#architecture)**
 
 ![Crop Steering Overview Dashboard (Dark Mode)](docs/media/01-overview-dark.png)
 
@@ -19,33 +19,34 @@
 
 ### `crop-steering-rs` vs. Original `ha-irrigation-strategy`
 
-`crop-steering-rs` keeps 100% of the P0–P3 substrate physics, safety invariants, and `CS-1xx`–`CS-9xx` error semantics of the original Python/TypeScript stack while eliminating its operational complexity and adding capabilities no DIY or commercial controller ships today:
+The P0–P3 logic, safety checks and `CS-xxx` codes follow the Python controller, release 3.22.1. It is the
+reference: where the two differ, this one is wrong, unless it is the safer of the two. This controller is new and has
+far fewer hours on real rooms than the Python one, so [run them side by side first](#try-it-safely-beside-the-python-controller).
 
-| Capability | Original `ha-irrigation-strategy` | **`crop-steering-rs` (This Repo)** |
+| | `ha-irrigation-strategy` | **`crop-steering-rs`** |
 | --- | --- | --- |
-| **Runtime & Deployment** | ~198k lines across Python HA custom component + separate Python backend + Node MCP server + React frontend | **Single compiled Rust binary** (`crop-steering`) with embedded shadcn/ui + SQLite + single Rust MCP binary (`crop-steering-mcp`) — **~90% smaller codebase**, `<20 MB` RAM |
-| **Engine Purity & Speed** | Python decision loop + duplicated generated modules | Pure zero-I/O Rust crate (`crates/engine`) verified by **42 unit, parity & safety tests**; 24h backtests run in **`<5 ms`** |
-| **Crash & Power-Loss Safety** | Python HA custom component + in-process state | **SQLite write-ahead active-shot log (`CS-308`/`CS-309`)** + zero-dependency Home Assistant YAML blueprint (**`CS-617` external dead-man watchdog**) |
-| **Strategy Testing ("What-If")** | Edit live targets and wait 24–48h to see what happens | **Instant Digital Twin Backtester** — replay 24h room telemetry through `decide()` before touching a valve, diff L/day & EC, then promote with 1-click revert |
-| **Plant & Hardware Diagnostics** | Basic probe stale/flat & flow alerts | **0–100 Zone Health Radar** — detects stomatal closure under high VPD, overnight weeping solenoids, hydrophobic channeling, probe drift & virtual runoff/salt mass-balance (`g/day`) |
-| **Batch Repeatability** | Manual run comparison numbers | **Golden-Run Ghost Overlay** (dashed reference curve + live `% vs Golden` drift pill on Zone charts) + **portable Cultivar Recipe JSON** export/import |
-| **Room-Floor Workflows** | Desktop-oriented settings pages | **Mobile "Walk-the-Room" Floor Mode** — QR bench deep-links, guided 15/30/60s Emitter Catch Tests (1-click flow update) & handheld runoff spot-checks |
-| **Autonomous AI Control** | External scripts / separate advisory layer | **Built-in 8-judge AI Control** with granular per-room powers, Dry-Run shadow mode, dual-phrasing consensus, USD/call budget caps, automatic rescue rollback (`CS-404`), and Anthropic / OpenRouter / Ollama / offline deterministic providers |
-| **Dashboard UI** | Custom component frontend | Crisp, zero-clutter **shadcn/ui** (Tailwind v4 + Recharts), Light/Dark mode, `Ctrl+K` quick jump, and a full static GitHub Pages interactive demo |
+| **What you install** | A Home Assistant integration and a controller add-on | One program, `crop-steering`, with the dashboard and SQLite inside. A second one, `crop-steering-mcp`, is optional |
+| **Settings live in** | Home Assistant entities | Its own database. Rooms can be imported from the Python system |
+| **After a crash** | The integration closes a valve the controller left open (`CS-617`) | The next start closes it, from a shot log written before the valve opens (`CS-308`, `CS-309`). An optional [Home Assistant automation](#home-assistant-watchdog-cs-617) closes it while the program is down |
+| **Trying a change** | Change a target and watch | **Forecast** replays the recorded day with the new targets first |
+| **Handing over** | | Every room starts in **shadow**: decisions are logged, nothing is switched |
 
 ### `crop-steering-rs` vs. Commercial Controllers (AROYA / Growlink / TrolMaster)
 
 - **Zero monthly SaaS fees or cloud lock-in** — runs locally on a Raspberry Pi, NUC, Home Assistant OS host, or Docker container with your own SQLite database.
 - **Bring any Home Assistant hardware** — works with TEROS 12 / Aroya-compatible SDI-12 probes, ESPHome, Shelly/Sonoff/Zigbee/Z-Wave relays, totalizer flow meters, and peristaltic dosing pumps.
-- **Hardware safety is strictly code-owned** — neither AI judges nor MCP clients can bypass kill switches, fault latches, readback verification, daily caps, or the external HA dead-man watchdog.
+- **Safety is not up to the AI**: neither the AI judges nor MCP clients can get past kill switches, fault latches, valve read-back or daily caps.
 
 ---
 
 ## Full Feature List (With Screenshots)
 
+The screenshots show the demo. Its rooms, readings and harvests are made up. A live install shows only what your
+sensors reported, and a dash where nothing is known.
+
 ### 1. Multi-Room Live Overview, Safety Bar & Light/Dark Theme
 - **At-a-glance facility strip** across all rooms (Flower, Veg, Propagation) with live VPD, air temp/RH, feed tank level/EC/pH, lights-on state, and per-zone floating cards (VWC, Pore EC, Phase `P0–P3`, daily L, shot count, and safety badge).
-- **Persistent Top Safety Bar** with confirmed **Room Watering** toggle, **Stop All** emergency kill button (closes every zone valve → main line → pump), **`Ctrl+K` Quick Jump** command palette, and built-in **`+30m` Demo Simulator** step.
+- **Persistent Top Safety Bar** with confirmed **Room Watering** toggle, **Stop All** emergency kill button (closes every zone valve → main line → pump), **`Ctrl+K` Quick Jump** command palette, and, in the demo, a **`+30m`** step.
 - **Full Light & Dark Theme** with neutral shadcn/ui zinc tokens and tabular numerals.
 
 ![Overview Dark Mode](docs/media/01-overview-dark.png)
@@ -54,7 +55,7 @@
 ---
 
 ### 2. Instant "What-If" Digital Twin Backtester & Plant Stress / Mass-Balance Radar
-- **Zero-risk Strategy Backtester (`crates/engine/src/twin.rs`)**: Replay the last 24 hours of real room telemetry through the exact pure Rust `decide()` engine in `<5 ms`. Compare **Actual vs. Simulated VWC, Pore EC, and shot bars**, inspect side-by-side Baseline vs. Proposed KPIs (`L/day`, `mL/plant`, `shots`, `overnight dryback`, `end EC`, and guardrail flags), try 1-click presets (*Generative Push*, *Vegetative Bulk*, *EC Flush Relief*), and **Promote to Live Targets** with 1-click audit revert.
+- **Strategy Backtester (`crates/engine/src/twin.rs`)**: Replay the last 24 hours of real room telemetry through the same `decide()` the controller runs. Compare **Actual vs. Simulated VWC, Pore EC, and shot bars**, inspect side-by-side Baseline vs. Proposed KPIs (`L/day`, `mL/plant`, `shots`, `overnight dryback`, `end EC`, and guardrail flags), try 1-click presets (*Generative Push*, *Vegetative Bulk*, *EC Flush Relief*), and **Promote to Live Targets** with 1-click audit revert.
 - **Plant Stress, Hardware Anomaly & Salt Mass-Balance Radar (`crates/engine/src/radar.rs`)**: Continuous **0–100 Health Score** per zone detecting:
   - **Stomatal Closure / Root Stress**: High VPD under lights while VWC uptake stalls (`<0.35 pts/h`).
   - **Weeping / Leaking Solenoid**: Overnight VWC creeping up with zero commanded shots.
@@ -70,7 +71,7 @@
 - **Interactive 24h VWC & Pore EC Curve** with shaded P2 maintenance band, Field Capacity & Rescue Floor reference lines, and an inline **Zone Health Radar & Mass-Balance** bar.
 - **Golden-Run Ghost Overlay**: Toggle your room's pinned Golden harvest curve as a translucent purple dashed reference line right on top of today's live telemetry, complete with a live **`% vs Golden`** drift pill.
 - **Why / Next Action** panel translating the Rust engine's `waiting_for()` conditions into plain English (exact thresholds, countdowns, and next routine shot size in L, %, and seconds).
-- **11-Check Fail-Closed Safety Guard Chain** showing live pass/fail status before opening any solenoid (`room_active`, `hardware_fault_latch`, `dosing_hold`, `kill_switch`, `zone_enabled`, `manual_override`, `valve_mapped`, `external_holds`, `waste_valve`, `tank_level`, `feed_band`, `max_shot_cap`), plus fused probe diagnostics and confirmed **Test Shot** modal.
+- **Fail-Closed Safety Guard Chain** showing live pass/fail status before opening any solenoid (`room_active`, `hardware_fault_latch`, `dosing_hold`, `kill_switch`, `zone_enabled`, `manual_override`, `valve_mapped`, `external_holds`, `waste_valve`, `tank_level`, `feed_band`, `max_shot_cap`), plus fused probe diagnostics and confirmed **Test Shot** modal.
 
 ![Zone Detail 24h Curve, Golden Ghost Overlay and Health Radar](docs/media/03-zone-detail.png)
 
@@ -153,8 +154,8 @@
 ---
 
 ### 12. Home Assistant Integration & External `CS-617` Dead-Man Watchdog Blueprint
-- Connect directly to Home Assistant with live entity autocomplete search (`switch.*`, `sensor.*`, `light.*`, `input_text.*`), connection tester, and room creation wizard (new rooms always initialize with **Watering OFF**).
-- **Zero-dependency External Dead-Man Watchdog (`CS-617`)**: Ships [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) with 1-click Copy right in Settings. If the host loses power or crashes mid-shot, Home Assistant independently closes zone valves → main line → pump after `duration + grace_seconds`.
+- Connect directly to Home Assistant with live entity autocomplete search (`switch.*`, `sensor.*`, `light.*`, `input_text.*`), connection tester, and room creation wizard (new rooms start in **shadow** with **watering off**).
+- **Zero-dependency External Dead-Man Watchdog (`CS-617`)**: [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml), with a copy button in Settings. If this program stops mid-shot, Home Assistant closes the zone valve, main line and pump itself once the shot's length plus a grace time has passed. It needs Home Assistant to be running, so it does not cover a power cut to both.
 
 ![Home Assistant Settings and Watchdog Blueprint](docs/media/08-settings-watchdog.png)
 
@@ -169,14 +170,14 @@
 ---
 
 ### 14. Full Room Environmental Sensors & Home Assistant Climate Control (AC PID, Dehus, CO₂, Venting, Dimmer)
-- **Complete Room Sensor Suite**: Air Temp, Leaf IR Temp, Root Zone Temp, Humidity (RH), Dew Point, Air VPD, **Leaf VPD**, CO₂ (`ppm`), Canopy PPFD (`µmol/m²/s`), **DLI (`mol/m²/d`)**, Air Velocity (`m/s`), and Light Cycle / Dimmer %.
+- **Complete Room Sensor Suite**: Air Temp, Leaf Temp (estimated from the air when there is no leaf sensor), Root Zone Temp, Humidity (RH), Dew Point, Air VPD, **Leaf VPD**, CO₂ (`ppm`), Canopy PPFD (`µmol/m²/s`), **DLI (`mol/m²/d`)**, Air Velocity (`m/s`), and Light Cycle / Dimmer %.
 - **Closed-Loop Home Assistant Environmental Control (`crates/engine/src/climate.rs` & `crates/controller/src/climate.rs`)**:
   - **AC / HVAC PID Controller** (`climate.*` with configurable `Kp/Ki/Kd`, setpoint trim, and anti-short-cycling)
   - **Staged Dehumidifiers (Stage 1 + Stage 2) & Mutually Exclusive Humidifier** (`humidifier.*` / `switch.*`)
   - **CO₂ Injection with Lights-On, Exhaust-OFF & Hard Ceiling (`1800 ppm`) Safety Interlocks**
   - **Negative-Pressure Room Venting** (Exhaust + Intake ratio + Canopy Circulation fans + Night RH purge)
   - **Canopy LED Dimmer & Thermal Protection** (auto-dims lights at `31.5°C` and shuts off at `34.5°C`)
-  - **1-Click Home Assistant Auto-Discovery** (`POST /api/rooms/{room_id}/ha/discover-climate`) that scans your HA instance and maps all 20 environmental sensors & actuators automatically, plus **Hourly Strain Recipe Auto-Follow**.
+  - **1-Click Home Assistant Auto-Discovery** (`POST /api/rooms/{room_id}/ha/discover-climate`) that suggests which of your entities are the room's climate sensors and equipment, plus **Hourly Strain Recipe Auto-Follow**.
 
 ![Climate and Environmental Control Dashboard](docs/media/17-climate-control.png)
 
@@ -184,7 +185,7 @@
 
 ### 15. Tap-Anywhere In-Situ Metric Inspectors · Multi-Timeline Graphs (`1h → 1m` + Custom) & Live Controls
 - **Every Metric & Sensor Card Is Tappable**: Tap any card on **Climate** (all 10 environmental sensors), **Dosing** (Reservoir Level, Feed EC, Feed pH, every Stock Pump), **Overview** (KPIs & Room Hero pills), or **Zone Detail** (VWC, Pore EC, Water Today, Next Shot) to open a contextual slide-up bottom sheet (mobile) or analytical modal (desktop).
-- **Interactive Multi-Timeline Graph Picker**: Switch any metric instantly between **`1h` · `2h` · `8h` · `24h` · `48h` · `72h` · `1w` · `2w` · `1m` · `Custom` (From/To date & time + quick spans)** with live **Min / Avg / Max / % In Band** summary stats, visual **Optimal Range Band Gauge**, agronomic tooltips, **Expand / Compact** wide graph mode, and **in-situ controls** (safety bands, CS-901 cutoff, PID targets, dimmers, fan sliders, and 1-tap calibration/dosing shortcuts).
+- **Interactive Multi-Timeline Graph Picker**: Drawn from recorded readings, so a new install starts empty. Switch any metric between **`1h` · `2h` · `8h` · `24h` · `48h` · `72h` · `1w` · `2w` · `1m` · `Custom` (From/To date & time + quick spans)** with live **Min / Avg / Max / % In Band** summary stats, visual **Optimal Range Band Gauge**, agronomic tooltips, **Expand / Compact** wide graph mode, and **in-situ controls** (safety bands, CS-901 cutoff, PID targets, dimmers, fan sliders, and 1-tap calibration/dosing shortcuts).
 
 | Mobile In-Situ Feed EC Inspector (`72h`) | Wide Climate Timeline Graph (`1w` · Expanded) |
 | :---: | :---: |
@@ -193,7 +194,9 @@
 ---
 
 ### 16. Grow Scheduler · Perpetual Multi-Room Harvest Gantt
-- **Full Facility Cycle Planning**: Visualizes every batch across **Rooting (14d) → Veg (14d) → Reset (3d) → Flower (56–70d) → Dry (14d) → Trim (7d)** with a live **Today** marker, `Day / Week / Month / 6 Mo` zoom levels, and room filters (`All`, `F1`, `F2`).
+The plan is kept in the browser you made it in. Use JSON Export to move it.
+
+- **Full Facility Cycle Planning**: Visualizes every batch across **Rooting (14d) → Veg (14d) → Reset (3d) → Flower (56–70d) → Dry (14d) → Trim (7d)** with a live **Today** marker, `Day / Week / Month / 6 Mo` zoom levels, and room filters (`All`, `Flower A`, `Flower B`).
 - **Tap-to-Edit & Cascade Shift**: Click any phase bar to adjust start date or duration and optionally cascade-shift downstream phases automatically, plus automatic **Flower & Dry/Trim overlap conflict detection**.
 - **Upcoming 45-Day Facility Milestones**: Auto-computes upcoming flips, Day-21 defoliations, ripen/flush transitions, room resets, and harvests, with JSON Export/Import and direct links into the Athena Strain Recipe Library.
 
@@ -210,7 +213,9 @@
 
 ---
 
-### 18. Grow Analytics · Compare Runs with Synchronized Time-Lapse & Sensor Graphs Underneath
+### 18. Grow Analytics · Compare Runs with Synchronized Time-Lapse & Sensor Graphs Underneath (demo only)
+This page works on sample harvests and is shown only in the demo.
+
 - **Dual Side-by-Side Canopy Time-Lapse Replay (`Run A` vs. `Run B`)**: Locks two runs from different dates onto a single shared integer **Grow Day (`1 → N`)** playhead with real local frame uploads, Home Assistant snapshot URL templates (`{run}`, `{day}`, `{date}`), or the built-in stage-accurate procedural canopy simulator, complete with live per-day telemetry HUD (`VWC`, `Dryback`, `Pore EC`, `Air Temp`, `VPD`, `PPFD`).
 - **Premiere-Style Timeline Scrubber & Milestone Pins**: Play/Pause (`Space`), `1 / 4 / 10 d/s` speeds, `-1d / +1d` frame stepping (`←` / `→`), Stretch/Bulk/Ripen stage bar, clickable milestone pins (`D1 Flip`, `D14 Stretch`, `D21 Defol`, `D35 Mid Bulk`, `D49 Peak Resin`, `D60 Ripen`), and a full-screen side-by-side frame lightbox.
 - **Bi-Directional Synchronized Sensor Graphs Underneath**: Four toggleable full-width comparison graphs (**VWC & Dryback**, **Pore & Feed EC**, **Air Temp & VPD**, **PPFD & CO₂**) overlaid solid (`Run A`) vs. dashed (`Run B`) with a live vertical playhead cursor — clicking any day on any sensor graph immediately seeks both canopy time-lapse viewports.
@@ -245,13 +250,14 @@ crop-steering-rs/
 │   │                # Vmax learner, calibration, timers, units, CS-1xx..CS-9xx catalog
 │   ├── store/       # Bundled SQLite persistence (WAL mode): rooms, zones, telemetry,
 │   │                # active_shots (CS-308), shots, runs (Golden), spot_checks, AI ledger
-│   ├── ha/          # Home Assistant REST client (with switch readback) + DemoSimulator
+│   ├── ha/          # Home Assistant REST client, the shadow backend that only logs, and the demo
 │   ├── controller/  # Async scheduler, startup crash recovery, fail-closed guard chain,
 │   │                # priority shot queue, live dosing/timers, 8-judge AI Control loop
 │   ├── server/      # Axum HTTP + WebSocket API + rust-embed static shadcn/ui bundle
 │   └── mcp/         # Read-only + preview Rust MCP server (stdio JSON-RPC)
 ├── web/             # React 19 + TypeScript + Tailwind v4 + shadcn/ui + static demo client
-├── ha-blueprint/    # External Home Assistant CS-617 dead-man watchdog YAML blueprint
+├── ha-blueprint/    # Home Assistant automation that closes a valve left open (CS-617)
+├── addon/           # Home Assistant add-on
 └── docs/media/      # Retina screenshots & walkthrough videos
 ```
 
@@ -262,55 +268,105 @@ crop-steering-rs/
 ### Try Instantly Online (No Install)
 Open **[https://jaketherabbit.github.io/crop-steering-rs/](https://jaketherabbit.github.io/crop-steering-rs/)** in any desktop or mobile browser.
 
-### Run Locally (Built-In Physics Demo Simulator)
+### Run the Demo on Your Machine
+
+You need Rust and Node 24.
 
 ```bash
-# 1. Build the embedded shadcn/ui frontend
-cd web && npm install && npm run build && cd ..
-
-# 2. Launch the single Rust server (http://127.0.0.1:8080)
-cargo run --bin crop-steering
+cd web && npm ci && npm run build && cd ..
+cargo run --release --bin crop-steering -- --demo      # http://127.0.0.1:8080
 ```
 
-### Connect Live to Home Assistant
+The demo runs only when you ask for it, and keeps its own database (`data/demo.db`).
+
+### Connect to Home Assistant
+
+Make a long-lived access token in Home Assistant (your profile, **Security**) and save it in a file only you can read.
 
 ```bash
-cargo run --bin crop-steering -- \
-  --host 0.0.0.0 \
-  --port 8080 \
+cargo run --release --bin crop-steering -- \
+  --shadow \
   --ha-url http://homeassistant.local:8123 \
-  --ha-token YOUR_LONG_LIVED_ACCESS_TOKEN
+  --ha-token-file ~/ha-token.txt
 ```
+
+- `--shadow` stops this program from switching anything, whatever a room is set to.
+- If Home Assistant cannot be reached, the dashboard says so and nothing is watered.
+- The dashboard answers only on this machine. To open it to your network, add `--host 0.0.0.0` and set
+  `CROP_STEERING_TOKEN` to a random text of 16 characters or more. The dashboard then asks for it.
+- To stop, press Ctrl+C once and wait: it closes any valve it has open first.
 
 ### Docker Compose
 
+Put `CROP_STEERING_TOKEN`, `HA_URL` and `HA_TOKEN` in a file called `.env`, then run `docker compose up --build`.
+It starts in shadow. To let rooms go live, add `CROP_STEERING_SHADOW=false`.
+
+### Home Assistant Add-on
+
+Add this repository in the app store of **Settings → Apps** (older versions: **Add-ons**) and install **Crop Steering**. It needs no
+tokens, starts in shadow, and can be installed next to the Python add-on. See [addon/DOCS.md](addon/DOCS.md).
+
+### MCP Server
+
+Reads the database and previews changes. It cannot switch hardware or change a setting.
+
 ```bash
-docker compose up --build
+cargo run --release --bin crop-steering-mcp -- --db data/crop-steering.db
 ```
 
-### Rust MCP Server (Read-Only + Preview)
+### Home Assistant Watchdog (`CS-617`)
 
-```bash
-cargo run --bin crop-steering-mcp -- --db data/crop-steering.db
-```
+1. In Home Assistant, make a text helper (`input_text`) for each room, with a maximum length of 255.
+2. Import [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml), or copy it from the **Settings** page.
+3. Make one automation from it per room, and enter the helper as the room's watchdog helper.
 
-### Home Assistant External Dead-Man Watchdog (`CS-617`)
+---
 
-1. Create an `input_text` helper in Home Assistant (e.g., `input_text.f1_active_shot`, max length `255`).
-2. Import [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml) into Home Assistant (or copy it from **Settings → External HA Watchdog Blueprint** in the UI).
-3. Map the helper on your room's `watchdog_helper_entity`.
+## Try It Safely Beside the Python Controller
+
+Two controllers on one pump can flood a room. In shadow this one makes every decision and logs it, but switches nothing,
+so the Python controller keeps watering as before.
+
+1. **Start with `--shadow`** (the add-on does already) and connect it to the same Home Assistant.
+2. **Import the room.** On the **Settings** page use **Import a Room from the Python Controller**, or
+   (with the same `--ha-url` and `--ha-token-file` as above):
+
+   ```bash
+   crop-steering import-python            # shows what it would create
+   crop-steering import-python --write    # saves the room
+   ```
+
+   It only reads Home Assistant, and guesses nothing: a room with something missing is not saved. Walk the room with the
+   list it prints: each zone's valve, moisture and EC sensors, and flow.
+3. **Switch the room's watering on here.** In shadow that waters nothing. It lets the controller log the shots it *would*
+   have fired.
+4. **Compare for at least a week**, with the room's **Compare** button or:
+
+   ```bash
+   crop-steering compare --room ROOM_ID --hours 24
+   ```
+
+   It sets each shot this controller would have fired beside the ones the Python controller gave. It says for how
+   many hours it had data from both: only that time is judged. Look into every
+   difference you cannot explain. In shadow this controller sees the moisture that the Python controller's shots made, so
+   the two will not match shot for shot.
+5. **Hand over one room.** Switch the Python controller off for that room, restart this one without `--shadow`, and press
+   **Go live** on the room. It asks for the room's name, and refuses while the Python controller's switch still reads on.
+   Stay in the room for the first shots.
+
+To go back, set the room to shadow, check that its valves are closed, then switch the Python controller on again.
 
 ---
 
 ## Verification
 
 ```bash
-# Run all 42 Rust unit, engine parity, digital twin, radar & controller safety tests
 cargo test --workspace
-
-# Typecheck & build the shadcn/ui frontend
+cargo clippy --workspace --all-targets -- -D warnings
 cd web && npm run build
 ```
+
+No test needs Home Assistant or real equipment.
 
 ## Safety Notice
 

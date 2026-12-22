@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml picks the version.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      # No web/dist here on purpose: a fresh clone must compile without Node.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      # Typechecks, then builds.
+      - run: npm run build
+        working-directory: web
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [rust, web]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server image
+        run: docker build -t crop-steering .
+      - name: It starts, answers and stops
+        run: |
+          docker run -d --name cs -e CROP_STEERING_DEMO=true -e CROP_STEERING_TOKEN=ci-token-ci-token-ci crop-steering
+          for i in $(seq 20); do docker exec cs crop-steering healthcheck && break; sleep 1; done
+          docker exec cs crop-steering healthcheck
+          test "$(docker exec cs id -u)" != 0
+          docker stop -t 60 cs
+          test "$(docker inspect -f '{{.State.ExitCode}}' cs)" = 0
+
+  addon:
+    runs-on: ${{ matrix.runner }}
+    needs: [rust, web]
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the add-on from this commit
+        run: >
+          docker build -t addon addon
+          --build-arg SOURCE_URL=https://github.com/${{ github.repository }}.git
+          --build-arg SOURCE_REF=${{ github.sha }}
+      - name: It starts as the add-on does, answers, runs as a user and stops
+        run: |
+          mkdir data && echo '{"shadow": true, "log_level": "info"}' > data/options.json
+          docker run -d --name cs --init -v "$PWD/data:/data" -e SUPERVISOR_TOKEN=not-a-real-token addon
+          for i in $(seq 20); do docker exec cs crop-steering healthcheck && break; sleep 1; done
+          docker exec cs crop-steering healthcheck
+          docker top cs -eo uid,args | grep -E '^ *10001 .*crop-steering'
+          docker stop -t 60 cs

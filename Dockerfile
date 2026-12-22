@@ -1,28 +1,26 @@
-# Stage 1: Build shadcn/ui frontend
-FROM node:22-slim AS web-builder
-WORKDIR /app/web
-COPY web/package.json web/package-lock.json* ./
+# The dashboard
+FROM node:24-bookworm-slim AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build Rust server & MCP binaries
-FROM rust:1-slim AS rust-builder
-WORKDIR /app
-COPY Cargo.toml Cargo.lock* ./
+# The server. Same Debian release as the runtime image: a newer one links a glibc that is not there.
+FROM rust:1.100.1-bookworm AS rust
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
-COPY --from=web-builder /app/web/dist ./web/dist
-RUN cargo build --release --bin crop-steering --bin crop-steering-mcp
+COPY ha-blueprint ./ha-blueprint
+COPY --from=web /src/web/dist ./web/dist
+RUN cargo build --release --locked --bin crop-steering --bin crop-steering-mcp
 
-# Stage 3: Minimal runtime image
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY --from=rust-builder /app/target/release/crop-steering /usr/local/bin/crop-steering
-COPY --from=rust-builder /app/target/release/crop-steering-mcp /usr/local/bin/crop-steering-mcp
+RUN useradd --system --uid 10001 --no-create-home app && mkdir /data && chown app /data
+COPY --from=rust /src/target/release/crop-steering /src/target/release/crop-steering-mcp /usr/local/bin/
+USER app
+ENV CROP_STEERING_HOST=0.0.0.0 CROP_STEERING_PORT=8080 CROP_STEERING_DB=/data/crop-steering.db
 EXPOSE 8080
-ENV CROP_STEERING_HOST=0.0.0.0
-ENV CROP_STEERING_PORT=8080
-ENV CROP_STEERING_DB=/data/crop-steering.db
-VOLUME ["/data"]
-CMD ["crop-steering"]
+VOLUME /data
+HEALTHCHECK --interval=30s --timeout=12s --start-period=20s CMD ["crop-steering", "healthcheck"]
+ENTRYPOINT ["crop-steering"]
