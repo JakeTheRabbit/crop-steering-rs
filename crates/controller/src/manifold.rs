@@ -670,6 +670,10 @@ async fn batch(ctx: Ctx<'_>, room_id: &str, skip_fill: bool) -> Result<Room> {
         run.wait(f64::from(postmix)).await?;
         run.steps
             .push(format!("Mixed {postmix} s after the last dose"));
+        // Before the correction: a lock it ends in is this tank's, and holds until the next one.
+        let now = ctx.clock.now();
+        ctx.store
+            .update_room(room_id, |r| r.manifold_state.tank_last_filled = Some(now))?;
         ph::after_batch(&mut run).await?;
         run.stop_pump().await
     }
@@ -689,8 +693,7 @@ async fn batch(ctx: Ctx<'_>, room_id: &str, skip_fill: bool) -> Result<Room> {
             why: None,
         });
     })?;
-    ctx.store
-        .update_room(room_id, |r| r.manifold_state.tank_last_filled = Some(now))
+    Ok(room)
 }
 
 fn demo_batch(ctx: Ctx, room_id: &str) -> Result<()> {

@@ -279,7 +279,10 @@ fn daily_limit(ctx: Ctx, pump: &DosingPump, ml: f64) -> Result<(), String> {
 
 fn reads_dosing(pump: &DosingPump, state: &str) -> bool {
     let entity = pump.setup.dosing_entity.as_deref().unwrap_or("");
-    if entity.starts_with("binary_sensor.") || entity.starts_with("switch.") {
+    if ["binary_sensor.", "switch.", "input_boolean."]
+        .iter()
+        .any(|d| entity.starts_with(d))
+    {
         state.trim().eq_ignore_ascii_case("on")
     } else {
         let prefix = pump

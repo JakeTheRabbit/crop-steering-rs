@@ -49,6 +49,8 @@ pub(super) enum Verdict {
     Overshot,
     NotRead,
     NotEnough,
+    /// Off the other side of its band before any dose. Nothing was given, so nothing failed.
+    Turned,
 }
 
 impl Verdict {
@@ -57,6 +59,9 @@ impl Verdict {
             Verdict::Done => "the tank is inside its band",
             Verdict::NoResponse => "a dose did not move the pH",
             Verdict::Overshot => "the pH went past the other side of its band",
+            Verdict::Turned => {
+                "the pH was off the other side of its band by then, so nothing was given"
+            }
             Verdict::NotRead => "the probe could not be read after the mix",
             Verdict::Again | Verdict::NotEnough => "the doses did not bring the tank into its band",
         }
@@ -272,9 +277,10 @@ async fn doses(
         .filter(|v| usable(*v))
     {
         before = fresh;
-        if side(fresh, lo, hi).is_none() {
+        let now = side(fresh, lo, hi);
+        if now != Some(way) {
             readings.push(Some(fresh));
-            return Ok(Verdict::Done);
+            return Ok(now.map_or(Verdict::Done, |_| Verdict::Turned));
         }
     }
     for _ in 0..r.tries {
@@ -334,6 +340,7 @@ async fn settle(
                 p.last_done_at = Some(now);
             });
         }
+        Ok(Verdict::Turned) => return Ok(()),
         Ok(v) => format!("finished: {}", v.words()),
         Err(why) => format!("stopped: {why}"),
     };

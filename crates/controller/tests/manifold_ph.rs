@@ -231,13 +231,17 @@ fn a_correction_dropped_at_any_await_is_closed() {
 
 /// A batch whose tank ends off its pH band.
 fn batch_with(ph: &str, ec: &str) -> Rig {
+    batch_moved(ph, ec, 0.3)
+}
+
+fn batch_moved(ph: &str, ec: &str, by: f64) -> Rig {
     let r = Rig::new();
     r.edit(|x| x.manifold.auto_ph_correct_enabled = true);
     r.pump("core", |p| {
         p.recipe_role = Some("ph_up".into());
         p.batch_ml = 0.0;
     });
-    moves(&r, "core", 0.3);
+    moves(&r, "core", by);
     r.hw.set(PH, ph);
     let mut done = false;
     drive(
@@ -287,6 +291,76 @@ fn a_batch_corrects_its_ph_only_on_real_readings() {
             log.steps
         );
     }
+}
+
+#[test]
+fn a_batch_that_could_not_correct_its_ph_stays_locked() {
+    let r = batch_moved("5.6", "2.8", 0.0);
+    r.edit(|x| x.manifold.ph_watch_enabled = true);
+    let gave = r.hw.count("press button.demo_core_start");
+    assert_eq!(gave, 1, "one dose that did nothing");
+    assert!(ledger(&r).ph.latch.is_some());
+    minutes(&r, 60);
+    assert_eq!(r.hw.count("press button.demo_core_start"), gave);
+    assert!(ledger(&r).ph.latch.is_some());
+    // The next fill unlocks it.
+    r.edit(|x| x.manifold_state.tank_last_filled = Some(r.clock.now()));
+    minutes(&r, 8);
+    assert_eq!(r.hw.count("press button.demo_core_start"), gave + 1);
+}
+
+#[test]
+fn a_ph_that_went_to_the_other_side_meanwhile_gets_no_dose() {
+    let r = watched();
+    r.hw.set(PH, "6.8");
+    let mut turned = false;
+    for _ in 0..8 {
+        r.advance(60);
+        service(&r);
+        let _ = drive(
+            manifold::service_ph(&r.store, &*r.hw, &*r.clock, &r.room),
+            || {
+                if !turned && r.hw.is_on(PUMP) {
+                    turned = true;
+                    r.hw.set(PH, "5.2");
+                }
+            },
+        );
+        if turned {
+            break;
+        }
+    }
+    assert!(turned);
+    assert_eq!(r.hw.count("press"), 0);
+    assert!(ledger(&r).ph.latch.is_none(), "nothing failed");
+    r.assert_safe("turned");
+    // The side it is on now is corrected once it has been steady there.
+    minutes(&r, 8);
+    assert_eq!(r.hw.count("press button.demo_core_start"), 0);
+    assert!(r.hw.count("press button.demo_balance_start") > 0);
+}
+
+#[test]
+fn a_helper_that_is_on_or_off_shows_a_dose_too() {
+    let r = Rig::new();
+    let helper = "input_boolean.demo_dosing";
+    r.pump("balance", |p| p.setup.dosing_entity = Some(helper.into()));
+    r.hw.set(helper, "off");
+    let mut told = false;
+    drive(
+        manifold::run_sequenced_dose(&r.store, &*r.hw, &*r.clock, &r.room, "balance", 30.0, false),
+        || {
+            if !told && r.hw.count("press") == 1 {
+                told = true;
+                r.hw.set(helper, "on");
+                r.hw.after(3, helper, "off");
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(ledger(&r).doses[0].given_ml, Some(30.0));
+    r.hw.set(helper, "on");
+    dose(&r, "balance", 30.0).unwrap_err();
 }
 
 #[test]
