@@ -6,7 +6,7 @@
 mod harness;
 
 use chrono::{DateTime, Duration, Utc};
-use crop_steering_engine::{TimerKind, TimerProgram, TimerWindow};
+use crop_steering_engine::{TimerKind, TimerProgram, TimerWindow, ZoneParams, project_intents};
 use crop_steering_store::Store;
 use crop_steering_store::models::{ControlMode, IrrigationMode};
 use harness::*;
@@ -22,6 +22,11 @@ use std::task::{Context, Poll};
 const SEEDS: u64 = 100;
 
 const LEAK: &str = "binary_sensor.demo_leak";
+
+/// The room next door, on the same pump and main line: the other controller waters it.
+const NEXT: &str = "other-room";
+const NEXT_OTHER: &str = "switch.demo_other_controller_next";
+const THEIRS: u32 = 9;
 
 struct Rng(u64);
 
@@ -68,6 +73,8 @@ struct Did {
     /// Something disturbed the plumbing or its connection until then.
     noisy_until: DateTime<Utc>,
     poll_s: i64,
+    /// Seconds for which a STOP ALL or a leak may still close what somebody else opened.
+    stopping_s: i64,
     log: Vec<String>,
 }
 
@@ -101,6 +108,28 @@ struct Day {
     cap: f64,
     flow: f64,
     was_open: bool,
+    /// Litres since the valve opened, and what a shot of each kind may give at most.
+    shot_l: f64,
+    most: BTreeMap<&'static str, f64>,
+}
+
+/// The largest shot of each kind these settings ask for, in percent of the substrate.
+fn largest(p: &ZoneParams) -> BTreeMap<&'static str, f64> {
+    let up = p.ec_adjust_up.iter().chain(&p.ec_adjust_down);
+    let salt = up.fold(1.0, |most: f64, (_, by)| most.max(*by));
+    let ramp = (p.p1_initial + p.p1_incr * p.p1_max_shots as f64) * salt;
+    BTreeMap::from([
+        ("p1_ramp", ramp),
+        ("p1_extra", ramp),
+        ("p2_topup", p.p2_shot_size * salt),
+        ("p2_rescue", p.p2_shot_size * 1.5),
+        ("p2_dilute", p.p2_shot_size * 1.5),
+        ("flush_high_ec", p.p2_shot_size * 2.4),
+        ("watchdog", p.p2_shot_size),
+        ("min_daily", p.p2_shot_size),
+        ("p3_emergency", p.p3_emergency_shot),
+        ("p3_hold", p.p3_emergency_shot),
+    ])
 }
 
 struct Rules {
@@ -113,10 +142,15 @@ struct Rules {
     prime: i64,
     allowed: bool,
     writes: usize,
+    /// Seconds the switch next door is not off, and seconds its valve is open.
+    next_s: i64,
+    theirs_s: i64,
+    /// Seconds a timer slot asks for.
+    slot_s: f64,
 }
 
 impl Rules {
-    fn new(did: Shared, zones: u32, longest: i64, prime: i64) -> Self {
+    fn new(did: Shared, zones: u32, longest: i64, prime: i64, slot_s: f64) -> Self {
         let mut devices = BTreeMap::new();
         for e in [PUMP.to_string(), MAIN.to_string()]
             .into_iter()
@@ -134,13 +168,24 @@ impl Rules {
             prime,
             allowed: false,
             writes: 0,
+            next_s: 0,
+            theirs_s: 0,
+            slot_s,
         }
     }
 }
 
 impl Guard for Rules {
     fn second(&mut self, s: &State) -> Option<String> {
-        let did = self.did.lock().unwrap();
+        let mut did = self.did.lock().unwrap();
+        did.stopping_s = (did.stopping_s - 1).max(0);
+        if s.has(LEAK) && s.reads(LEAK) == "on" {
+            did.stopping_s = 900;
+        }
+        let theirs = s.is_on(&valve(THEIRS));
+        let next = s.has(NEXT_OTHER) && s.reads(NEXT_OTHER) != "off";
+        self.next_s = if next { self.next_s + 1 } else { 0 };
+        self.theirs_s = if theirs { self.theirs_s + 1 } else { 0 };
         let offline = self.devices.keys().any(|e| s.reads(e) == "unavailable");
         let noisy =
             s.time() < did.noisy_until || !did.alive || s.down || offline || !s.faults.is_empty();
@@ -151,7 +196,8 @@ impl Guard for Rules {
         let mut open = 0;
         let held = s.reads(HOLD) == "on";
         for (e, w) in &mut self.devices {
-            if !s.is_on(e) {
+            // The other controller's water is not this one's to end.
+            if !s.is_on(e) || theirs && [PUMP, MAIN].contains(&e.as_str()) {
                 *w = Watched::default();
                 continue;
             }
@@ -176,6 +222,7 @@ impl Guard for Rules {
         }
         // Under a hold the pump is the hold's to end, and a valve that reads nothing may be open.
         let unknown = held
+            || theirs
             || self
                 .days
                 .keys()
@@ -193,6 +240,7 @@ impl Guard for Rules {
             .devices
             .keys()
             .any(|e| s.is_on(e) && !(held && e == PUMP));
+        let on_now = on_now && !theirs;
         if on_now && !noisy && s.has(HELPER) && s.reads(HELPER).is_empty() {
             bad = Some("on with the watchdog not armed".into());
         }
@@ -207,8 +255,27 @@ impl Guard for Rules {
             if on && !day.was_open {
                 day.cap = day.allowed;
                 day.shots += u32::from(capped);
+                day.shot_l = 0.0;
             }
             day.was_open = on;
+            if fed {
+                day.shot_l += day.flow;
+                let kind = self.kinds.get(z).map(String::as_str);
+                let most = match kind {
+                    Some("timer") => Some(self.slot_s * day.flow),
+                    kind => kind.and_then(|k| day.most.get(k)).copied(),
+                };
+                if let Some(most) = most.filter(|_| !noisy)
+                    && day.shot_l > most + 5.0 * day.flow
+                {
+                    bad = Some(format!(
+                        "zone {z}: {:.1} L in one {} shot, {most:.1} L is the most it may be",
+                        day.shot_l,
+                        kind.unwrap_or_default()
+                    ));
+                    day.shot_l = 0.0;
+                }
+            }
             if fed && capped && !noisy {
                 day.capped_l += day.flow;
                 if day.capped_l > day.cap + f64::from(day.shots) * day.flow * 3.0 + 1e-6 {
@@ -239,15 +306,31 @@ impl Guard for Rules {
         // What the controller switched off stays off until a person switches it on.
         did.watering &= room.watering_enabled;
         did.live &= live;
+        // For longer than this second, and still.
+        let next = self.next_s > 1 && s.reads(NEXT_OTHER) != "off";
+        let theirs = self.theirs_s > 1 && s.is_on(&valve(THEIRS));
         for (at, w) in &s.writes[self.writes.min(s.writes.len())..] {
             if !did.ever_live || (w.starts_with("on ") && !live) {
                 bad = Some(format!("{at}: {w:?} in a room in shadow"));
+            }
+            if w.starts_with("on ") && (next || theirs) {
+                bad = Some(format!("{at}: {w:?} while the other controller waters"));
+            }
+            if w.starts_with("off ") && theirs && did.stopping_s == 0 {
+                let cut = [PUMP, MAIN].iter().any(|e| w.ends_with(e));
+                if cut || w.ends_with(&valve(THEIRS)) {
+                    bad = Some(format!("{at}: {w:?} under the other controller's water"));
+                }
             }
         }
         self.writes = s.writes.len();
         for z in store.list_zones(ROOM).ok()? {
             let day = self.days.entry(z.id).or_default();
             (day.allowed, day.flow) = (z.params.max_daily_volume, z.flow_lps());
+            day.most = largest(&z.params);
+            for pct in day.most.values_mut() {
+                *pct *= z.total_substrate_l() / 100.0;
+            }
             if z.live.daily_vol_l < day.daily_vol - 1e-9 {
                 day.resets += 1;
                 (day.capped_l, day.shots) = (0.0, 0);
@@ -524,6 +607,64 @@ fn person(r: &mut Rng, sim: &Sim, did: &Shared, zones: u32, at: DateTime<Utc>) {
     }
 }
 
+/// The room next door as the other controller runs it.
+fn next_door(sim: &Sim) {
+    let mut room = a_room(NEXT);
+    room.name = "Next door".into();
+    room.hardware.waste_valve_entity = None;
+    room.hardware.other_controller_switch_entity = Some(NEXT_OTHER.into());
+    sim.store.upsert_room(&room).unwrap();
+    sim.store.upsert_zone(&a_zone(NEXT, THEIRS)).unwrap();
+    let mut s = sim.s();
+    let slab = s.slabs[&1].clone();
+    s.slabs.insert(THEIRS, slab);
+    s.put(&valve(THEIRS), "off");
+    s.put(NEXT_OTHER, "off");
+}
+
+/// The other controller waters next door. It looks whether the pump is free, and nobody tells this
+/// one; most times its switch is on for a while around it.
+fn theirs(r: &mut Rng, sim: &Sim, did: &Shared, zones: u32, at: DateTime<Utc>) {
+    let mut s = sim.s();
+    let end = at + Duration::seconds(r.between(20, 600));
+    if r.chance(70) {
+        let (from, to) = (
+            at - Duration::seconds(r.between(0, 60)),
+            end + Duration::seconds(r.between(0, 600)),
+        );
+        let v = r.pick(&["on", "on", "on", "unavailable"]);
+        note(
+            did,
+            from,
+            format!("the switch next door reads {v} until {to}"),
+        );
+        s.at(from, move |s, _| s.put(NEXT_OTHER, v));
+        s.at(to, |s, _| s.put(NEXT_OTHER, "off"));
+    }
+    if r.chance(20) {
+        return;
+    }
+    note(did, at, format!("the other controller waters until {end}"));
+    let path = [PUMP.to_string(), MAIN.into(), valve(THEIRS)];
+    let open = path.clone();
+    s.at(at, move |s, _| {
+        let ours = (1..=zones).map(valve);
+        let free = |e: &String| s.reads(e) == "off";
+        if s.faults.is_empty() && open.iter().all(free) && ours.into_iter().all(|v| free(&v)) {
+            for e in &open {
+                s.put(e, "on");
+            }
+        }
+    });
+    s.at(end, move |s, _| {
+        if s.is_on(&valve(THEIRS)) {
+            for e in path.iter().rev().filter(|e| s.is_on(e)).collect::<Vec<_>>() {
+                s.put(e, "off");
+            }
+        }
+    });
+}
+
 /// A person at the controller itself, while a pass may run.
 async fn act(sim: &Sim, did: &Shared, what: u64, zone: u32, by: i64) {
     let now = sim.now();
@@ -534,6 +675,7 @@ async fn act(sim: &Sim, did: &Shared, what: u64, zone: u32, by: i64) {
     match what {
         0 | 1 => {
             note(did, now, "STOP ALL");
+            did.lock().unwrap().stopping_s = 900;
             let _ = ctl.stop_all(ROOM).await;
         }
         2 => {
@@ -614,6 +756,7 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
         back_s: 0,
         noisy_until: start,
         poll_s: sim.poll_s,
+        stopping_s: 0,
         log: Vec::new(),
     }));
     let helper = r.chance(50);
@@ -630,6 +773,19 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             }
         })
         .unwrap();
+    let shared = r.chance(40);
+    if shared {
+        next_door(&sim);
+    }
+    if r.chance(70) {
+        // It saw the lights come on, so it may be made live again.
+        let began = start - Duration::hours(6);
+        sim.store
+            .update_room(ROOM, |r| {
+                r.runtime.day_seen_from_start = Some(began.format("%Y-%m-%d").to_string());
+            })
+            .unwrap();
+    }
     if begins_live {
         sim.store
             .set_control_mode(ROOM, ControlMode::Live, "test")
@@ -649,23 +805,22 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             })
             .unwrap();
     }
+    let program = TimerProgram {
+        id: "p".into(),
+        room_id: ROOM.into(),
+        name: "Often".into(),
+        kind: TimerKind::Recycle,
+        zones: (1..=zones).collect(),
+        duration_s: r.real(20.0, 400.0),
+        active: true,
+        window: TimerWindow::All,
+        sync_time: None,
+        interval_min: Some(20.0),
+        frequency_per_day: None,
+        start_at: None,
+    };
     if timers {
-        sim.store
-            .upsert_timer(&TimerProgram {
-                id: "p".into(),
-                room_id: ROOM.into(),
-                name: "Often".into(),
-                kind: TimerKind::Recycle,
-                zones: (1..=zones).collect(),
-                duration_s: r.real(20.0, 400.0),
-                active: true,
-                window: TimerWindow::All,
-                sync_time: None,
-                interval_min: Some(20.0),
-                frequency_per_day: None,
-                start_at: None,
-            })
-            .unwrap();
+        sim.store.upsert_timer(&program).unwrap();
     }
     {
         let mut s = sim.s();
@@ -683,7 +838,8 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             slab.water = r.real(38.0, 65.0);
             slab.ec = r.real(2.0, 7.0);
         }
-        s.guard = Some(Box::new(Rules::new(did.clone(), zones, longest, prime)));
+        let rules = Rules::new(did.clone(), zones, longest, prime, program.duration_s);
+        s.guard = Some(Box::new(rules));
     }
     let end_steps = r.between(40, 160);
     let mut seen = Seen::default();
@@ -698,6 +854,10 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
         if r.chance(6) {
             let at = soon(&mut r);
             person(&mut r, &sim, &did, zones, at);
+        }
+        if shared && r.chance(10) {
+            let at = soon(&mut r) + Duration::seconds(60);
+            theirs(&mut r, &sim, &did, zones, at);
         }
         let act_at = r.chance(6).then(|| soon(&mut r));
         let (what, zone) = (r.below(9), r.between(1, i64::from(zones)) as u32);
@@ -768,6 +928,15 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
         for e in [HOLD, OTHER, WASTE] {
             s.put(e, "off");
         }
+        if shared {
+            if s.is_on(&valve(THEIRS)) {
+                for e in [PUMP, MAIN] {
+                    s.put(e, "off");
+                }
+            }
+            s.put(&valve(THEIRS), "off");
+            s.put(NEXT_OTHER, "off");
+        }
         for e in [PUMP.to_string(), MAIN.to_string()]
             .into_iter()
             .chain((1..=zones).map(valve))
@@ -819,6 +988,26 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
         seen.litres += slab.given;
     }
     seen.shots = shots.len() as u64;
+    // However often the clock passes a timer's slot, it is given once.
+    let times: Vec<_> = shots.iter().map(|s| s.at).collect();
+    if let (true, Some(first), Some(last)) = (timers, times.iter().min(), times.iter().max()) {
+        let (from, to) = (*first - Duration::hours(3), *last + Duration::hours(3));
+        let slots = project_intents(&program, (6.0, 18.0), chrono_tz::UTC, from, to).unwrap();
+        for z in 1..=zones {
+            let given = (shots.iter())
+                .filter(|s| s.zone_id == z && s.kind == "timer" && s.commanded_l > 0.0)
+                .filter(|s| !s.reason.starts_with("It ran on"))
+                .count();
+            let asked = (slots.iter())
+                .filter(|s| s.zone_id == z)
+                .map(|s| format!("p:{z}:{}", s.at.format("%Y%m%dT%H%M")))
+                .filter(|key| sim.store.has_timer_fired(key).unwrap())
+                .count();
+            if given > asked {
+                bad.push(format!("zone {z}: {given} timer shots for {asked} slots"));
+            }
+        }
+    }
     if sim.s().guard.is_some() && did.lock().unwrap().jumps == 0 {
         // What no daily limit holds is held by the time between two shots.
         for z in 1..=zones {

@@ -403,3 +403,22 @@ async fn a_shot_that_ends_beside_another_valve_leaves_the_pump_and_is_no_fault()
     sim.until(end + Duration::minutes(8)).await;
     assert_eq!(sim.s().on_now(), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_stop_all_next_door_ends_the_shot_it_takes_the_pump_from() {
+    let sim = Sim::new(1);
+    next_door(&sim);
+    let at = first_valve().await + Duration::seconds(23);
+    let stop = async {
+        sim.wait(at).await;
+        sim.ctl.stop_all(NEXT).await.unwrap();
+        assert!(!sim.s().is_on(PUMP) && !sim.s().is_on(MAIN));
+        sim.wait(at + Duration::seconds(10)).await;
+        assert_eq!(sim.s().on_now(), Vec::<String>::new(), "its valve as well");
+    };
+    tokio::join!(sim.until(at + Duration::minutes(2)), stop);
+    let shot = sim.shots().remove(0);
+    assert!(shot.reason.contains("STOP ALL"), "{}", shot.reason);
+    assert!(shot.commanded_l < sim.given(1) + 5.0 * sim.zone(1).flow_lps());
+    sim.assert_counted();
+}

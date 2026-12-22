@@ -375,8 +375,9 @@ Two rooms may share a pump and a main line, and one of them may stay on the Pyth
   it is on, and this controller did not switch it on, or it cannot be read, nothing here goes on. After 15 minutes the room
   has the alert `PLUMBING`. Map the neighbour's valves here as well, in a room that stays in shadow: only what is mapped is
   looked at.
-- This controller never switches off what it did not switch on. A person's **STOP ALL** is the exception: it closes the
-  whole room, whoever opened it.
+- This controller never switches off what it did not switch on, with two exceptions that close the whole room, whoever
+  opened it: a person's **STOP ALL**, and a wet leak sensor of a live room. So a leak here also cuts the shared pump for the
+  room next door.
 - When the Python controller's switch of a live room goes on, the room goes back to shadow at once, and this controller closes
   only what it had opened.
 

@@ -185,6 +185,11 @@ async fn going_live_needs_the_name_and_the_other_controller_off() {
     sim.store.upsert_room(&room).unwrap();
     assert_eq!(sim.room().control_mode, ControlMode::Shadow);
     sim.s().put(OTHER, "off");
+    // It has to see one morning in shadow: a day it did not see begin has no known water.
+    let early = sim.ctl.set_control_mode(ROOM, live, "Demo room").await;
+    let why = early.unwrap_err().to_string();
+    assert!(why.contains("lights-on"), "{why}");
+    sim.until(t(1, 6, 5)).await;
     let room = sim
         .ctl
         .set_control_mode(ROOM, live, "Demo room")

@@ -283,6 +283,8 @@ async fn stop_all_wins_over_a_running_shot_and_stays() {
         assert_eq!(sim.s().on_now(), Vec::<String>::new());
     });
     assert!(sim.now() < t(1, 8, 3), "{}", sim.now());
+    let shot = sim.shots().remove(0);
+    assert!(shot.reason.contains("STOP ALL"), "{}", shot.reason);
     sim.until(t(1, 9, 0)).await;
     let room = sim.room();
     assert!(!room.watering_enabled);
@@ -883,8 +885,28 @@ async fn a_new_room_knows_nothing_and_waters_nothing() {
 }
 
 #[tokio::test]
-async fn a_timer_gives_its_slots_once_and_only_in_time() {
-    let mut sim = Sim::new(1);
+async fn a_latched_fault_is_not_released_while_a_device_cannot_be_read() {
+    for dark in [PUMP.to_string(), MAIN.into(), valve(2)] {
+        let sim = ready(2).await;
+        sim.s().put(&dark, "unavailable");
+        sim.store
+            .update_room(ROOM, |r| {
+                r.hardware_fault_latch = Some("a valve stayed open".into());
+                r.watering_enabled = false;
+            })
+            .unwrap();
+        sim.until(t(1, 9, 0)).await;
+        assert!(sim.room().hardware_fault_latch.is_some(), "{dark}");
+        sim.s().put(&dark, "off");
+        sim.until(t(1, 9, 5)).await;
+        let room = sim.room();
+        assert_eq!(room.hardware_fault_latch, None, "{dark}");
+        assert!(!room.watering_enabled);
+        assert_eq!(sim.shots().len(), 0);
+    }
+}
+
+fn every_hour(sim: &Sim) {
     sim.store
         .update_zone(ROOM, 1, |z| z.irrigation_mode = IrrigationMode::Timer)
         .unwrap();
@@ -903,6 +925,32 @@ async fn a_timer_gives_its_slots_once_and_only_in_time() {
         start_at: None,
     };
     sim.store.upsert_timer(&program).unwrap();
+}
+
+#[tokio::test]
+async fn a_slot_the_clock_passes_twice_is_given_once() {
+    for restart in [false, true] {
+        let mut sim = Sim::new(1);
+        every_hour(&sim);
+        sim.until(t(1, 9, 30)).await;
+        assert_eq!(sim.shots().len(), 4, "06:00 to 09:00");
+        sim.world.jump(-Duration::minutes(40));
+        if restart {
+            sim.restart();
+        }
+        sim.until(t(1, 9, 50)).await;
+        assert_eq!(sim.shots().len(), 4, "after a restart: {restart}");
+        sim.until(t(1, 10, 30)).await;
+        assert_eq!(sim.shots().len(), 5, "10:00 is a new one");
+        sim.assert_safe();
+        sim.assert_counted();
+    }
+}
+
+#[tokio::test]
+async fn a_timer_gives_its_slots_once_and_only_in_time() {
+    let mut sim = Sim::new(1);
+    every_hour(&sim);
     sim.until(t(1, 9, 30)).await;
     let shots = sim.shots();
     let at: Vec<_> = shots

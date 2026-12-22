@@ -104,6 +104,45 @@ async fn an_on_home_assistant_answered_with_an_error_is_not_sent_twice() {
 }
 
 #[tokio::test]
+async fn an_on_without_a_change_since_the_command_is_no_proof() {
+    let (ha, c) = rig().await;
+    ha.with(|i| i.stuck.insert(PUMP.into()));
+    // It reads on, and says it has been so since before it was asked.
+    let old = async |state: &str| {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ha.with(|i| i.states.get_mut(PUMP).unwrap()["state"] = state.into());
+    };
+    let (seen, ()) = tokio::join!(c.set_switch_with_readback(PUMP, true), old("on"));
+    assert!(!seen.unwrap());
+    old("off").await;
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ha.set(PUMP, "on");
+    };
+    let (seen, ()) = tokio::join!(c.set_switch_with_readback(PUMP, true), change);
+    assert!(seen.unwrap());
+}
+
+#[tokio::test]
+async fn a_button_whose_answer_is_an_error_or_never_comes_is_pressed_once() {
+    let (ha, c) = rig().await;
+    for id in ["button.demo", "script.demo"] {
+        ha.with(|i| i.fail.extend([500, 502, 503]));
+        assert!(c.press_button(id).await.is_err());
+        assert_eq!(ha.with(|i| i.fail.len()), 2, "{id}: one request was sent");
+        ha.with(|i| i.fail.clear());
+    }
+    let from = Instant::now();
+    ha.with(|i| i.hang = true);
+    assert!(c.press_button("button.demo").await.is_err());
+    let took = from.elapsed();
+    assert!(
+        took < quick().request * 2,
+        "it was not tried again: {took:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_off_that_does_not_take_is_sent_again() {
     let (ha, c) = rig().await;
     ha.set(PUMP, "on");
