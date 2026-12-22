@@ -142,6 +142,25 @@ fn two_holders_of_a_row_keep_each_others_changes() {
 }
 
 #[test]
+fn what_a_holder_took_out_of_a_row_stays_out() {
+    let store = seeded();
+    store
+        .update_zone("flower-1", 1, |z| {
+            z.live.vwc_offsets = [("sensor.a".into(), 1.0), ("sensor.b".into(), 2.0)].into()
+        })
+        .unwrap();
+    let mut zone = store.get_zone("flower-1", 1).unwrap().unwrap();
+    store
+        .update_zone("flower-1", 1, |z| z.enabled = false)
+        .unwrap();
+    zone.live.vwc_offsets.remove("sensor.a");
+    store.upsert_zone(&zone).unwrap();
+    let now = store.get_zone("flower-1", 1).unwrap().unwrap();
+    assert_eq!(now.live.vwc_offsets, [("sensor.b".into(), 2.0)].into());
+    assert!(!now.enabled);
+}
+
+#[test]
 fn saving_a_room_never_makes_it_live() {
     let store = seeded();
     let mut room = store.get_room("flower-1").unwrap().unwrap();

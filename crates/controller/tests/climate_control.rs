@@ -7,6 +7,7 @@ use crop_steering_ha::clock::Clock;
 use crop_steering_store::models::ControlMode;
 use fake::*;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
 
 const TEMP: &str = "sensor.demo_air_temp";
@@ -907,4 +908,96 @@ fn a_room_that_is_let_go_shuts_a_gas_valve_that_hangs_as_soon_as_it_can() {
         run(ctl.tick_all_rooms(1.0)).unwrap();
     }
     assert!(!r.hw.is_on(GAS));
+}
+
+/// Starts `second` after `n` polls of `first`, and runs both to their end in turns.
+fn beside<A>(
+    n: usize,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let mut second = std::pin::pin!(second);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let (mut polls, mut done) = (0, None);
+    drive(first, || {
+        polls += 1;
+        if polls >= n
+            && done.is_none()
+            && let std::task::Poll::Ready(v) = second.as_mut().poll(&mut cx)
+        {
+            done = Some(v);
+        }
+    });
+    done.unwrap_or_else(|| run(second))
+}
+
+fn gas_command(on: bool) -> ManualClimateCommand {
+    serde_json::from_value(json!({"co2_injecting": on})).unwrap()
+}
+
+#[test]
+fn a_valve_opened_by_hand_during_a_climate_step_is_not_forgotten() {
+    for n in 0..60 {
+        let r = rig();
+        // The room wants no gas, and its humidifier has to go off: a step with writes to wait for.
+        r.hw.set(RH, "40");
+        passes(&r, 12);
+        assert_eq!(r.hw.state(MIST), "on");
+        r.hw.set(RH, "75");
+        r.advance(600);
+        let (mut stepped, mut asked) = (r.get(), r.get());
+        let now = r.clock.now();
+        let cmd = gas_command(true);
+        let step = climate::tick_room_climate(&r.store, &*r.hw, &*r.clock, &mut stepped, now, 1.0);
+        let by_hand =
+            climate::apply_manual_climate_command(&r.store, &*r.hw, &*r.clock, &mut asked, &cmd);
+        let answer = beside(n, step, by_hand);
+        if r.hw.is_on(GAS) {
+            assert!(
+                runtime(&r)["co2"].is_object(),
+                "after {n}: open, unrecorded"
+            );
+            r.edit(|x| x.climate.enabled = false);
+            r.advance(400);
+            enforce(&r);
+            assert!(!r.hw.is_on(GAS), "after {n}: open past its longest run");
+        } else {
+            assert!(answer.is_err(), "after {n}: it never stayed open");
+        }
+    }
+}
+
+#[test]
+fn a_command_by_hand_does_not_undo_what_a_climate_step_wrote_down() {
+    for on in [true, false] {
+        let mut stopped = 0;
+        for n in 0..60 {
+            let r = rig();
+            r.hw.set(RH, "40");
+            passes(&r, 12);
+            r.hw.set(RH, "75");
+            r.advance(600);
+            if !on {
+                command(&r, json!({"co2_injecting": true})).unwrap();
+            }
+            let (mut stepped, mut asked) = (r.get(), r.get());
+            let now = r.clock.now();
+            let cmd = gas_command(on);
+            let by_hand = climate::apply_manual_climate_command(
+                &r.store, &*r.hw, &*r.clock, &mut asked, &cmd,
+            );
+            let step =
+                climate::tick_room_climate(&r.store, &*r.hw, &*r.clock, &mut stepped, now, 1.0);
+            let _ = beside(n, step, by_hand);
+            if r.hw.count(&format!("off {MIST}")) > 0 {
+                stopped += 1;
+                let w = &runtime(&r)["writes"][MIST];
+                assert!(
+                    !w.to_string().contains("\"on\":true"),
+                    "on={on} after {n}: {w}"
+                );
+            }
+        }
+        assert!(stopped > 0, "the step never had anything to write");
+    }
 }

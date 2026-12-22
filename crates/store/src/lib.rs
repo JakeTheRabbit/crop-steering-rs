@@ -28,6 +28,9 @@ const DISMISSED_QUIET: Duration = Duration::minutes(30);
 fn merge(base: &Value, new: &Value, current: Value) -> Value {
     match (base, new, current) {
         (Value::Object(b), Value::Object(n), Value::Object(mut cur)) => {
+            for key in b.keys().filter(|k| !n.contains_key(*k)) {
+                cur.remove(key);
+            }
             for (key, value) in n {
                 let old = b.get(key).unwrap_or(&Value::Null);
                 if value == old {
@@ -526,6 +529,27 @@ impl Store {
             params![key, json],
         )?;
         Ok(())
+    }
+
+    /// Change a runtime state as it is now, in one step. -> what was stored.
+    pub fn update_runtime_state<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        f: impl FnOnce(Option<T>) -> T,
+    ) -> Result<T> {
+        self.write_db(|conn, _, _| {
+            let sql = "SELECT data_json FROM runtime_state WHERE key = ?1";
+            let current = row_json(conn, sql, params![key])?
+                .map(|j| parse(&j, &format!("runtime state {key}")))
+                .transpose()?;
+            let next = f(current);
+            conn.execute(
+                "INSERT INTO runtime_state (key, data_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET data_json = excluded.data_json",
+                params![key, serde_json::to_string(&next)?],
+            )?;
+            Ok(next)
+        })
     }
 
     // ---- Devices this controller switched on (closed after a crash) ----

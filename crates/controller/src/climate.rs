@@ -108,7 +108,7 @@ impl Cmd {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Write {
     cmd: Cmd,
     at: DateTime<Utc>,
@@ -116,7 +116,7 @@ struct Write {
 }
 
 /// An open CO2 valve, written before it is opened.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Co2Open {
     entity: String,
     opened_at: DateTime<Utc>,
@@ -134,7 +134,7 @@ struct Co2Open {
 }
 
 /// A light dimmed on dry substrate, with what it read before.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DryDim {
     entity: String,
     was: f64,
@@ -170,6 +170,91 @@ struct Runtime {
     dry_dim: Option<DryDim>,
     dry_since: Option<DateTime<Utc>>,
     wet_since: Option<DateTime<Utc>>,
+    /// As it was last read or written here. What differs from it is this task's own change.
+    #[serde(skip)]
+    base: Option<Box<Runtime>>,
+}
+
+/// `mine` where this task changed it since `base`, else what is stored now.
+fn newer<T: PartialEq>(base: &T, mine: T, stored: T) -> T {
+    if mine == *base { stored } else { mine }
+}
+
+/// The same, entry by entry.
+fn newer_each<V: PartialEq + Clone>(
+    base: &BTreeMap<String, V>,
+    mine: &BTreeMap<String, V>,
+    mut stored: BTreeMap<String, V>,
+) -> BTreeMap<String, V> {
+    for key in base.keys().chain(mine.keys()) {
+        match mine.get(key) {
+            v if v == base.get(key) => {}
+            Some(v) => _ = stored.insert(key.clone(), v.clone()),
+            None => _ = stored.remove(key),
+        }
+    }
+    stored
+}
+
+/// The CO2 valve's record when two tasks changed it. An opening is only forgotten by whoever proved
+/// that same opening shut.
+fn newer_co2(
+    base: &Option<Co2Open>,
+    mine: Option<Co2Open>,
+    stored: Option<Co2Open>,
+) -> Option<Co2Open> {
+    if mine == *base {
+        return stored;
+    }
+    let was_open = |now: &Co2Open| {
+        (base.as_ref()).is_some_and(|b| b.opened_at == now.opened_at && b.entity == now.entity)
+    };
+    match (mine, stored) {
+        (None, stored) => stored.filter(|s| !was_open(s)),
+        (Some(mine), None) => Some(mine).filter(|m| !was_open(m)),
+        (Some(mine), Some(stored)) => Some(Co2Open {
+            opened_at: stored.opened_at.min(mine.opened_at),
+            closing_since: stored.closing_since.or(mine.closing_since),
+            tried_at: stored.tried_at.max(mine.tried_at),
+            alerted_at: stored.alerted_at.max(mine.alerted_at),
+            ..stored
+        }),
+    }
+}
+
+/// This task's changes laid over what is stored now.
+fn merged(base: &Runtime, mine: Runtime, stored: Runtime) -> Runtime {
+    let b = base;
+    Runtime {
+        boot_id: newer(&b.boot_id, mine.boot_id, stored.boot_id),
+        shadow: newer(&b.shadow, mine.shadow, stored.shadow),
+        last_tick: newer(&b.last_tick, mine.last_tick, stored.last_tick),
+        limits_at: newer(&b.limits_at, mine.limits_at, stored.limits_at),
+        writes: newer_each(&b.writes, &mine.writes, stored.writes),
+        left: newer_each(&b.left, &mine.left, stored.left),
+        co2: newer_co2(&b.co2, mine.co2, stored.co2),
+        co2_rest_until: newer(
+            &b.co2_rest_until,
+            mine.co2_rest_until,
+            stored.co2_rest_until,
+        ),
+        turned: newer_each(&b.turned, &mine.turned, stored.turned),
+        hot_since: newer(&b.hot_since, mine.hot_since, stored.hot_since),
+        cutoff_since: newer(&b.cutoff_since, mine.cutoff_since, stored.cutoff_since),
+        hot: newer(&b.hot, mine.hot, stored.hot),
+        cut: newer(&b.cut, mine.cut, stored.cut),
+        low_co2_since: newer(&b.low_co2_since, mine.low_co2_since, stored.low_co2_since),
+        low_co2_ok_since: newer(
+            &b.low_co2_ok_since,
+            mine.low_co2_ok_since,
+            stored.low_co2_ok_since,
+        ),
+        low_co2: newer(&b.low_co2, mine.low_co2, stored.low_co2),
+        dry_dim: newer(&b.dry_dim, mine.dry_dim, stored.dry_dim),
+        dry_since: newer(&b.dry_since, mine.dry_since, stored.dry_since),
+        wet_since: newer(&b.wet_since, mine.wet_since, stored.wet_since),
+        base: None,
+    }
 }
 
 fn key(room_id: &str) -> String {
@@ -177,14 +262,24 @@ fn key(room_id: &str) -> String {
 }
 
 fn load(ctx: Ctx, room_id: &str) -> Result<Runtime> {
-    Ok(ctx
+    let mut rt: Runtime = ctx
         .store
         .get_runtime_state(&key(room_id))?
-        .unwrap_or_default())
+        .unwrap_or_default();
+    rt.base = Some(Box::new(rt.clone()));
+    Ok(rt)
 }
 
-fn save(ctx: Ctx, room_id: &str, rt: &Runtime) -> Result<()> {
-    ctx.store.put_runtime_state(&key(room_id), rt)
+/// Store what this task changed, and take over what others did. A person's command, a stop and the
+/// limits run beside a climate step, which waits for devices: none may write back what it read before.
+fn save(ctx: Ctx, room_id: &str, rt: &mut Runtime) -> Result<()> {
+    let mut mine = rt.clone();
+    let base = mine.base.take().unwrap_or_default();
+    *rt = ctx.store.update_runtime_state(&key(room_id), |stored| {
+        merged(&base, mine, stored.unwrap_or_default())
+    })?;
+    rt.base = Some(Box::new(rt.clone()));
+    Ok(())
 }
 
 /// Whether `since` is at least `secs` ago. A stamp in the future (the clock was set back) counts as
@@ -590,7 +685,7 @@ pub async fn tick_room_climate(
     } else {
         c.let_go(room, &got).await
     };
-    save(ctx, &room.id, &c.rt)?;
+    save(ctx, &room.id, &mut c.rt)?;
     room.env.co2_injecting = c.rt.co2.is_some();
     if room.climate.enabled {
         room.climate.last_decision_reasons = c.notes;
@@ -846,7 +941,7 @@ impl Control<'_> {
             },
         );
         // Kept now: a crash later in this pass must not forget what was sent.
-        save(self.ctx, &self.room_id, &self.rt)?;
+        save(self.ctx, &self.room_id, &mut self.rt)?;
         Ok(ok)
     }
 
@@ -900,7 +995,13 @@ impl Control<'_> {
         }
         // Nothing here opened it, so nothing here would close it.
         if restarted || !want {
-            if self.ctx.is_on(&valve).await == Some(true) {
+            let open = self.ctx.is_on(&valve).await == Some(true);
+            // A person may have opened it since this step began: written down before it opens.
+            save(self.ctx, &self.room_id, &mut self.rt)?;
+            if self.rt.co2.is_some() {
+                return Ok(());
+            }
+            if open {
                 self.rt.co2 = Some(co2_open(&valve, self.now, false));
                 return self
                     .close_co2("it was open with nothing asking for it")
@@ -928,7 +1029,7 @@ impl Control<'_> {
     /// Open the CO2 valve: written down first, and shut again unless it reads open.
     async fn open_co2(&mut self, room: &Room, valve: &str, by_hand: bool) -> Result<bool> {
         self.rt.co2 = Some(co2_open(valve, self.now, by_hand));
-        save(self.ctx, &self.room_id, &self.rt)?;
+        save(self.ctx, &self.room_id, &mut self.rt)?;
         watchdog::arm_gas(self.ctx.io(), room, valve).await;
         if matches!(
             self.ctx.backend.set_switch_with_readback(valve, true).await,
@@ -975,7 +1076,7 @@ impl Control<'_> {
         let read = fresh(self.ctx, &room.hardware.air_temp_entity, TEMP, AIR_C);
         let temp = tokio::time::timeout(LIMIT_READ, read).await.ok().flatten();
         self.heat(&room.climate, temp);
-        save(self.ctx, &self.room_id, &self.rt)?;
+        save(self.ctx, &self.room_id, &mut self.rt)?;
         let most = match (self.rt.cut, self.rt.hot) {
             (true, _) => 0,
             (_, true) => 60,
@@ -1108,7 +1209,7 @@ impl Control<'_> {
             since: self.now,
         });
         (self.rt.dry_since, self.rt.wet_since) = (None, None);
-        save(self.ctx, &self.room_id, &self.rt)?;
+        save(self.ctx, &self.room_id, &mut self.rt)?;
         self.ctx
             .store
             .clear_alert(self.now, "CS-811", Some(&room.id), None)?;
@@ -1128,7 +1229,7 @@ impl Control<'_> {
         self.rt.dry_dim = None;
         // The dry clock starts again from here, so a table still dry does not dim at once.
         (self.rt.dry_since, self.rt.wet_since) = (None, None);
-        save(self.ctx, &self.room_id, &self.rt)?;
+        save(self.ctx, &self.room_id, &mut self.rt)?;
         self.ctx
             .store
             .clear_alert(self.now, "CS-810", Some(&room.id), None)?;
@@ -1504,7 +1605,7 @@ pub(crate) async fn release(
     if room.control_mode == ControlMode::Live {
         if !rt.left.is_empty() {
             rt.left.clear();
-            save(ctx, room_id, &rt)?;
+            save(ctx, room_id, &mut rt)?;
             store.clear_alert(now, LET_GO_CODE, Some(room_id), None)?;
         }
         return Ok(());
@@ -1537,7 +1638,7 @@ pub(crate) async fn release(
     let result = c.let_go(&mut room, &got).await;
     c.rt.left = std::mem::replace(&mut c.rt.writes, imagined);
     c.rt.shadow = true;
-    save(ctx, room_id, &c.rt)?;
+    save(ctx, room_id, &mut c.rt)?;
     let (gas, env) = (c.rt.co2.is_some(), room.env.clone());
     store.update_room(room_id, |r| {
         r.env.co2_injecting = gas;
@@ -1596,7 +1697,7 @@ pub async fn enforce_climate_limits(
     let due = read_at.is_none_or(|at| passed(now, at, LIMITS_S));
     if due {
         rt.limits_at = Some(now);
-        save(ctx, room_id, &rt)?;
+        save(ctx, room_id, &mut rt)?;
     }
     if let Some(open) = &rt.co2 {
         let mut why = match &room {
@@ -1908,7 +2009,7 @@ async fn manual_co2_on(ctx: Ctx<'_>, room: &mut Room) -> Result<()> {
     ctx.store
         .put_runtime_state(&stopped_key(&room.id), &false)?;
     let open = c.open_co2(room, &valve, true).await?;
-    save(ctx, &room.id, &c.rt)?;
+    save(ctx, &room.id, &mut c.rt)?;
     room.env.co2_injecting = c.rt.co2.is_some();
     if !open {
         bail!("{valve} did not read open, so it was told to close again");
