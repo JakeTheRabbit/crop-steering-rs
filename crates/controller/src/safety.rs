@@ -566,13 +566,17 @@ pub fn size_shot(
             ));
         }
         if duration_s > allowed {
-            size *= allowed as f64 / duration_s as f64;
             duration_s = allowed;
         }
     }
+    let litres = duration_s as f64 * flow;
+    if (duration_s as f64 - raw).abs() >= 1.0 {
+        // Cut, or made up to the shortest shot: the size is what it gives, and the gain is learned from it.
+        size = litres / substrate * 100.0;
+    }
     Ok(Sized {
         duration_s,
-        litres: duration_s as f64 * flow,
+        litres,
         size_pct: size,
         cut: raw > cap,
     })

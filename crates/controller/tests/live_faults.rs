@@ -597,6 +597,19 @@ async fn feed_water_out_of_its_band_holds_at_once_and_a_dead_probe_after_its_gra
 }
 
 #[tokio::test]
+async fn a_feed_probe_that_keeps_sending_the_same_value_is_alive() {
+    let sim = Sim::new(1);
+    sim.until(t(1, 13, 0)).await;
+    let env = sim.room().env;
+    assert!(env.feed_ec.is_some() && env.feed_ph.is_some());
+    assert!(
+        sim.shots().iter().any(|s| s.at > t(1, 9, 52)),
+        "{:?}",
+        sim.shots().last()
+    );
+}
+
+#[tokio::test]
 async fn a_feed_probe_that_stopped_does_not_hold_the_gate_open() {
     let sim = Sim::new(1);
     sim.until(t(1, 9, 0)).await;
@@ -825,6 +838,12 @@ async fn three_shots_cut_short_hold_the_zone_when_the_room_says_so() {
             "{codes:?}"
         );
         assert!(sim.shots().iter().all(|s| s.duration_s <= 120));
+        // The size is the water given, not the water asked for: the gain is learned from it.
+        let substrate = sim.zone(1).total_substrate_l();
+        for s in sim.shots() {
+            let given = s.commanded_l / substrate * 100.0;
+            assert!((s.size_pct - given).abs() < 0.05, "{s:?}: {given} %");
+        }
         if !latch {
             assert!(sim.shots().len() > 3);
             continue;
