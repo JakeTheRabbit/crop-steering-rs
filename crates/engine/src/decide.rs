@@ -1,30 +1,14 @@
+use crate::pynum::{fixed, general, max, median, min, round1, round2};
 use crate::types::{
     Decision, EC_FLUSH_FEED_MARGIN, P0_STALL_AFTER_MIN, P0_STALL_RATE_FLOOR, P1_RISE_GAIN_FRACTION,
     P1_STALL_BAND_PTS, P2Mode, Phase, Reason, ReasonKind, WaitingCondition, ZoneParams,
     ZoneSnapshot,
 };
 
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
 /// Median of a run of finite moisture readings, or `None` if empty.
 pub fn settled_reading(readings: &[f64]) -> Option<f64> {
-    let mut vals: Vec<f64> = readings.iter().copied().filter(|v| v.is_finite()).collect();
-    if vals.is_empty() {
-        return None;
-    }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        Some(vals[mid])
-    } else {
-        Some((vals[mid - 1] + vals[mid]) / 2.0)
-    }
+    let vals: Vec<f64> = readings.iter().copied().filter(|v| v.is_finite()).collect();
+    median(&vals)
 }
 
 /// Returns `(rise, needed)` for the last P1 shot.
@@ -38,7 +22,7 @@ pub fn p1_rise(s: &ZoneSnapshot, p: &ZoneParams) -> (Option<f64>, f64) {
         && exp.is_finite()
         && exp > 0.0
     {
-        need = need.max(P1_RISE_GAIN_FRACTION * exp);
+        need = max(need, P1_RISE_GAIN_FRACTION * exp);
     }
     (rise, need)
 }
@@ -63,7 +47,7 @@ pub fn p1_stall_rewater(stalled_at: f64, p2_threshold: f64, band: f64) -> f64 {
     } else {
         P1_STALL_BAND_PTS
     };
-    round1((stalled_at - eff_band).min(p2_threshold).max(0.0))
+    round1(max(0.0, min(p2_threshold, stalled_at - eff_band)))
 }
 
 /// Effective P0 dryback percentage below peak.
@@ -93,7 +77,7 @@ pub fn p0_stalled(s: &ZoneSnapshot, p: &ZoneParams) -> bool {
     if rate < P0_STALL_RATE_FLOOR {
         return true;
     }
-    let remaining = (s.vwc - s.peak_vwc * (1.0 - p0_dryback(p) / 100.0)).max(0.0);
+    let remaining = max(0.0, s.vwc - s.peak_vwc * (1.0 - p0_dryback(p) / 100.0));
     s.phase_minutes + remaining / rate * 60.0 > p.p0_max_wait_min
 }
 
@@ -103,7 +87,7 @@ pub fn ec_flush_goal(s: &ZoneSnapshot, p: &ZoneParams) -> Option<f64> {
         return None;
     }
     let feed = s.feed_ec.filter(|v| v.is_finite()).unwrap_or(0.0);
-    Some(p.ec_flush_target.max(feed + EC_FLUSH_FEED_MARGIN))
+    Some(max(p.ec_flush_target, feed + EC_FLUSH_FEED_MARGIN))
 }
 
 pub fn p2_timed_size(p: &ZoneParams) -> f64 {
@@ -115,7 +99,7 @@ pub fn p2_timed_size(p: &ZoneParams) -> f64 {
 }
 
 pub fn p2_timed_ceiling(p: &ZoneParams) -> f64 {
-    p.p1_target.min(p.field_capacity - 2.0)
+    min(p.p1_target, p.field_capacity - 2.0)
 }
 
 /// Linear fraction (0..=1) of min-daily floor due by now.
@@ -127,7 +111,7 @@ pub fn floor_share(s: &ZoneSnapshot, p: &ZoneParams) -> f64 {
     if window <= 0.0 {
         return 1.0;
     }
-    (hours_since_on / window).clamp(0.0, 1.0)
+    min(1.0, max(0.0, hours_since_on / window))
 }
 
 pub fn p3_dryback(p: &ZoneParams) -> f64 {
@@ -184,9 +168,10 @@ pub fn ec_pid(
     integral += error;
     let lim = clamp_frac * base_threshold;
     if ki > 0.0 {
-        integral = integral.clamp(-lim / ki, lim / ki);
+        integral = max(-lim / ki, min(lim / ki, integral));
     }
-    let out = (kp * error + ki * integral + kd * (error - prev_error)).clamp(-lim, lim);
+    let out = kp * error + ki * integral + kd * (error - prev_error);
+    let out = max(-lim, min(lim, out));
     (round2(out), integral, error)
 }
 
@@ -229,33 +214,35 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
     {
         phase = Phase::P3;
         treason = format!(
-            "timed P2 end {:.1}h<={}h to lights-off",
-            s.hours_to_lights_off, p.p2_end_h_before_off
+            "timed P2 end {}h<={}h to lights-off",
+            fixed(s.hours_to_lights_off, 1),
+            general(p.p2_end_h_before_off)
         );
     } else if phase == Phase::P0 {
         if s.vwc <= p.p3_emergency_floor {
             phase = Phase::P1;
             treason = format!(
-                "P0 emergency bypass VWC {:.0}<=floor {:.0}",
-                s.vwc, p.p3_emergency_floor
+                "P0 emergency bypass VWC {}<=floor {}",
+                fixed(s.vwc, 0),
+                fixed(p.p3_emergency_floor, 0)
             );
         } else if s.phase_minutes < p.p0_min_wait_min {
             // Minimum wait holds P0 open
         } else if s.dryback_pct >= p0_dryback(p) {
             phase = Phase::P1;
-            treason = format!("P0 dryback done {:.0}%", s.dryback_pct);
+            treason = format!("P0 dryback done {}%", fixed(s.dryback_pct, 0));
         } else if p0_stalled(s, p) {
             phase = Phase::P1;
             treason = format!(
-                "P0 stalled: dryback {:.2} pts/h too slow to finish",
-                s.dryback_rate
+                "P0 stalled: dryback {} pts/h too slow to finish",
+                fixed(s.dryback_rate, 2)
             );
         } else if s.phase_minutes >= p.p0_max_wait_min {
             phase = Phase::P1;
-            treason = format!("P0 timeout {:.0}min", s.phase_minutes);
+            treason = format!("P0 timeout {}min", fixed(s.phase_minutes, 0));
         }
     } else if phase == Phase::P1 {
-        let p1_ceiling = p.p1_target.min(p.field_capacity);
+        let p1_ceiling = min(p.p1_target, p.field_capacity);
         let reached = s.p1_reached || s.vwc >= p1_ceiling;
         let (rise, need) = p1_rise(s, p);
         let waited = s.minutes_since_shot >= p.p1_time_between_min;
@@ -272,14 +259,15 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             && s.shot_count >= p.p1_min_shots
             && stall_count >= p.p1_stall_shots
         {
-            let at = s
-                .vwc_settled
-                .unwrap_or(s.vwc)
-                .max(s.p1_settled_before_shot.unwrap_or(s.vwc));
+            let at = max(
+                s.vwc_settled.unwrap_or(s.vwc),
+                s.p1_settled_before_shot.unwrap_or(s.vwc),
+            );
             phase = Phase::P2;
             treason = format!(
-                "P1 stalled at {:.1}%: {} shots did not raise moisture",
-                at, stall_count
+                "P1 stalled at {}%: {} shots did not raise moisture",
+                fixed(at, 1),
+                stall_count
             );
             p2_thr = p1_stall_rewater(at, p2_thr, p.p1_stall_band);
         } else if reached && s.p1_extra_shots >= p.p1_max_extra_shots && waited {
@@ -291,8 +279,9 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         } else if reached && s.daily_vol >= p.max_daily_volume {
             phase = Phase::P2;
             treason = format!(
-                "P1 at its target with the daily budget spent ({:.0}/{:.0}L)",
-                s.daily_vol, p.max_daily_volume
+                "P1 at its target with the daily budget spent ({}/{}L)",
+                fixed(s.daily_vol, 0),
+                fixed(p.max_daily_volume, 0)
             );
         } else if reached
             && s.shot_count >= p.p1_min_shots
@@ -300,7 +289,7 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             && waited
             && rise.is_some_and(|r| r < need)
         {
-            let r = rise.unwrap_or(0.0).max(0.0);
+            let r = max(rise.unwrap_or(0.0), 0.0);
             let what = if s.vwc_settled.is_some() && s.p1_settled_before_shot.is_some() {
                 "settled reading"
             } else {
@@ -308,10 +297,10 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             };
             phase = Phase::P2;
             treason = format!(
-                "P1 full: the last shot raised the {} {:.1} (< {})",
+                "P1 full: the last shot raised the {} {} (< {})",
                 what,
-                r,
-                round2(need)
+                fixed(r, 1),
+                general(round2(need))
             );
         }
     } else if phase == Phase::P2
@@ -320,13 +309,13 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         && s.vwc >= p.p3_emergency_floor
         && s.hours_to_lights_off <= 3.0
     {
-        let rate = if s.dryback_rate.is_finite() && s.dryback_rate > 0.0 {
+        let rate = if s.dryback_rate > 0.0 {
             s.dryback_rate
         } else {
             0.1
         };
         let target_vwc = s.peak_vwc * (1.0 - p3_dryback(p) / 100.0);
-        let remaining_points = (s.vwc - target_vwc).max(0.0);
+        let remaining_points = max(0.0, s.vwc - target_vwc);
         let hours_needed = if s.peak_vwc > 0.0 {
             remaining_points / rate
         } else {
@@ -335,8 +324,9 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         if hours_needed <= 12.0 && s.hours_to_lights_on <= hours_needed {
             phase = Phase::P3;
             treason = format!(
-                "predictive P3 (need {:.1}h, {:.1}h to on)",
-                hours_needed, s.hours_to_lights_on
+                "predictive P3 (need {}h, {}h to on)",
+                fixed(hours_needed, 1),
+                fixed(s.hours_to_lights_on, 1)
             );
         }
     }
@@ -348,16 +338,13 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
     let mut kind = ReasonKind::Idle;
 
     let ec_gap = if settled {
-        p.p2_min_interval_min.max(p.ec_settle_min)
+        max(p.p2_min_interval_min, p.ec_settle_min)
     } else {
         p.p2_min_interval_min
     };
     let ec_gap_ok = s.minutes_since_shot >= ec_gap;
     let feed_val = s.feed_ec.filter(|v| v.is_finite());
-    let dilutive = ec_val.is_some()
-        && feed_val.is_some()
-        && feed_val.unwrap() < ec_val.unwrap()
-        && !s.backed_up;
+    let dilutive = feed_val.zip(ec_val).is_some_and(|(feed, ec)| feed < ec) && !s.backed_up;
     let flush_ok = dilutive && s.vwc < p.field_capacity - 2.0;
 
     // PRIORITY 1: ANTI-LOCKOUT HIGH EC FLUSH
@@ -374,7 +361,7 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             };
             let msg = join_reason(
                 &treason,
-                &format!("BLOCK high EC {:.1} — {} (self-clears)", ec_now, why),
+                &format!("BLOCK high EC {} — {} (self-clears)", fixed(ec_now, 1), why),
             );
             return Decision {
                 phase,
@@ -386,12 +373,13 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         }
         if ec_gap_ok {
             if !s.steering_held {
-                let excess = (ec_now - p.max_ec).max(0.0);
-                size = p.p2_shot_size * (1.5 + excess.min(3.0) * 0.3);
+                let excess = max(ec_now - p.max_ec, 0.0);
+                size = p.p2_shot_size * (1.5 + min(excess, 3.0) * 0.3);
                 fire = true;
                 ir = format!(
-                    "FLUSH high EC {:.1}>={:.1} (anti-lockout)",
-                    ec_now, p.max_ec
+                    "FLUSH high EC {}>={} (anti-lockout)",
+                    fixed(ec_now, 1),
+                    fixed(p.max_ec, 1)
                 );
                 kind = ReasonKind::FlushHighEc;
             }
@@ -399,8 +387,10 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             let msg = join_reason(
                 &treason,
                 &format!(
-                    "HOLD high EC {:.1} — flush draining ({:.0}/{:.0}min)",
-                    ec_now, s.minutes_since_shot, ec_gap
+                    "HOLD high EC {} — flush draining ({}/{}min)",
+                    fixed(ec_now, 1),
+                    fixed(s.minutes_since_shot, 0),
+                    fixed(ec_gap, 0)
                 ),
             );
             return Decision {
@@ -425,30 +415,32 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
                 {
                     fire = true;
                     size = p.p0_ec_flush_shot;
-                    ir = format!("P0 EC flush {:.1}", ec_now);
+                    ir = format!("P0 EC flush {}", fixed(ec_now, 1));
                     kind = ReasonKind::P0EcFlush;
                 }
             }
             Phase::P1 => {
-                let p1_ceiling = p.p1_target.min(p.field_capacity);
+                let p1_ceiling = min(p.p1_target, p.field_capacity);
                 let reached = s.p1_reached || s.vwc >= p1_ceiling;
                 if s.minutes_since_shot >= p.p1_time_between_min {
-                    let raw = (p.p1_initial + p.p1_incr * s.shot_count as f64)
-                        .min(p.p1_initial + p.p1_incr * p.p1_max_shots as f64);
+                    let raw = min(
+                        p.p1_initial + p.p1_incr * s.shot_count as f64,
+                        p.p1_initial + p.p1_incr * p.p1_max_shots as f64,
+                    );
                     let (rise, _) = p1_rise(s, p);
                     if !reached {
-                        ir = format!("P1 ramp VWC {:.0}<{:.0}", s.vwc, p1_ceiling);
+                        ir = format!("P1 ramp VWC {}<{}", fixed(s.vwc, 0), fixed(p1_ceiling, 0));
                         kind = ReasonKind::P1Ramp;
                     } else if s.backed_up {
                         ir = "HOLD P1 extra shot: the table is not draining".into();
                         kind = ReasonKind::HoldBackedUp;
                     } else if s.p1_extra_shots == 0 || rise.is_none() {
-                        ir = format!("P1 extra shot at the target {:.0}", p1_ceiling);
+                        ir = format!("P1 extra shot at the target {}", fixed(p1_ceiling, 0));
                         kind = ReasonKind::P1Extra;
                     } else {
                         ir = format!(
-                            "P1 extra shot: the last one raised the peak {:.1}",
-                            rise.unwrap_or(0.0)
+                            "P1 extra shot: the last one raised the peak {}",
+                            fixed(rise.unwrap_or(0.0), 1)
                         );
                         kind = ReasonKind::P1Extra;
                     }
@@ -486,7 +478,7 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
                 {
                     fire = true;
                     size = p.p2_shot_size * 1.5;
-                    ir = format!("P2 rescue flush EC {:.1}", ec_now);
+                    ir = format!("P2 rescue flush EC {}", fixed(ec_now, 1));
                     kind = ReasonKind::P2Rescue;
                 } else if let Some(ec_now) = ec_val
                     && p.ec_target_p2 > 0.0
@@ -496,7 +488,7 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
                 {
                     fire = true;
                     size = p.p2_shot_size * 1.5;
-                    ir = format!("P2 dilute EC {:.1}", ec_now);
+                    ir = format!("P2 dilute EC {}", fixed(ec_now, 1));
                     kind = ReasonKind::P2Dilute;
                 } else if let (Some(g), Some(ec_now)) = (goal, ec_val)
                     && ec_now > g
@@ -505,7 +497,7 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
                 {
                     fire = true;
                     size = p.p2_shot_size * 1.5;
-                    ir = format!("P2 flush to EC target {:.1}>{:.1}", ec_now, g);
+                    ir = format!("P2 flush to EC target {}>{}", fixed(ec_now, 1), fixed(g, 1));
                     kind = ReasonKind::P2Dilute;
                 } else if timed {
                     let ceiling = p2_timed_ceiling(p);
@@ -515,28 +507,30 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
                     if p.p2_mode == P2Mode::TimedGuarded && topup_due {
                         fire = true;
                         size = topup;
-                        ir = format!("P2 top-up VWC {:.0}<{:.0}", s.vwc, p2_thr);
+                        ir = format!("P2 top-up VWC {}<{}", fixed(s.vwc, 0), fixed(p2_thr, 0));
                         kind = ReasonKind::P2Topup;
                     } else if slot_open && s.minutes_since_shot >= p.p2_timed_interval_min {
                         if p.p2_mode == P2Mode::TimedGuarded && s.vwc >= ceiling {
                             ir = format!(
-                                "SKIP timed P2 shot: VWC {:.1}>={:.1} (ceiling)",
-                                s.vwc, ceiling
+                                "SKIP timed P2 shot: VWC {}>={} (ceiling)",
+                                fixed(s.vwc, 1),
+                                fixed(ceiling, 1)
                             );
                         } else {
                             fire = true;
                             size = p2_timed_size(p);
                             kind = ReasonKind::P2Timed;
                             ir = format!(
-                                "P2 timed shot every {}min ({:.0}min since the last)",
-                                p.p2_timed_interval_min, s.minutes_since_shot
+                                "P2 timed shot every {}min ({}min since the last)",
+                                general(p.p2_timed_interval_min),
+                                fixed(s.minutes_since_shot, 0)
                             );
                         }
                     }
                 } else if topup_due {
                     fire = true;
                     size = topup;
-                    ir = format!("P2 top-up VWC {:.0}<{:.0}", s.vwc, p2_thr);
+                    ir = format!("P2 top-up VWC {}<{}", fixed(s.vwc, 0), fixed(p2_thr, 0));
                     kind = ReasonKind::P2Topup;
                 }
             }
@@ -545,16 +539,14 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
     }
 
     let p3_gap = p.p3_time_between_min.unwrap_or(0.0);
-    if !fire
-        && phase == Phase::P3
-        && s.vwc < p.p3_emergency_floor
-        && s.minutes_since_shot >= p3_gap
+    if !fire && phase == Phase::P3 && s.vwc < p.p3_emergency_floor && s.minutes_since_shot >= p3_gap
     {
         fire = true;
         size = p.p3_emergency_shot;
         ir = format!(
-            "P3 emergency VWC {:.0}<{:.0}",
-            s.vwc, p.p3_emergency_floor
+            "P3 emergency VWC {}<{}",
+            fixed(s.vwc, 0),
+            fixed(p.p3_emergency_floor, 0)
         );
         kind = ReasonKind::P3Emergency;
     }
@@ -569,11 +561,11 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         fire = true;
         size = p.p3_emergency_shot;
         ir = format!(
-            "P3 hold dryback VWC {:.1}<{:.1} ({}% of peak {:.1})",
-            s.vwc,
-            hold,
-            p3_dryback(p),
-            s.peak_vwc
+            "P3 hold dryback VWC {}<{} ({}% of peak {})",
+            fixed(s.vwc, 1),
+            fixed(hold, 1),
+            general(p3_dryback(p)),
+            fixed(s.peak_vwc, 1)
         );
         kind = ReasonKind::P3Hold;
     }
@@ -585,10 +577,10 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         && s.minutes_since_shot > p.watchdog_hours * 60.0
         && s.vwc < p2_thr;
     let watchdog_ir = format!(
-        "WATCHDOG {:.1}h no water (VWC {:.0}<{:.0})",
-        s.minutes_since_shot / 60.0,
-        s.vwc,
-        p2_thr
+        "WATCHDOG {}h no water (VWC {}<{})",
+        fixed(s.minutes_since_shot / 60.0, 1),
+        fixed(s.vwc, 0),
+        fixed(p2_thr, 0)
     );
     if !fire && watchdog_due {
         fire = true;
@@ -610,8 +602,10 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         fire = true;
         size = p.p2_shot_size;
         ir = format!(
-            "MIN-DAILY floor {:.1}<{:.1} of {:.1}L (guaranteed)",
-            s.daily_vol, floor_due, p.min_daily_volume
+            "MIN-DAILY floor {}<{} of {}L (guaranteed)",
+            fixed(s.daily_vol, 1),
+            fixed(floor_due, 1),
+            fixed(p.min_daily_volume, 1)
         );
         kind = ReasonKind::MinDaily;
     }
@@ -626,8 +620,9 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
         } else {
             fire = false;
             ir = format!(
-                "BLOCK daily-cap {:.0}/{:.0}L (budget; emergencies exempt)",
-                s.daily_vol, p.max_daily_volume
+                "BLOCK daily-cap {}/{}L (budget; emergencies exempt)",
+                fixed(s.daily_vol, 0),
+                fixed(p.max_daily_volume, 0)
             );
             kind = ReasonKind::BlockDailyCap;
         }
@@ -639,10 +634,10 @@ pub fn decide(s: &ZoneSnapshot, p: &ZoneParams) -> Decision {
             &reason_text,
             "EC unknown: base VWC watering; salt protection unverified",
         );
-    } else if feed_val.is_none() && ec_val.unwrap() >= p.max_ec {
+    } else if let Some(ec_now) = ec_val.filter(|v| feed_val.is_none() && *v >= p.max_ec) {
         reason_text = join_reason(
             &reason_text,
-            &format!("high EC {:.1} not flushed: feed EC unknown", ec_val.unwrap()),
+            &format!("high EC {} not flushed: feed EC unknown", fixed(ec_now, 1)),
         );
     }
 
@@ -670,8 +665,10 @@ pub fn next_shot_size(s: &ZoneSnapshot, p: &ZoneParams) -> f64 {
             } else {
                 0
             };
-            let raw = (p.p1_initial + p.p1_incr * count as f64)
-                .min(p.p1_initial + p.p1_incr * p.p1_max_shots as f64);
+            let raw = min(
+                p.p1_initial + p.p1_incr * count as f64,
+                p.p1_initial + p.p1_incr * p.p1_max_shots as f64,
+            );
             ec_adjust(raw, ec, p.ec_target_p1, &p.ec_adjust_up, &p.ec_adjust_down)
         }
         Phase::P2 => {
@@ -691,243 +688,188 @@ pub fn next_shot_size(s: &ZoneSnapshot, p: &ZoneParams) -> f64 {
     }
 }
 
-/// Lists the conditions currently governing what moves this zone next.
+fn wait(rule: &str, shot: bool, to: Option<Phase>, summary: String) -> WaitingCondition {
+    WaitingCondition {
+        rule: rule.into(),
+        shot,
+        to,
+        summary: Some(summary),
+        ..Default::default()
+    }
+}
+
+impl WaitingCondition {
+    fn reading(mut self, metric: &str, op: &str, value: f64, now: f64) -> Self {
+        self.metric = Some(metric.into());
+        self.op = Some(op.into());
+        self.value = Some(round2(value));
+        self.now = Some(round2(now));
+        self
+    }
+
+    fn after(mut self, minutes: f64) -> Self {
+        self.in_min = Some(round1(max(0.0, minutes)));
+        self
+    }
+
+    /// The time left of a minimum gap between shots; no gap set, no wait to show.
+    fn after_gap(self, gap: f64, since_shot: f64) -> Self {
+        if gap > 0.0 {
+            self.after(gap - since_shot)
+        } else {
+            self
+        }
+    }
+}
+
+/// What would move this zone next, by the rules `decide` applies; whichever comes first acts.
+///
+/// It says what the engine checks, not what will happen: the controller's gates, the EC flush and
+/// rescue rules, the watchdog, the daily minimum and P2's early move to P3 are not in it.
 pub fn waiting_for(s: &ZoneSnapshot, p: &ZoneParams) -> Vec<WaitingCondition> {
-    let ec = if s.ec_settled.is_some_and(|v| v.is_finite()) {
+    let ec = if s.ec_settled.is_some_and(f64::is_finite) {
         s.ec_settled
     } else {
         s.ec
     };
     let ec_val = ec.filter(|v| v.is_finite());
+    let since = s.minutes_since_shot;
     let mut items = Vec::new();
 
     match s.phase {
         Phase::P0 => {
-            items.push(WaitingCondition {
-                rule: "p0_timeout".into(),
-                shot: false,
-                to: Some(Phase::P1),
-                metric: None,
-                op: None,
-                value: None,
-                now: None,
-                in_min: Some(round1(
-                    (p.p0_max_wait_min.max(p.p0_min_wait_min) - s.phase_minutes).max(0.0),
-                )),
-                shots_left: None,
-                summary: Some("Start P1 ramp at P0 timeout".into()),
-            });
-            items.push(WaitingCondition {
-                rule: "p0_bypass".into(),
-                shot: false,
-                to: Some(Phase::P1),
-                metric: Some("vwc".into()),
-                op: Some("<=".into()),
-                value: Some(round2(p.p3_emergency_floor)),
-                now: Some(round2(s.vwc)),
-                in_min: None,
-                shots_left: None,
-                summary: Some("Emergency bypass into P1 if VWC hits rescue floor".into()),
-            });
+            items.push(
+                wait(
+                    "p0_timeout",
+                    false,
+                    Some(Phase::P1),
+                    "Start P1 ramp at P0 timeout".into(),
+                )
+                .after(max(p.p0_max_wait_min, p.p0_min_wait_min) - s.phase_minutes),
+            );
+            items.push(
+                wait(
+                    "p0_bypass",
+                    false,
+                    Some(Phase::P1),
+                    "Emergency bypass into P1 if VWC hits rescue floor".into(),
+                )
+                .reading("vwc", "<=", p.p3_emergency_floor, s.vwc),
+            );
             if s.peak_vwc > 0.0 {
                 let target = s.peak_vwc * (1.0 - p0_dryback(p) / 100.0);
-                let wait = p.p0_min_wait_min - s.phase_minutes;
+                let left = p.p0_min_wait_min - s.phase_minutes;
+                let text = format!(
+                    "Enter P1 when VWC dries to {:.1}% ({:.0}% dryback from {:.1}% peak)",
+                    target,
+                    p0_dryback(p),
+                    s.peak_vwc
+                );
                 items.push(WaitingCondition {
-                    rule: "p0_dryback".into(),
-                    shot: false,
-                    to: Some(Phase::P1),
-                    metric: Some("vwc".into()),
-                    op: Some("<=".into()),
-                    value: Some(round2(target)),
-                    now: Some(round2(s.vwc)),
-                    in_min: if wait > 0.0 { Some(round1(wait)) } else { None },
-                    shots_left: None,
-                    summary: Some(format!(
-                        "Enter P1 when VWC dries to {:.1}% ({:.0}% dryback from {:.1}% peak)",
-                        target,
-                        p0_dryback(p),
-                        s.peak_vwc
-                    )),
+                    in_min: (left > 0.0).then(|| round1(left)),
+                    dryback: Some(round2(p0_dryback(p))),
+                    peak: Some(round1(s.peak_vwc)),
+                    ..wait("p0_dryback", false, Some(Phase::P1), text)
+                        .reading("vwc", "<=", target, s.vwc)
                 });
             }
         }
         Phase::P1 => {
-            let ceiling = p.p1_target.min(p.field_capacity);
+            let ceiling = min(p.p1_target, p.field_capacity);
             let reached = s.p1_reached || s.vwc >= ceiling;
             if s.shot_count < p.p1_max_shots && !s.steering_held && !reached {
-                items.push(WaitingCondition {
-                    rule: "p1_ramp".into(),
-                    shot: true,
-                    to: None,
-                    metric: Some("vwc".into()),
-                    op: Some("<".into()),
-                    value: Some(round2(ceiling)),
-                    now: Some(round2(s.vwc)),
-                    in_min: Some(round1((p.p1_time_between_min - s.minutes_since_shot).max(0.0))),
-                    shots_left: None,
-                    summary: Some(format!("Next P1 ramp shot toward {:.1}% VWC", ceiling)),
-                });
+                let text = format!("Next P1 ramp shot toward {ceiling:.1}% VWC");
+                items.push(
+                    wait("p1_ramp", true, None, text)
+                        .reading("vwc", "<", ceiling, s.vwc)
+                        .after(p.p1_time_between_min - since),
+                );
             }
+            // At the target: one more shot, then P2 once a shot no longer gives the rise it needs.
+            let extra_left = u32::from(s.p1_extra_shots == 0);
+            let text = format!("Graduate to P2 once slab plateaus at {ceiling:.1}%");
             items.push(WaitingCondition {
-                rule: "p1_done".into(),
-                shot: false,
-                to: Some(Phase::P2),
-                metric: Some("vwc".into()),
-                op: Some(">=".into()),
-                value: Some(round2(ceiling)),
-                now: Some(round2(s.vwc)),
-                in_min: None,
-                shots_left: Some(
-                    p.p1_min_shots
-                        .saturating_sub(s.shot_count)
-                        .max(if s.p1_extra_shots > 0 { 0 } else { 1 }),
-                ),
-                summary: Some(format!("Graduate to P2 once slab plateaus at {:.1}%", ceiling)),
+                shots_left: Some(p.p1_min_shots.saturating_sub(s.shot_count).max(extra_left)),
+                rise_min: Some(round2(p1_rise(s, p).1)),
+                ..wait("p1_done", false, Some(Phase::P2), text).reading("vwc", ">=", ceiling, s.vwc)
             });
+            let text = "Graduate to P2 at max P1 ramp shots".into();
             items.push(WaitingCondition {
-                rule: "p1_max_shots".into(),
-                shot: false,
-                to: Some(Phase::P2),
-                metric: None,
-                op: None,
-                value: None,
-                now: None,
-                in_min: None,
                 shots_left: Some(p.p1_max_shots.saturating_sub(s.shot_count)),
-                summary: Some("Graduate to P2 at max P1 ramp shots".into()),
+                ..wait("p1_max_shots", false, Some(Phase::P2), text)
             });
         }
         Phase::P2 => {
             if !s.steering_held {
-                let gap = p.p2_time_between_min;
                 if p.p2_mode != P2Mode::Timed {
-                    items.push(WaitingCondition {
-                        rule: "p2_topup".into(),
-                        shot: true,
-                        to: None,
-                        metric: Some("vwc".into()),
-                        op: Some("<".into()),
-                        value: Some(round2(p.p2_threshold)),
-                        now: Some(round2(s.vwc)),
-                        in_min: if gap > 0.0 {
-                            Some(round1((gap - s.minutes_since_shot).max(0.0)))
-                        } else {
-                            None
-                        },
-                        shots_left: None,
-                        summary: Some(format!("Top-up shot if VWC drops below {:.1}%", p.p2_threshold)),
-                    });
+                    let text = format!("Top-up shot if VWC drops below {:.1}%", p.p2_threshold);
+                    items.push(
+                        wait("p2_topup", true, None, text)
+                            .reading("vwc", "<", p.p2_threshold, s.vwc)
+                            .after_gap(p.p2_time_between_min, since),
+                    );
                 }
                 if matches!(p.p2_mode, P2Mode::Timed | P2Mode::TimedGuarded) {
-                    let mut wait = p.p2_timed_interval_min - s.minutes_since_shot;
-                    if let Some(h) = s.hours_since_lights_on {
-                        wait = wait.max((p.p2_timed_first_h - h) * 60.0);
-                    }
+                    let slot = p.p2_timed_interval_min - since;
+                    let left = s
+                        .hours_since_lights_on
+                        .map_or(slot, |h| max(slot, (p.p2_timed_first_h - h) * 60.0));
+                    let text = format!("Timed P2 shot ({:.1}% substrate)", p2_timed_size(p));
                     items.push(WaitingCondition {
-                        rule: "p2_timed".into(),
-                        shot: true,
-                        to: None,
-                        metric: None,
-                        op: None,
-                        value: None,
-                        now: None,
-                        in_min: Some(round1(wait.max(0.0))),
-                        shots_left: None,
-                        summary: Some(format!(
-                            "Timed P2 shot ({:.1}% substrate)",
-                            p2_timed_size(p)
-                        )),
+                        size: Some(round2(p2_timed_size(p))),
+                        ceiling: (p.p2_mode == P2Mode::TimedGuarded)
+                            .then(|| round2(p2_timed_ceiling(p))),
+                        ..wait("p2_timed", true, None, text).after(left)
                     });
                 }
                 if let Some(ec_now) = ec_val
                     && p.ec_target_p2 > 0.0
                 {
                     let dilute_at = p.ec_target_p2 * p.p2_dilute_ratio;
-                    items.push(WaitingCondition {
-                        rule: "p2_dilute".into(),
-                        shot: true,
-                        to: None,
-                        metric: Some("ec".into()),
-                        op: Some(">".into()),
-                        value: Some(round2(dilute_at)),
-                        now: Some(round2(ec_now)),
-                        in_min: None,
-                        shots_left: None,
-                        summary: Some(format!("Dilute flush if pore EC exceeds {:.1} mS/cm", dilute_at)),
-                    });
+                    let text = format!("Dilute flush if pore EC exceeds {dilute_at:.1} mS/cm");
+                    items.push(
+                        wait("p2_dilute", true, None, text).reading("ec", ">", dilute_at, ec_now),
+                    );
                 }
             }
-            let end_in = if p.p2_end_h_before_off > 0.0 {
-                (s.hours_to_lights_off - p.p2_end_h_before_off) * 60.0
+            let timed_end = p.p2_end_h_before_off > 0.0;
+            let end_in = if timed_end {
+                s.hours_to_lights_off - p.p2_end_h_before_off
             } else {
-                s.hours_to_lights_off * 60.0
+                s.hours_to_lights_off
             };
+            let text = "Enter P3 overnight dryback before lights off".into();
             items.push(WaitingCondition {
-                rule: "lights_off".into(),
-                shot: false,
-                to: Some(Phase::P3),
-                metric: None,
-                op: None,
-                value: None,
-                now: None,
-                in_min: Some(round1(end_in.max(0.0))),
-                shots_left: None,
-                summary: Some("Enter P3 overnight dryback before lights off".into()),
+                timed_end,
+                ..wait("lights_off", false, Some(Phase::P3), text).after(end_in * 60.0)
             });
         }
         Phase::P3 => {
-            let p3_gap = p.p3_time_between_min.unwrap_or(0.0);
-            items.push(WaitingCondition {
-                rule: "p3_emergency".into(),
-                shot: true,
-                to: None,
-                metric: Some("vwc".into()),
-                op: Some("<".into()),
-                value: Some(round2(p.p3_emergency_floor)),
-                now: Some(round2(s.vwc)),
-                in_min: if p3_gap > 0.0 {
-                    Some(round1((p3_gap - s.minutes_since_shot).max(0.0)))
-                } else {
-                    None
-                },
-                shots_left: None,
-                summary: Some(format!(
-                    "Overnight rescue shot if VWC drops below {:.1}%",
-                    p.p3_emergency_floor
-                )),
-            });
+            let gap = p.p3_time_between_min.unwrap_or(0.0);
+            let text = format!(
+                "Overnight rescue shot if VWC drops below {:.1}%",
+                p.p3_emergency_floor
+            );
+            items.push(
+                wait("p3_emergency", true, None, text)
+                    .reading("vwc", "<", p.p3_emergency_floor, s.vwc)
+                    .after_gap(gap, since),
+            );
             if let Some(hold) = p3_hold_level(s, p)
                 && !s.steering_held
             {
+                let text = format!("Hold overnight dryback above {hold:.1}% VWC");
                 items.push(WaitingCondition {
-                    rule: "p3_hold".into(),
-                    shot: true,
-                    to: None,
-                    metric: Some("vwc".into()),
-                    op: Some("<".into()),
-                    value: Some(round2(hold)),
-                    now: Some(round2(s.vwc)),
-                    in_min: if p3_gap > 0.0 {
-                        Some(round1((p3_gap - s.minutes_since_shot).max(0.0)))
-                    } else {
-                        None
-                    },
-                    shots_left: None,
-                    summary: Some(format!("Hold overnight dryback above {:.1}% VWC", hold)),
+                    dryback: Some(p3_dryback(p)),
+                    ..wait("p3_hold", true, None, text)
+                        .reading("vwc", "<", hold, s.vwc)
+                        .after_gap(gap, since)
                 });
             }
-            items.push(WaitingCondition {
-                rule: "lights_on".into(),
-                shot: false,
-                to: Some(Phase::P0),
-                metric: None,
-                op: None,
-                value: None,
-                now: None,
-                in_min: Some(round1((s.hours_to_lights_on * 60.0).max(0.0))),
-                shots_left: None,
-                summary: Some("Start P0 morning dryback at lights-on".into()),
-            });
+            let text = "Start P0 morning dryback at lights-on".into();
+            items.push(
+                wait("lights_on", false, Some(Phase::P0), text).after(s.hours_to_lights_on * 60.0),
+            );
         }
     }
 
@@ -947,7 +889,7 @@ mod tests {
             peak_vwc: 65.0,
             dryback_pct: 36.0,
             minutes_since_shot: 120.0,
-            ..Default::default()
+            ..ZoneSnapshot::demo()
         };
         let d = decide(&s, &p);
         assert_eq!(d.phase, Phase::P1);
@@ -968,7 +910,7 @@ mod tests {
             vwc: 55.0,
             daily_vol: 21.0,
             minutes_since_shot: 45.0,
-            ..Default::default()
+            ..ZoneSnapshot::demo()
         };
         let d = decide(&s, &p);
         assert!(!d.fire);
@@ -998,7 +940,7 @@ mod tests {
             ec_settled: Some(9.5),
             feed_ec: Some(2.5),
             minutes_since_shot: 50.0,
-            ..Default::default()
+            ..ZoneSnapshot::demo()
         };
         let d = decide(&s, &p);
         assert!(d.fire);
@@ -1026,7 +968,7 @@ mod tests {
             vwc: 38.0,
             steering_held: true,
             minutes_since_shot: 30.0,
-            ..Default::default()
+            ..ZoneSnapshot::demo()
         };
         let d = decide(&s, &p);
         assert!(d.fire);
@@ -1050,7 +992,7 @@ mod tests {
             hours_since_lights_on: Some(5.0),
             hours_to_lights_off: 7.0, // window = 10h, share = 0.5 -> floor_due = 5.0L
             minutes_since_shot: 20.0,
-            ..Default::default()
+            ..ZoneSnapshot::demo()
         };
         let d = decide(&s, &p);
         assert!(d.fire);

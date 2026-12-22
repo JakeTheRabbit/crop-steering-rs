@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::pynum;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShotPriority {
@@ -35,7 +37,7 @@ pub fn capacity_ok(
     }
     match max_flow_lph {
         None => true,
-        Some(max_f) => running_lph.iter().sum::<f64>() + this_lph <= max_f,
+        Some(max_f) => pynum::sum(running_lph.iter().copied()) + this_lph <= max_f,
     }
 }
 
@@ -64,7 +66,7 @@ pub fn worst_case_lph(
     }
     candidates.extend(largest.values().copied());
     candidates.sort_by(|a, b| b.total_cmp(a));
-    candidates.into_iter().take(max_concurrent).sum()
+    pynum::sum(candidates.into_iter().take(max_concurrent))
 }
 
 /// Stable ordering: priority (Rescue > Steering > Timer > Manual), then FIFO.

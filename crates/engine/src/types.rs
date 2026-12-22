@@ -77,27 +77,21 @@ pub enum SubstrateProfile {
 }
 
 impl SubstrateProfile {
+    /// A new room's zone on this substrate, steered vegetatively.
     pub fn default_params(&self) -> ZoneParams {
-        let mut p = ZoneParams::default();
-        match self {
-            SubstrateProfile::Generic => {}
-            SubstrateProfile::Rockwool => {
-                p.field_capacity = 75.0;
-                p.p1_target = 70.0;
-                p.p2_threshold = 65.0;
-                p.p3_emergency_floor = 40.0;
-                p.dryback_target = 15.0;
-            }
-            SubstrateProfile::Coco => {
-                p.ec_settle_min = 60.0;
-                p.field_capacity = 65.0;
-                p.p1_target = 60.0;
-                p.p2_threshold = 55.0;
-                p.p3_emergency_floor = 30.0;
-                p.dryback_target = 35.0;
-            }
+        let n = self.numbers();
+        ZoneParams {
+            field_capacity: n.field_capacity,
+            p1_target: n.p1_target_vwc,
+            p2_threshold: n.p2_vwc_threshold,
+            p3_emergency_floor: n.p3_emergency_vwc_threshold,
+            dryback_target: n.vegetative_dryback_target,
+            ec_settle_min: n.ec_settle_min,
+            p1_rise_pts: n.p1_rise_pts,
+            p0_ec_flush_ratio: n.p0_ec_flush_ratio,
+            p0_ec_flush_shot: n.p0_ec_flush_shot,
+            ..Default::default()
         }
-        p
     }
 }
 
@@ -302,8 +296,49 @@ pub struct ZoneSnapshot {
     pub ec_flushing: bool,
 }
 
+/// A zone nothing is known about: no reading, lights off, no gap elapsed. No rule fires on it, so a
+/// field a caller forgets to fill can hold a shot but never start one.
 impl Default for ZoneSnapshot {
     fn default() -> Self {
+        Self {
+            vwc: f64::NAN,
+            ec: None,
+            phase: Phase::P3,
+            peak_vwc: 0.0,
+            dryback_pct: 0.0,
+            dryback_rate: 0.0,
+            shot_count: 0,
+            phase_minutes: 0.0,
+            minutes_since_shot: 0.0,
+            daily_vol: 0.0,
+            ec_smooth: None,
+            lights_on: false,
+            lights_just_on: false,
+            hours_to_lights_on: 24.0,
+            hours_to_lights_off: 0.0,
+            uptime_min: 0.0,
+            feed_ec: None,
+            new_grow_day: false,
+            ec_settled: None,
+            steering_held: false,
+            hours_since_lights_on: None,
+            backed_up: false,
+            p1_reached: false,
+            p1_peak_before_shot: None,
+            p1_extra_shots: 0,
+            vwc_settled: None,
+            p1_settled_before_shot: None,
+            p1_expected_rise: None,
+            p1_flat_shots: 0,
+            p1_probe_suspect: false,
+            ec_flushing: false,
+        }
+    }
+}
+
+impl ZoneSnapshot {
+    /// A lit zone mid-maintenance with invented readings, for demos and tests only.
+    pub fn demo() -> Self {
         Self {
             vwc: 55.0,
             ec: Some(3.5),
@@ -349,7 +384,8 @@ pub struct Decision {
     pub reason: Reason,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaitingCondition {
     pub rule: String,
     pub shot: bool,
@@ -367,6 +403,23 @@ pub struct WaitingCondition {
     pub in_min: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shots_left: Option<u32>,
+    /// The dryback asked for, % of `peak`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dryback: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f64>,
+    /// The rise, in VWC points, a P1 shot must give to keep the ramp going.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rise_min: Option<f64>,
+    /// Shot size, % of substrate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+    /// A guarded timed shot is skipped at or over this VWC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<f64>,
+    /// P3 starts at the room's timed P2 end, not at lights-off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub timed_end: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
@@ -378,6 +431,7 @@ pub enum SafetyLabel {
     EcUnknown,
     ApproachingSaturation,
     ApproachingEcLimit,
+    #[serde(rename = "over_saturated", alias = "over_saturation")]
     OverSaturation,
     EcLimitExceeded,
 }

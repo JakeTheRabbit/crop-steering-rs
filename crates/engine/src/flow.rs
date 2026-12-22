@@ -19,16 +19,15 @@ pub struct FlowReconciliation {
     pub verdict: FlowVerdict,
 }
 
-/// Convert metered volume to litres. Unknown unit returns `None` (never guessed).
+/// Convert a metered volume to litres. An unknown unit is never guessed: it gives `None`.
 pub fn to_litres(value: f64, unit: Option<&str>) -> Option<f64> {
     if !value.is_finite() {
         return None;
     }
-    let factor = match unit?.trim() {
+    let factor = match unit? {
         "L" | "l" => 1.0,
-        "m³" | "m3" => 1000.0,
+        "m³" => 1000.0,
         "gal" => 3.785411784,
-        "mL" | "ml" => 0.001,
         _ => return None,
     };
     Some(value * factor)
@@ -57,7 +56,7 @@ pub fn reconcile(commanded_l: f64, metered_l: Option<f64>) -> FlowReconciliation
         FlowVerdict::Ok
     };
     FlowReconciliation {
-        ratio: Some((ratio * 1000.0).round() / 1000.0),
+        ratio: Some(ratio),
         verdict,
     }
 }

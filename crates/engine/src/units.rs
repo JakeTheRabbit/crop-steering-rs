@@ -43,15 +43,6 @@ pub fn to_canonical(quantity: Quantity, value: f64, unit: Option<&str>) -> UnitC
         Quantity::Distance => "mm",
     };
 
-    if !value.is_finite() {
-        return UnitConversion {
-            value: None,
-            canonical_unit,
-            status: UnitStatus::Implausible,
-            reason: Some("reading is not finite".into()),
-        };
-    }
-
     let compact: String = unit
         .unwrap_or("")
         .chars()
@@ -137,6 +128,15 @@ pub fn to_canonical(quantity: Quantity, value: f64, unit: Option<&str>) -> UnitC
         },
     };
 
+    if !value.is_finite() {
+        return UnitConversion {
+            value: None,
+            canonical_unit,
+            status: UnitStatus::Implausible,
+            reason: Some("reading is not finite".into()),
+        };
+    }
+
     if let Some((offset, mul, div)) = exact {
         return UnitConversion {
             value: Some((value + offset) * mul / div),
@@ -191,5 +191,11 @@ mod tests {
         let ppm = to_canonical(Quantity::Ec, 1400.0, Some("ppm"));
         assert_eq!(ppm.status, UnitStatus::Refused);
         assert!(ppm.value.is_none());
+
+        // A probe that reads nothing yet in a unit nobody can convert is still that unit's fault.
+        let nan = to_canonical(Quantity::Ec, f64::NAN, Some("ppm"));
+        assert_eq!(nan.status, UnitStatus::Refused);
+        let blank = to_canonical(Quantity::Ec, f64::NAN, Some("mS/cm"));
+        assert_eq!((blank.value, blank.status), (None, UnitStatus::Implausible));
     }
 }

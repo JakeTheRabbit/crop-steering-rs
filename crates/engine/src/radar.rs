@@ -176,7 +176,10 @@ pub fn analyze_zone_radar(
     };
 
     let final_score = score.clamp(0, 100) as u32;
-    let status = if findings.iter().any(|f| f.severity == RadarSeverity::Critical) {
+    let status = if findings
+        .iter()
+        .any(|f| f.severity == RadarSeverity::Critical)
+    {
         RadarSeverity::Critical
     } else if !findings.is_empty() {
         RadarSeverity::Watch
@@ -276,7 +279,7 @@ mod tests {
             "Table A",
             true,
             Some(1.35),
-            0.20, // stalled under high VPD -> stomatal stress
+            0.20,                // stalled under high VPD -> stomatal stress
             &[52.0, 52.6, 53.3], // rising overnight with 0 shots -> weeping valve
             0,
             &[(3.5, 0.6), (3.5, 0.5)], // low gain -> channeling
