@@ -8,7 +8,6 @@ use fake::*;
 #[test]
 fn a_batch_closes_fills_mixes_and_doses_in_order() {
     let r = Rig::new();
-    r.hw.set(MAIN, "on");
     seq(&r, "batch_refill", false).unwrap();
     r.assert_safe("batch");
     let calls = r.hw.calls();
@@ -146,7 +145,7 @@ fn an_interrupted_dose_is_told_and_not_continued() {
     let mut polls = 0;
     // Dropped while the pump doses.
     while !r.hw.is_on(&dosing_of("balance")) {
-        polls += 20;
+        polls += 5;
         let fresh = Rig::new();
         poll_then_drop(
             polls,
@@ -1128,4 +1127,52 @@ fn rows_from_before_these_settings_still_load() {
     let e = dose(&r, "balance", 30.0).unwrap_err();
     assert!(e.contains("it has no dosing sensor"), "{e}");
     assert_eq!(r.hw.calls(), Vec::<String>::new());
+}
+
+/// Something else has a part of the plumbing on: no dose, no fill and no valve by hand goes on beside it,
+/// and it is left as it is.
+#[test]
+fn nothing_runs_beside_what_somebody_else_has_on() {
+    for (e, state) in [
+        (MAIN, "on"),
+        (PUMP, "on"),
+        (VALVE, "on"),
+        (WASTE, "on"),
+        (FILL, "unavailable"),
+        (RECIRC, "unknown"),
+    ] {
+        let r = Rig::new();
+        r.hw.set(e, state);
+        for no in [
+            dose(&r, "balance", 30.0).unwrap_err(),
+            seq(&r, "batch_refill", false).unwrap_err(),
+            seq(&r, "fill_tank", false).unwrap_err(),
+            seq(&r, "flush_table", false).unwrap_err(),
+        ] {
+            assert!(no.contains(e), "{e} {state}: {no}");
+        }
+        assert_eq!(r.hw.calls(), Vec::<String>::new(), "{e} {state}");
+        assert_eq!(r.hw.state(e), state);
+        assert_eq!(r.records(), 0);
+    }
+}
+
+/// Another valve opens on the plumbing while the tank mixes: the run ends, closes what it had on and
+/// leaves the other's.
+#[test]
+fn a_run_ends_when_somebody_else_opens_a_valve() {
+    let r = Rig::new();
+    r.edit(|x| x.manifold.recirc_premix_s = 300);
+    r.hw.after(60, TABLE_FLUSH, "on");
+    let no = dose(&r, "balance", 30.0).unwrap_err();
+    assert!(no.contains(TABLE_FLUSH), "{no}");
+    assert!((r.clock.now() - t0()).num_seconds() < 90);
+    assert_eq!(r.hw.on_now(), [TABLE_FLUSH]);
+    assert_eq!(
+        r.hw.count(&format!("off {TABLE_FLUSH}")),
+        1,
+        "only while it read off"
+    );
+    assert_eq!(r.hw.count("press"), 0);
+    assert_eq!(r.records(), 0);
 }

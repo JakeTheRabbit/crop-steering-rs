@@ -462,3 +462,24 @@ fn switches_put_on_by_hand_share_the_watchdog() {
     assert_eq!(r.hw.state(HELPER), "");
     assert!(r.hw.lock().dog_fired.is_empty());
 }
+
+/// What a run changed it may put back after STOP ALL, though nothing else may be set then.
+#[tokio::test]
+async fn a_dose_cut_by_stop_all_puts_the_pumps_volume_back_and_sets_nothing_else() {
+    let (r, ctl) = live();
+    let old = ctl.room_backend(&r.room);
+    let (c, id) = (ctl.clone(), r.room.clone());
+    let dose = tokio::spawn(async move { c.run_dose(&id, "balance", 30.0, false).await });
+    until("it doses", || r.hw.is_on(&dosing_of("balance"))).await;
+    assert_eq!(r.hw.state(&volume_of("balance")), "30");
+    ctl.stop_all(&r.room).await.unwrap();
+    assert!(dose.await.unwrap().is_err());
+    // The mix pump is the first to go off, and the dosing pump follows in the same second.
+    r.hw.lock().bad.clear();
+    r.assert_safe("STOP ALL");
+    assert_eq!(r.hw.state(&volume_of("balance")), "25");
+    assert!(old.set_number(&volume_of("balance"), 99.0).await.is_err());
+    assert!(old.press_button(&start_of("balance")).await.is_err());
+    assert_eq!(r.hw.state(&volume_of("balance")), "25");
+    assert_eq!(r.hw.count("press"), 1);
+}

@@ -3,7 +3,7 @@
 //!
 //! Every run is recorded before anything moves and its record goes only once all of it reads off, so
 //! a restart, a cancelled request or a panic leaves a record that `service_room` closes.
-use crate::{Io, actuator, monitors, watchdog};
+use crate::{Io, actuator, monitors, plumbing, watchdog};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use crop_steering_engine::{AlertSeverity, Quantity};
@@ -13,6 +13,7 @@ use crop_steering_store::Store;
 use crop_steering_store::models::{
     ActiveSequenceRecord, DosingPump, ManifoldState, MixCheck, Room, Zone,
 };
+use std::collections::BTreeSet;
 
 mod dose;
 mod ph;
@@ -145,6 +146,23 @@ async fn refuse_if_held(ctx: Ctx<'_>, room: &Room) -> Result<()> {
             Some(true) => bail!("refused: {e} reads water in the sump"),
             None => bail!("refused: the leak sensor ({e}) can't be read"),
         }
+    }
+    Ok(())
+}
+
+/// Refuse while the other controller of any room on this plumbing may be at work, or something of it is
+/// on that this controller did not switch on.
+async fn refuse_if_used(ctx: Ctx<'_>, room: &Room) -> Result<()> {
+    let rooms = run::held_rooms(ctx, room)?;
+    if let Some(why) = plumbing::others(ctx.io(), &rooms[1..]).await {
+        bail!("refused: {why}");
+    }
+    let mut all = BTreeSet::new();
+    for r in &rooms {
+        all.extend(run::manifold_entities(ctx, r)?);
+    }
+    if let Some(why) = plumbing::in_use(ctx.io(), &all).await? {
+        bail!("refused: {why}");
     }
     Ok(())
 }
@@ -1071,6 +1089,7 @@ async fn manual_on(
             bail!("refused: {why}");
         }
     }
+    refuse_if_used(ctx, room).await?;
     let limit_s = manual_limit_s(room, solenoid);
     let label = format!("{solenoid} by hand");
     let mut rec = run::begin_manual(ctx, room, &label, solenoid, zone_id, entity)?;
@@ -1543,6 +1562,7 @@ async fn close_orphans(ctx: Ctx<'_>, room_id: &str) -> Result<()> {
             "A dose or batch from before this version",
             Vec::new(),
         );
+        rec.opened = None;
         rec.kind = if room.dosing_hold { "sweep" } else { "prime" }.into();
         if !room.dosing_hold {
             rec.off = primed;

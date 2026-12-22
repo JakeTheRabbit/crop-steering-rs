@@ -5,7 +5,8 @@ use crate::state::{self, Around, Water};
 use crate::sump::{self, SumpMemory};
 use crate::turns::Turn;
 use crate::{
-    Controller, ControllerEvent, Io, actuator, ai, climate, manifold, safety, sensing, watchdog,
+    Controller, ControllerEvent, Io, actuator, ai, climate, manifold, plumbing, safety, sensing,
+    watchdog,
 };
 use anyhow::Result;
 use chrono::{DateTime, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
@@ -497,12 +498,12 @@ async fn sense_and_decide(
     }
     timers(io, mem, &room, &zones, &mut decided, now)?;
 
-    let sharing = safety::rooms_sharing(store, &room)?;
+    let around = plumbing::look(io, &room).await?;
     for z in &mut zones {
         let Some(d) = decided.get_mut(&z.id) else {
             continue;
         };
-        judge(io, &room, z, d, &photo, other, &sharing).await?;
+        judge(io, &room, z, d, &photo, &around).await?;
         if !readable {
             let why = Some("Home Assistant could not be read in this pass".to_string());
             z.live.blocked_by.clone_from(&why);
@@ -526,6 +527,7 @@ async fn sense_and_decide(
             })
             .collect();
         mem.watches.held(io, &room, &zones, &asked).await;
+        mem.watches.others(io, &room, &around).await;
     }
     logged(
         room_id,
@@ -571,25 +573,33 @@ async fn sense_and_decide(
     Ok(Some((room, store.list_zones(room_id)?, decided)))
 }
 
-/// The other controller was switched on: everything off, and this one only watches again.
+/// The other controller was switched on: what this one opened is closed, and it only watches again.
 async fn hand_back(ctl: &Controller, io: Io<'_>, room: &Room) -> Result<()> {
     let why = "The other controller of this room was switched on";
     warn!(room = %room.id, "{why}: back to shadow");
-    ctl.stop_all(&room.id).await?;
+    // First: from here on nothing passes but the closing of what this controller opened. The other one
+    // may be watering through the same pump and valves already.
+    ctl.store
+        .set_control_mode(&room.id, ControlMode::Shadow, why)?;
+    let closed = ctl.stop_own(&room.id, why).await;
+    // Through the controller's own backend: a room in shadow tells nobody.
+    let tell = Io {
+        backend: ctl.backend.as_ref(),
+        ..io
+    };
     monitors::alert(
-        io,
+        tell,
         room,
         "CS-609",
         None,
         "Two controllers for this room",
         format!(
-            "{why}. This one switched everything off, switched its watering off and is back in shadow: it waters \
-             nothing until a person makes it live again."
+            "{why}. This one closed what it had opened itself, switched its watering off and is back in shadow: it \
+             waters nothing until a person makes it live again."
         ),
     )
     .await;
-    ctl.store
-        .set_control_mode(&room.id, ControlMode::Shadow, why)?;
+    closed?;
     let gate = ctl.shared.gate.releasing(&room.id);
     climate::release(&ctl.store, gate.as_ref(), io.clock, &room.id).await
 }
@@ -1265,8 +1275,7 @@ async fn judge(
     z: &mut Zone,
     d: &mut Decided,
     photo: &PhotoperiodState,
-    other: OtherController,
-    sharing: &[Room],
+    around: &plumbing::Around,
 ) -> Result<()> {
     let blind = z.live.vwc.is_none();
     if blind && d.fire && z.live.daily_vol_l >= d.p.max_daily_volume {
@@ -1277,15 +1286,8 @@ async fn judge(
         );
         d.hold("block_daily_cap", text);
     }
-    let report = safety::before_shot(
-        io,
-        room,
-        z,
-        if d.fire { &d.kind } else { "" },
-        other,
-        sharing,
-    )
-    .await?;
+    let report =
+        safety::before_shot(io, room, z, if d.fire { &d.kind } else { "" }, around).await?;
     z.live.blocked_by.clone_from(&report.blocked_by);
     if d.fire {
         d.blocked_by.clone_from(&report.blocked_by);
@@ -1501,13 +1503,8 @@ async fn shoot_one(
         return Ok(());
     };
     sensing::feed_and_tank(io, &mut room).await;
-    let other = if io.backend.is_demo() {
-        OtherController::Off
-    } else {
-        gate::other_controller(io.backend, &room).await
-    };
-    let sharing = safety::rooms_sharing(io.store, &room)?;
-    let report = safety::before_shot(io, &room, &zone, &d.kind, other, &sharing).await?;
+    let around = plumbing::look(io, &room).await?;
+    let report = safety::before_shot(io, &room, &zone, &d.kind, &around).await?;
     let mut held = report.blocked_by;
     let timer_zone = zone.irrigation_mode == IrrigationMode::Timer;
     if held.is_none()

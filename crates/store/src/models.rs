@@ -1399,9 +1399,12 @@ pub struct ActiveSequenceRecord {
     /// The process that wrote it.
     #[serde(default)]
     pub boot_id: String,
-    /// Everything it may have on, in the order it is switched off.
+    /// Everything it may switch on, in the order it is switched off.
     #[serde(default)]
     pub off: Vec<String>,
+    /// What it did switch on and has not proven off. None in a record of an old version: all of `off`.
+    #[serde(default)]
+    pub opened: Option<Vec<String>>,
     /// Rooms whose watering it holds.
     #[serde(default)]
     pub held_rooms: Vec<String>,

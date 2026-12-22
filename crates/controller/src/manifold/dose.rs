@@ -478,7 +478,7 @@ async fn deliver(run: &mut Run<'_>, pump: &DosingPump, ml: f64, flow: f64) -> Re
     let confirm_by = expected + 15.0;
     let pressed_at = ctx.clock.now();
     let pressed = run.timer();
-    run.sent_on(&power);
+    run.sent_on(&power).map_err(refused)?;
     // A press that failed may still have reached the pump, so it is watched all the same.
     let press = ctx.backend.press_button(&start).await;
     let (mut seen, mut blind) = (false, false);

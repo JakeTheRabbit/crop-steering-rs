@@ -7,6 +7,7 @@ pub mod gate;
 pub mod manifold;
 pub mod monitors;
 mod pass;
+mod plumbing;
 mod pumps;
 pub mod safety;
 mod sensing;
@@ -15,6 +16,7 @@ mod sump;
 mod turns;
 mod watchdog;
 
+use actuator::Stopping;
 use anyhow::{Context, Result, bail};
 use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::clock::{Clock, SystemClock};
@@ -23,7 +25,7 @@ use crop_steering_store::models::{ControlMode, Room, ShotEvent};
 use gate::{Gate, OtherController, lock};
 use pass::Memory;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -95,6 +97,15 @@ impl Controller {
     /// shadow, while its other controller is on, or after a STOP ALL that came later than this call.
     pub fn room_backend(&self, room_id: &str) -> Arc<dyn HardwareBackend> {
         self.shared.gate.room(room_id)
+    }
+
+    /// For a person's own OFF, which may close what somebody else opened.
+    fn by_person(&self, room_id: &str, off: bool) -> Arc<dyn HardwareBackend> {
+        if off {
+            self.shared.gate.by_person(room_id)
+        } else {
+            self.room_backend(room_id)
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ControllerEvent> {
@@ -222,12 +233,18 @@ impl Controller {
                     )
                 }
             }
-            let other = |r: &&Room| r.id != room.id && r.control_mode != ControlMode::Live;
-            if let Some(r) = safety::rooms_sharing(&self.store, &room)?
-                .iter()
-                .find(other)
-            {
-                warn!(room = room_id, shares = %r.id, "a room in shadow uses the same plumbing");
+            let io = Io {
+                store: &self.store,
+                backend: self.backend.as_ref(),
+                clock: self.clock.as_ref(),
+            };
+            let sharing = safety::rooms_sharing(&self.store, &room)?;
+            if let Some(why) = plumbing::others(io, &sharing[1..]).await {
+                bail!("{why}: two controllers must never use one pump");
+            }
+            let path = plumbing::shot_path(&self.store, &sharing)?;
+            if let Some(why) = plumbing::in_use(io, &path).await? {
+                bail!("{why}: wait until everything on this plumbing reads off");
             }
         }
         let note = match mode {
@@ -305,13 +322,8 @@ impl Controller {
             .get_zone(room_id, zone_id)?
             .with_context(|| format!("zone {zone_id} not found"))?;
         sensing::feed_and_tank(io, &mut room).await;
-        let other = if backend.is_demo() {
-            OtherController::Off
-        } else {
-            self.shared.gate.other_controller(&room).await
-        };
-        let sharing = safety::rooms_sharing(&self.store, &room)?;
-        let report = safety::before_shot(io, &room, &zone, "test_shot", other, &sharing).await?;
+        let around = plumbing::look(io, &room).await?;
+        let report = safety::before_shot(io, &room, &zone, "test_shot", &around).await?;
         if !report.allowed {
             bail!(
                 "Test shot blocked: {}",
@@ -340,13 +352,63 @@ impl Controller {
     /// anything on before the first OFF is sent.
     pub async fn stop_all(&self, room_id: &str) -> Result<Room> {
         self.shared.gate.stop(room_id);
-        let backend = self.room_backend(room_id);
+        let backend = self.shared.gate.by_person(room_id);
         let clock = self.clock.as_ref();
         let room = actuator::stop_all_room(&self.store, backend.as_ref(), clock, room_id).await?;
         self.tell(ControllerEvent::RoomStopped {
             room_id: room_id.to_string(),
         });
         Ok(room)
+    }
+
+    /// Let go of a room without a person asking: what it opened is closed, and nothing that somebody else
+    /// switched on is touched.
+    pub(crate) async fn stop_own(&self, room_id: &str, why: &'static str) -> Result<Room> {
+        self.shared.gate.stop(room_id);
+        let backend = self.room_backend(room_id);
+        let io = Io {
+            store: &self.store,
+            backend: backend.as_ref(),
+            clock: self.clock.as_ref(),
+        };
+        let room = actuator::stop_room(io, room_id, Stopping::Own(why)).await?;
+        self.tell(ControllerEvent::RoomStopped {
+            room_id: room_id.to_string(),
+        });
+        Ok(room)
+    }
+
+    /// Before the process ends: nothing goes on any more, and every room's water and CO2 is closed and
+    /// proven closed, sent again until it is. The caller limits the time.
+    pub async fn close_down(&self) -> Result<()> {
+        self.shared.gate.close();
+        let mut stopped = HashSet::new();
+        loop {
+            let opened = self.store.list_opened()?;
+            let shots = self.store.list_active_shots()?;
+            let mut busy: BTreeSet<String> = (opened.into_iter().map(|d| d.room_id))
+                .chain(shots.iter().map(|s| s.room_id.clone()))
+                .collect();
+            for id in self.store.room_ids()? {
+                if climate::gas_until(&self.store, &id)?.is_some() {
+                    busy.insert(id);
+                }
+            }
+            let rooms = self.store.room_ids()?;
+            busy.retain(|id| rooms.contains(id));
+            if busy.is_empty() {
+                return Ok(());
+            }
+            for id in &busy {
+                if stopped.insert(id.clone()) {
+                    warn!(room = %id, "closing what the room has on before exit");
+                }
+                if let Err(e) = self.stop_own(id, "the controller is stopping").await {
+                    error!(room = %id, error = %format!("{e:#}"), "the room could not be stopped");
+                }
+            }
+            self.clock.sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// Give a dose a person confirmed, with its whole mixing sequence, unless `bench_calibration` is
@@ -437,7 +499,7 @@ impl Controller {
         let turn = on.then(|| self.turn(&room, false)).transpose()?;
         let (ctl, id, solenoid) = (self.clone(), room_id.to_string(), solenoid.to_string());
         self.apart(room_id, turn, async move {
-            let (backend, clock) = (ctl.room_backend(&id), ctl.clock.as_ref());
+            let (backend, clock) = (ctl.by_person(&id, !on), ctl.clock.as_ref());
             manifold::toggle_solenoid(
                 &ctl.store,
                 backend.as_ref(),
@@ -466,7 +528,7 @@ impl Controller {
             pump_id.map(str::to_string),
         );
         self.apart(room_id, turn, async move {
-            let (backend, clock) = (ctl.room_backend(&id), ctl.clock.as_ref());
+            let (backend, clock) = (ctl.by_person(&id, !active), ctl.clock.as_ref());
             manifold::set_pump_prime(
                 &ctl.store,
                 backend.as_ref(),
@@ -484,7 +546,7 @@ impl Controller {
         if leaking {
             self.shared.gate.stop(room_id);
         }
-        let (backend, clock) = (self.room_backend(room_id), self.clock.as_ref());
+        let (backend, clock) = (self.by_person(room_id, leaking), self.clock.as_ref());
         let done =
             manifold::set_sump_leak_state(&self.store, backend.as_ref(), clock, room_id, leaking)
                 .await;

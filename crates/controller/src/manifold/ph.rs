@@ -530,7 +530,8 @@ pub(super) async fn service(ctx: Ctx<'_>, room: &Room) -> Result<()> {
             return Ok(());
         }
     }
-    if super::refuse_if_held(ctx, room).await.is_err() {
+    let held = super::refuse_if_held(ctx, room).await;
+    if held.is_err() || super::refuse_if_used(ctx, room).await.is_err() {
         return Ok(());
     }
     edit(ctx, &room.id, unwatch)?;

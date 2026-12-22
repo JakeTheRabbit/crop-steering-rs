@@ -4,7 +4,7 @@ use crate::gate::{self, Gate, OtherController, lock};
 use crate::safety::{self, is_rescue};
 use crate::sensing::{changed_at, mapped};
 use crate::state::{self, Water};
-use crate::{Io, climate, manifold, monitors, watchdog};
+use crate::{Io, climate, manifold, monitors, plumbing, watchdog};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as Span, Utc};
 use crop_steering_engine::{FlowVerdict, reconcile_flow, runoff, to_litres};
@@ -27,6 +27,8 @@ const CONFIRM_S: f64 = 6.0;
 const CONFIRM_RETRY_S: f64 = 10.0;
 /// The stop conditions are asked at least this often while anything is open.
 const STOP_CHECK_S: f64 = 2.0;
+/// The valves somebody else may open on the same pump are read this often: there can be many.
+const OTHERS_CHECK_S: f64 = 10.0;
 /// No single request may hold a running shot for longer.
 const READ_LIMIT: Duration = Duration::from_secs(2);
 const SEND_LIMIT: Duration = Duration::from_secs(10);
@@ -109,7 +111,7 @@ async fn read(io: Io<'_>, entity: &str) -> Option<EntityState> {
         .ok()?
 }
 
-async fn is_on(io: Io<'_>, entity: &str) -> Option<bool> {
+pub(crate) async fn is_on(io: Io<'_>, entity: &str) -> Option<bool> {
     read(io, entity).await?.is_on()
 }
 
@@ -239,6 +241,8 @@ struct Shot<'a> {
     valve_at: Option<f64>,
     valve_opened: Option<DateTime<Utc>>,
     asked: f64,
+    /// When the valves of others were last read.
+    looked: f64,
     beat: f64,
     leak_blind: Option<f64>,
     leaked: bool,
@@ -263,6 +267,10 @@ impl Shot<'_> {
             if is_on(self.io, e).await == Some(true) {
                 return Some(Stop::External(e.clone()));
             }
+        }
+        if self.asked - self.looked >= OTHERS_CHECK_S {
+            self.looked = self.asked;
+            return (plumbing::other_valve(self.io, self.room).await).map(Stop::External);
         }
         None
     }
@@ -325,6 +333,16 @@ impl Shot<'_> {
         ) {
             "the other controller of this room was switched on"
         } else {
+            for r in safety::rooms_sharing(store, &room).ok()?.iter().skip(1) {
+                let other = gate::other_controller(self.io.backend, r);
+                let other = tokio::time::timeout(READ_LIMIT, other).await;
+                if matches!(other, Ok(OtherController::On)) {
+                    return Some(format!(
+                        "the other controller of {}, which shares this plumbing, was switched on",
+                        r.name
+                    ));
+                }
+            }
             return None;
         };
         Some(why.into())
@@ -338,6 +356,12 @@ impl Shot<'_> {
         lead_s: f64,
         until: Option<f64>,
     ) -> Result<(), End> {
+        // It came on since the checks: somebody else's, and not this shot's to close.
+        if is_on(self.io, entity).await == Some(true)
+            && !plumbing::ours(self.io.store).is_ok_and(|o| o.contains(entity))
+        {
+            return Err(End::Stopped(Stop::External(entity.into())));
+        }
         // Written down with its own time before it can move.
         self.rec
             .opened
@@ -511,6 +535,7 @@ impl Shot<'_> {
                 let _ = within(Duration::from_secs_f64(left.min(STOP_CHECK_S)), limits).await;
             }
             let left = deadline - self.watch.secs();
+            watchdog::extend(self.io, self.room, left, self.what()).await;
             if left > 0.0 {
                 self.watch.nap(left.min(STOP_CHECK_S)).await;
             }
@@ -520,7 +545,7 @@ impl Shot<'_> {
 
     /// Everything the shot can have on, valve first.
     fn devices(&self) -> Vec<String> {
-        devices(&self.rec)
+        sent_on(&self.rec)
     }
 
     /// Close after something else took the feed path: only what is still this shot's, and never a
@@ -531,6 +556,7 @@ impl Shot<'_> {
         let mut close = Vec::new();
         let mut kept = Vec::new();
         let mut closed_at = None;
+        let other = self.other_valve().await;
         for e in self.devices() {
             let state = read(self.io, &e).await;
             let off = state.as_ref().and_then(EntityState::is_on) == Some(false);
@@ -541,7 +567,9 @@ impl Shot<'_> {
             if off && self.pending.as_ref() != Some(&e) {
                 continue;
             }
-            if Some(&e) == self.rec.pump_entity.as_ref() && hold_on(self.io, self.room).await {
+            let hold =
+                Some(&e) == self.rec.pump_entity.as_ref() && hold_on(self.io, self.room).await;
+            if hold || (e != valve && other.is_some()) {
                 kept.push(e);
                 continue;
             }
@@ -560,8 +588,9 @@ impl Shot<'_> {
         }
         if !kept.is_empty() {
             did.push(format!(
-                "{} left on, because a hold uses it now.",
-                kept.join(", ")
+                "{} left on, because {} uses it now.",
+                kept.join(", "),
+                other.as_deref().unwrap_or("a hold")
             ));
         }
         if did.is_empty() {
@@ -570,13 +599,33 @@ impl Shot<'_> {
         (left, open_s, did.join(" "))
     }
 
+    /// A valve somebody else has open on this pump: cut off now, their shot is counted and gives nothing.
+    /// The pump and the line are left to `sweep`. With a leak they are cut all the same.
+    async fn other_valve(&self) -> Option<String> {
+        if self.leaked {
+            return None;
+        }
+        // Its own valve is shut by now or about to be, so the pump cannot wait long for this.
+        let look = async { Ok(plumbing::other_valve(self.io, self.room).await) };
+        within(READ_LIMIT, look).await.ok().flatten()
+    }
+
     /// Valve, a second, main line, pump, and read them all back -> what does not read off.
     async fn close(&mut self) -> (Vec<String>, Option<f64>) {
         let valve = self.rec.valve_entity.clone();
-        let _ = send(self.io, &valve, false).await;
+        if self.devices().contains(&valve) {
+            let _ = send(self.io, &valve, false).await;
+        }
         // Up to the command's acknowledgement: when it really closed is not known.
         let open_s = self.valve_at.map(|t| self.watch.secs() - t);
-        let upstream: Vec<String> = self.devices().into_iter().filter(|e| *e != valve).collect();
+        let mut upstream = self.devices();
+        upstream.retain(|e| *e != valve);
+        if !upstream.is_empty()
+            && let Some(other) = self.other_valve().await
+        {
+            warn!(room = %self.room.id, left = ?upstream, "left on: {other} is open on it");
+            upstream.clear();
+        }
         if !upstream.is_empty() {
             self.watch.nap(1.0).await;
         }
@@ -584,11 +633,21 @@ impl Shot<'_> {
             let _ = send(self.io, e, false).await;
         }
         let sent = self.watch.secs();
-        let (left, late) = confirm_off_first(self.io, &self.devices()).await;
+        let mut closed = self.devices();
+        closed.retain(|e| *e == valve || upstream.contains(e));
+        let (left, late) = confirm_off_first(self.io, &closed).await;
         // Its first OFF never landed, so water ran until the second did.
         let late = late.map(|s| sent + s - self.valve_at.unwrap_or(sent));
         (left, open_s.map(|s| late.map_or(s, |l| l.max(s))))
     }
+}
+
+/// Those of a shot's devices it switched on. A row of an old version says nothing, so all of them.
+pub(crate) fn sent_on(rec: &ActiveShotRecord) -> Vec<String> {
+    let old_row = rec.opened.is_empty() && rec.flow_lps <= 0.0;
+    let mut all = devices(rec);
+    all.retain(|e| old_row || rec.opened.iter().any(|(o, _)| o == e));
+    all
 }
 
 fn devices(rec: &ActiveShotRecord) -> Vec<String> {
@@ -681,6 +740,7 @@ pub async fn execute_shot(
         valve_at: None,
         valve_opened: None,
         asked: f64::NEG_INFINITY,
+        looked: 0.0,
         beat: 0.0,
         leak_blind: None,
         leaked: false,
@@ -1320,7 +1380,6 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
     io.store.clear_active_shot(&rec.id)?;
     io.store
         .update_zone(&rec.room_id, rec.zone_id, |z| z.live.valve_open = false)?;
-    watchdog::adopt(io, &room)?;
     watchdog::settle(io, &room.id).await?;
     for code in ["CS-308", "CS-309"] {
         monitors::clear(io, &room, code, Some(rec.zone_id));
@@ -1431,7 +1490,8 @@ pub(crate) async fn recover_faults(io: Io<'_>, room_id: &str) -> Result<()> {
 }
 
 /// Send OFF again to every device this controller switched on, that no shot or run accounts for and
-/// that never read off since.
+/// that never read off since. The pump and the main line may still feed a valve somebody else opened: they
+/// have the time of that one's shot to go off by themselves.
 pub(crate) async fn sweep(io: Io<'_>, gate: &Gate, room_id: &str) -> Result<()> {
     let Some(room) = io.store.get_room(room_id)? else {
         return Ok(());
@@ -1450,8 +1510,30 @@ pub(crate) async fn sweep(io: Io<'_>, gate: &Gate, room_id: &str) -> Result<()> 
         if accounted || room.hardware.co2_valve_entity.as_ref() == Some(&d.entity_id) {
             continue;
         }
-        let off = is_on(io, &d.entity_id).await == Some(false);
+        let state = read(io, &d.entity_id).await;
+        let on = state.as_ref().and_then(EntityState::is_on);
+        let off = on == Some(false);
         let age = io.clock.now() - d.at;
+        if on == Some(true)
+            && let Some(s) = &state
+            && is_own(io, &d.entity_id, s, d.at).await == Some(false)
+        {
+            info!(room = %room_id, entity = %d.entity_id, "switched off and on again by somebody else since, so it is left alone");
+            gate.disown(&d.entity_id)?;
+            continue;
+        }
+        let hw = &room.hardware;
+        let source = [&hw.pump_entity, &hw.main_line_entity]
+            .into_iter()
+            .any(|e| e.as_ref() == Some(&d.entity_id));
+        if on == Some(true)
+            && source
+            && !room.manifold_state.leak_detected
+            && age < Span::minutes(plumbing::TELL_AFTER_MIN)
+            && plumbing::other_valve(io, &room).await.is_some()
+        {
+            continue;
+        }
         // Opened in the future: the clock was set back since.
         if off && (age > Span::seconds(OWN_WINDOW_S.1) || age < Span::zero()) {
             gate.disown(&d.entity_id)?;
@@ -1476,6 +1558,20 @@ pub async fn stop_all_room(
         backend,
         clock,
     };
+    stop_room(io, room_id, Stopping::All).await
+}
+
+/// What a stop of a room closes.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Stopping {
+    /// A person's STOP ALL: every pump and valve of the room, whoever opened it.
+    All,
+    /// The controller lets go of the room by itself: only what this room opened and has not proven off.
+    Own(&'static str),
+}
+
+pub(crate) async fn stop_room(io: Io<'_>, room_id: &str, what: Stopping) -> Result<Room> {
+    let Io { store, backend, .. } = io;
     let room = store.update_room(room_id, |r| {
         r.watering_enabled = false;
         r.dosing_hold = false;
@@ -1506,24 +1602,63 @@ pub async fn stop_all_room(
             all.push(e.clone());
         }
     }
+    let shots = store.list_active_shots()?;
+    let opened = store.list_opened()?;
+    let words = match what {
+        Stopping::All => "STOP ALL was pressed",
+        Stopping::Own(why) => why,
+    };
+    let gas = room.hardware.co2_valve_entity.as_ref();
+    if what != Stopping::All {
+        let mut own: Vec<String> = (opened.iter())
+            .filter(|d| d.room_id == room_id && gas != Some(&d.entity_id))
+            .map(|d| d.entity_id.clone())
+            .collect();
+        own.extend(
+            (shots.iter())
+                .filter(|s| s.room_id == room_id)
+                .flat_map(sent_on),
+        );
+        all.retain(|e| own.contains(e));
+        for e in own {
+            if !all.contains(&e) {
+                all.push(e);
+            }
+        }
+    }
     // A shot of another room on this plumbing loses its water now: end it, so none is counted.
-    for s in store.list_active_shots()? {
-        if (s.room_id == room_id || devices(&s).iter().any(|e| all.contains(e)))
+    for s in &shots {
+        if (s.room_id == room_id || devices(s).iter().any(|e| all.contains(e)))
             && let Some(why) = lock(&LIVE).get_mut(&s.id)
         {
-            why.get_or_insert_with(|| "STOP ALL was pressed".into());
+            why.get_or_insert_with(|| words.into());
+        }
+    }
+    if what != Stopping::All
+        && let Some(other) = plumbing::other_valve(io, &room).await
+    {
+        // Cut off now, a shot of the other controller runs dry. `sweep` sees to them.
+        let hw = &room.hardware;
+        for e in [&hw.pump_entity, &hw.main_line_entity]
+            .into_iter()
+            .flatten()
+        {
+            if all.contains(e) {
+                warn!(room = %room_id, "{e} is left on: {other} is open on it");
+                all.retain(|x| x != e);
+            }
         }
     }
     if backend.is_shadow() {
         // Another controller runs this room's hardware: only what this one opened is its to close.
-        let own = store.list_opened()?;
-        all.retain(|e| own.iter().any(|d| d.entity_id == *e));
+        all.retain(|e| opened.iter().any(|d| d.entity_id == *e));
     }
     for e in &all {
         if let Err(err) = send(io, e, false).await {
             warn!(entity = %e, error = %err, "STOP ALL: off was not taken");
         }
     }
+    climate::stop_gas(io, &room, what == Stopping::All, words).await?;
     let left = if all.is_empty() {
         Vec::new()
     } else {
@@ -1543,7 +1678,6 @@ pub async fn stop_all_room(
         store.upsert_dosing_pump(&p)?;
     }
     if left.is_empty() {
-        watchdog::adopt(io, &room)?;
         watchdog::settle(io, room_id).await?;
     }
     let room = store.update_room(room_id, |r| {

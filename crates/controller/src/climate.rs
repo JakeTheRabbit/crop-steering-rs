@@ -1,6 +1,7 @@
 //! Room climate: reads the sensors, decides, and writes only what changed. A reading that is missing or
 //! old is never replaced by a guess: whatever depended on it goes to its safe side.
 use crate::manifold::{self, Ctx};
+use crate::{Io, watchdog};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, Timelike, Utc};
 use crop_steering_engine::{
@@ -184,6 +185,73 @@ fn save(ctx: Ctx, room_id: &str, rt: &Runtime) -> Result<()> {
 /// long ago, so nothing is held for ever by it.
 fn passed(now: DateTime<Utc>, since: DateTime<Utc>, secs: i64) -> bool {
     since > now || (now - since).num_seconds() >= secs
+}
+
+/// When an open CO2 valve's longest run ends. None: it is shut.
+pub(crate) fn gas_until(store: &Store, room_id: &str) -> Result<Option<DateTime<Utc>>> {
+    let rt: Runtime = store.get_runtime_state(&key(room_id))?.unwrap_or_default();
+    let (Some(open), Some(room)) = (rt.co2, store.get_room(room_id)?) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        open.opened_at + Duration::seconds(co2_max_run_s(&room)),
+    ))
+}
+
+/// STOP ALL was pressed: no CO2 until a person switches watering on again. Kept apart from the runtime,
+/// which a pass that is under way writes back whole.
+fn stopped_key(room_id: &str) -> String {
+    format!("co2_stopped:{room_id}")
+}
+
+fn is_stopped(store: &Store, room_id: &str) -> Result<bool> {
+    let key = stopped_key(room_id);
+    if store.get_runtime_state::<bool>(&key)? != Some(true) {
+        return Ok(false);
+    }
+    if store.get_room(room_id)?.is_some_and(|r| r.watering_enabled) {
+        store.put_runtime_state(&key, &false)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Shut the room's CO2 valve now, whenever it was last told to. `all`: a person's STOP ALL, which shuts
+/// it whoever opened it and keeps it shut. -> whether it is shut, as far as this controller opened it.
+pub(crate) async fn stop_gas(io: Io<'_>, room: &Room, all: bool, why: &str) -> Result<bool> {
+    let ctx = Ctx {
+        store: io.store,
+        backend: io.backend,
+        clock: io.clock,
+    };
+    if ctx.backend.is_demo() {
+        return Ok(true);
+    }
+    let mut rt = load(ctx, &room.id)?;
+    let all = all && !ctx.backend.is_shadow();
+    if all {
+        ctx.store.put_runtime_state(&stopped_key(&room.id), &true)?;
+    }
+    if rt.co2.is_none()
+        && let Some(valve) = room.hardware.co2_valve_entity.as_ref()
+        && is_switch(valve)
+    {
+        let opened = (ctx.store.list_opened()?.iter()).any(|d| d.entity_id == *valve);
+        if opened || (all && ctx.is_on(valve).await != Some(false)) {
+            rt.co2 = Some(co2_open(valve, ctx.clock.now(), false));
+        }
+    }
+    let Some(open) = rt.co2.as_mut() else {
+        return Ok(true);
+    };
+    open.tried_at = None;
+    close_co2(ctx, &room.id, &mut rt, why).await?;
+    let shut = rt.co2.is_none();
+    if shut {
+        ctx.store
+            .update_room(&room.id, |r| r.env.co2_injecting = false)?;
+    }
+    Ok(shut)
 }
 
 /// Track how long something has held -> whether it has for `secs`.
@@ -797,8 +865,14 @@ impl Control<'_> {
             ));
             return Ok(());
         }
+        let stopped = is_stopped(self.ctx.store, &room.id)?;
+        if stopped {
+            self.notes
+                .push("CO2 stays shut after STOP ALL until watering is switched on again".into());
+        }
         let may = got.lights_on == Some(true)
             && got.co2.is_some()
+            && !stopped
             && room.hardware_fault_latch.is_none()
             && !room.manifold_state.leak_detected;
         let want = may && dec.co2_valve_on;
@@ -839,7 +913,7 @@ impl Control<'_> {
             self.notes.push("CO2 rests after a full run".into());
             return Ok(());
         }
-        self.open_co2(&valve, false).await?;
+        self.open_co2(room, &valve, false).await?;
         if self.rt.co2.is_some() {
             self.notes.push("CO2 injecting".into());
         }
@@ -847,9 +921,10 @@ impl Control<'_> {
     }
 
     /// Open the CO2 valve: written down first, and shut again unless it reads open.
-    async fn open_co2(&mut self, valve: &str, by_hand: bool) -> Result<bool> {
+    async fn open_co2(&mut self, room: &Room, valve: &str, by_hand: bool) -> Result<bool> {
         self.rt.co2 = Some(co2_open(valve, self.now, by_hand));
         save(self.ctx, &self.room_id, &self.rt)?;
+        watchdog::arm_gas(self.ctx.io(), room, valve).await;
         if matches!(
             self.ctx.backend.set_switch_with_readback(valve, true).await,
             Ok(true)
@@ -1342,7 +1417,7 @@ async fn close_co2(ctx: Ctx<'_>, room_id: &str, rt: &mut Runtime, why: &str) -> 
         rt.co2_rest_until = Some(now + Duration::seconds(CO2_REST_S));
         save(ctx, room_id, rt)?;
         ctx.store.clear_alert(now, CO2_CODE, Some(room_id), None)?;
-        return Ok(());
+        return watchdog::settle(ctx.io(), room_id).await;
     }
     let Some(open) = rt.co2.as_mut() else {
         return Ok(());
@@ -1742,7 +1817,10 @@ async fn manual_co2_on(ctx: Ctx<'_>, room: &mut Room) -> Result<()> {
         now: ctx.clock.now(),
         notes: Vec::new(),
     };
-    let open = c.open_co2(&valve, true).await?;
+    // A person asks for it, so a STOP ALL from before is over for it.
+    ctx.store
+        .put_runtime_state(&stopped_key(&room.id), &false)?;
+    let open = c.open_co2(room, &valve, true).await?;
     save(ctx, &room.id, &c.rt)?;
     room.env.co2_injecting = c.rt.co2.is_some();
     if !open {

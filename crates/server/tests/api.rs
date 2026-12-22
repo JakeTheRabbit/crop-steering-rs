@@ -665,12 +665,50 @@ async fn a_normal_stop_closes_what_is_on_and_the_next_start_waters_again() {
     hw.set_switch("switch.demo_pump", true).await.unwrap();
     hw.set_switch("switch.demo_valve_1", true).await.unwrap();
     assert_eq!(ha.state_of("switch.demo_valve_1"), "on");
+    // CO2 by hand as well, and a fill valve somebody else has open.
+    ha.set("switch.demo_co2_valve", "off");
+    ha.set("switch.demo_fill", "on");
+    ha.set_with(
+        "sensor.demo_co2",
+        "700",
+        json!({ "unit_of_measurement": "ppm" }),
+    );
+    store
+        .update_room("room-a", |r| {
+            r.hardware.co2_valve_entity = Some("switch.demo_co2_valve".into());
+            r.hardware.co2_entity = Some("sensor.demo_co2".into());
+            r.hardware.fill_valve_entity = Some("switch.demo_fill".into());
+            (r.lights_on_hour, r.lights_off_hour) = (0.0, 24.0);
+        })
+        .unwrap();
+    let gas = serde_json::from_value(json!({ "co2_injecting": true })).unwrap();
+    (controller.apply_climate_command("room-a", &gas).await).unwrap();
+    assert_eq!(ha.state_of("switch.demo_co2_valve"), "on");
 
     shutdown::close_down(&controller).await.unwrap();
     assert_eq!(ha.state_of("switch.demo_valve_1"), "off");
     assert_eq!(ha.state_of("switch.demo_pump"), "off");
+    assert_eq!(ha.state_of("switch.demo_co2_valve"), "off");
+    assert_eq!(ha.state_of("switch.demo_fill"), "on", "it was not ours");
+    // Nothing goes on again while the process ends.
+    assert!((controller.apply_climate_command("room-a", &gas).await).is_err());
+    let hw = controller.room_backend("room-a");
+    assert!(hw.set_switch("switch.demo_pump", true).await.is_err());
     assert!(!store.get_room("room-a").unwrap().unwrap().watering_enabled);
 
+    // Not to a room in which a fault was found meanwhile.
+    let fault = |f: Option<&str>| {
+        let f = f.map(String::from);
+        store
+            .update_room("room-a", |r| r.hardware_fault_latch = f)
+            .unwrap();
+    };
+    let paused = store.get_secret("paused_by_shutdown").unwrap().unwrap();
+    fault(Some("the valve hangs"));
+    shutdown::resume(&store).unwrap();
+    assert!(!store.get_room("room-a").unwrap().unwrap().watering_enabled);
+    fault(None);
+    store.set_secret("paused_by_shutdown", &paused).unwrap();
     shutdown::resume(&store).unwrap();
     assert!(store.get_room("room-a").unwrap().unwrap().watering_enabled);
     // A person's own OFF after that start is kept at the next one.

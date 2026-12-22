@@ -489,6 +489,7 @@ impl Store {
                     deadline_at: None,
                     boot_id: String::new(),
                     off: Vec::new(),
+                    opened: None,
                     watering_at_start: false,
                     restore: Vec::new(),
                     left: Vec::new(),

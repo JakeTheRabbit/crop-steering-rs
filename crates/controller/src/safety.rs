@@ -1,5 +1,6 @@
 //! Everything that must be true before a valve opens. Unknown is never true.
 use crate::gate::OtherController;
+use crate::plumbing::Around;
 use crate::sensing::{in_grace, mapped};
 use crate::{Io, actuator, manifold, sensing, state};
 use anyhow::Result;
@@ -431,8 +432,7 @@ pub(crate) async fn before_shot(
     room: &Room,
     zone: &Zone,
     kind: &str,
-    other: OtherController,
-    sharing: &[Room],
+    around: &Around,
 ) -> Result<GateReport> {
     let now = io.clock.now();
     let mut r = evaluate(room, zone, io.backend, now, kind).await;
@@ -442,7 +442,7 @@ pub(crate) async fn before_shot(
     if room.control_mode == ControlMode::Live {
         r.check(
             "other_controller",
-            match other {
+            match around.other {
                 OtherController::Off => None,
                 OtherController::On => Some((
                     Some("CS-609"),
@@ -455,7 +455,11 @@ pub(crate) async fn before_shot(
             },
         );
     }
-    let sharing = || sharing.iter().filter(|o| o.id != room.id);
+    r.check(
+        "shared_other_controller",
+        (around.others.clone()).map(|why| (Some("CS-609"), why)),
+    );
+    let sharing = || around.sharing.iter().filter(|o| o.id != room.id);
     let latched = sharing().find(|o| o.hardware_fault_latch.is_some());
     r.check(
         "shared_plumbing_fault",
@@ -493,6 +497,10 @@ pub(crate) async fn before_shot(
                 "An interrupted shot's hardware is not accounted for yet".into(),
             )
         }),
+    );
+    r.check(
+        "plumbing_in_use",
+        (around.in_use.clone()).map(|why| (None, why)),
     );
     if kind != "test_shot" && zone.live.start_failures >= BACKOFF_AFTER {
         let retry = zone

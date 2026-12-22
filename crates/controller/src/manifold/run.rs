@@ -1,7 +1,8 @@
 //! One hydraulic or dosing run: recorded before anything moves, watched while it runs, switched
 //! off and read back however it ends.
 use super::{Ctx, alert};
-use crate::{climate, watchdog};
+use crate::gate::Restoring;
+use crate::{climate, plumbing, watchdog};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use crop_steering_engine::{AlertSeverity, Quantity, UnitStatus, to_canonical};
@@ -23,6 +24,8 @@ pub(super) const BLIND_S: f64 = 15.0;
 /// The watchdog is told this often that a run goes on, and closes the room this long after it last was.
 const BEAT_S: f64 = 45.0;
 const BEAT_LASTS_S: f64 = 120.0;
+/// Who else uses the plumbing is looked at this often: that can be many valves.
+const OUTSIDE_S: f64 = 10.0;
 /// The pump may draw less than its minimum for this long once it is mixing.
 const LOW_WATTS_S: f64 = 10.0;
 /// Hardware that does not read off is alerted again this often.
@@ -93,7 +96,7 @@ pub(super) struct Run<'a> {
     pub steps: Vec<String>,
     /// The first dosing alert raised, so its end is not said twice.
     pub alerted: bool,
-    on_sent: Vec<String>,
+    outside: Option<Timer>,
     slept: f64,
     began: Timer,
     budget_s: f64,
@@ -194,6 +197,7 @@ impl<'a> Run<'a> {
         let room = super::load_room(ctx, room_id)?;
         if !ctx.backend.is_demo() {
             super::refuse_if_held(ctx, &room).await?;
+            super::refuse_if_used(ctx, &room).await?;
         }
         let _one_at_a_time = BEGIN.lock().unwrap_or_else(PoisonError::into_inner);
         let room = super::load_room(ctx, room_id)?;
@@ -239,6 +243,7 @@ impl<'a> Run<'a> {
             deadline_at: None,
             boot_id: boot_id().into(),
             off: plan.off.map_or(whole, dedup),
+            opened: Some(Vec::new()),
             held_rooms: held_ids.clone(),
             watering_at_start: room.watering_enabled,
             restore: Vec::new(),
@@ -271,7 +276,7 @@ impl<'a> Run<'a> {
             rec,
             steps: Vec::new(),
             alerted: false,
-            on_sent: Vec::new(),
+            outside: None,
             slept: 0.0,
             began: Timer {
                 at: now,
@@ -373,7 +378,31 @@ impl<'a> Run<'a> {
         )
         .await?;
         self.check_leak().await?;
+        self.check_outside().await?;
         self.check_watts().await
+    }
+
+    /// Somebody else opened a valve on this plumbing, or their controller was switched on.
+    async fn check_outside(&mut self) -> Result<()> {
+        if self
+            .outside
+            .as_ref()
+            .is_some_and(|t| self.secs(t) < OUTSIDE_S)
+        {
+            return Ok(());
+        }
+        self.outside = Some(self.timer());
+        let io = self.ctx.io();
+        let rooms = held_rooms(self.ctx, &self.room)?;
+        if let Some(why) = plumbing::others(io, &rooms[1..]).await {
+            bail!(why);
+        }
+        for room in &rooms {
+            if let Some(e) = plumbing::other_valve(io, room).await {
+                bail!("{e} was opened by somebody else");
+            }
+        }
+        Ok(())
     }
 
     /// Every switch goes on through `check`, so the first of these is before any of them.
@@ -459,7 +488,13 @@ impl<'a> Run<'a> {
         if !self.rec.off.iter().any(|e| e == entity) {
             bail!("{entity} is not in the run's record, so it is not switched on");
         }
-        self.sent_on(entity);
+        if !self.demo()
+            && self.ctx.is_on(entity).await == Some(true)
+            && !plumbing::ours(self.ctx.store)?.contains(entity)
+        {
+            bail!("{entity} is on already, and this controller did not switch it on");
+        }
+        self.sent_on(entity)?;
         if !self
             .ctx
             .backend
@@ -478,20 +513,26 @@ impl<'a> Run<'a> {
         self.ctx.note_switched(&self.rec.held_rooms, entity, true)
     }
 
-    /// Something is about to be on that the run must switch off at its end.
-    pub fn sent_on(&mut self, entity: &str) {
-        if !self.on_sent.iter().any(|e| e == entity) {
-            self.on_sent.push(entity.into());
+    /// Something is about to be on that the run must switch off at its end. On record before it is sent.
+    pub fn sent_on(&mut self, entity: &str) -> Result<()> {
+        let opened = self.rec.opened.get_or_insert_default();
+        if !opened.iter().any(|e| e == entity) {
+            opened.push(entity.into());
+            self.ctx.store.record_active_sequence(&self.rec)?;
         }
+        Ok(())
     }
 
     /// Switch these off and read them back. An error names what did not read off.
     pub async fn off(&mut self, entities: &[String]) -> Result<()> {
         let left = switch_off(self.ctx, entities).await;
         for e in entities.iter().filter(|e| !left.contains(e)) {
-            self.on_sent.retain(|x| x != e);
+            if let Some(opened) = &mut self.rec.opened {
+                opened.retain(|x| x != e);
+            }
             self.ctx.note_switched(&self.rec.held_rooms, e, false)?;
         }
+        self.ctx.store.record_active_sequence(&self.rec)?;
         if left.is_empty() {
             Ok(())
         } else {
@@ -538,6 +579,12 @@ impl<'a> Run<'a> {
             );
         }
         let list = dedup(list);
+        if !self.demo() {
+            let all = list.iter().cloned().collect();
+            if let Some(why) = plumbing::in_use(self.ctx.io(), &all).await? {
+                bail!(why);
+            }
+        }
         self.off(&list).await?;
         self.steps.push(format!(
             "Pump, main line, tables, fill, waste and flush read off ({} switches)",
@@ -642,14 +689,7 @@ impl<'a> Run<'a> {
     /// Settle the run however it ended: everything off and read back, the volume numbers put back,
     /// the hold released. What does not read off keeps its record and its hold.
     pub async fn end(mut self, action: String, result: Result<()>) -> Result<Room> {
-        let list = match &result {
-            // In the record's order: the pump before the path it feeds.
-            Ok(()) => (self.rec.off.iter())
-                .filter(|e| self.on_sent.contains(e))
-                .cloned()
-                .collect(),
-            Err(_) => self.rec.off.clone(),
-        };
+        let list = own_part(&self.rec);
         let closed = close_record(self.ctx, &mut self.rec, &list).await;
         if self.leaked {
             super::trip_leak(self.ctx, &self.room.id).await?;
@@ -709,6 +749,16 @@ pub(super) fn log_entry(
 pub(super) fn push_log(room: &mut Room, entry: SequenceLogEntry) {
     room.manifold_state.sequence_log.insert(0, entry);
     room.manifold_state.sequence_log.truncate(LOG_KEEP);
+}
+
+/// What a record's run switched on, in the record's order: the pump before the path it feeds. Whatever
+/// else is on was switched on by somebody else, and stays.
+fn own_part(rec: &ActiveSequenceRecord) -> Vec<String> {
+    let mut list = rec.off.clone();
+    if let Some(opened) = &rec.opened {
+        list.retain(|e| opened.contains(e));
+    }
+    list
 }
 
 /// Switch these off whatever they read, read them back, send once more to what does not read off
@@ -810,6 +860,7 @@ pub(super) async fn close_record(
         return Ok(false);
     }
     for r in std::mem::take(&mut rec.restore) {
+        let _putting_back = Restoring::new(&r.entity_id);
         if !ctx.set_volume(&r.entity_id, r.value_ml).await
             && let Some(room) = ctx.store.get_room(&rec.room_id)?
         {
@@ -996,6 +1047,7 @@ pub(super) fn manual_record(
         started_at: now,
         deadline_at: Some(now),
         boot_id: boot_id().into(),
+        opened: Some(dedup(off.clone())),
         off: dedup(off),
         held_rooms: vec![room.id.clone()],
         watering_at_start: room.watering_enabled,
@@ -1056,7 +1108,7 @@ pub(super) fn begin_manual(
 /// switch inside its time is left on.
 pub(super) async fn recover(ctx: Ctx<'_>, mut rec: ActiveSequenceRecord) -> Result<bool> {
     let Some(room) = ctx.store.get_room(&rec.room_id)? else {
-        let list = rec.off.clone();
+        let list = own_part(&rec);
         return close_record(ctx, &mut rec, &list).await;
     };
     let by_hand = rec.kind == "manual";
@@ -1078,7 +1130,7 @@ pub(super) async fn recover(ctx: Ctx<'_>, mut rec: ActiveSequenceRecord) -> Resu
             ctx.store.update_room(id, |r| r.dosing_hold = true)?;
         }
     }
-    let mut list = rec.off.clone();
+    let mut list = own_part(&rec);
     if by_hand {
         // Never close the pump's last way out while it runs.
         let last_way = !matches!(rec.solenoid.as_deref(), Some("pump_master" | "pump_power"))
@@ -1087,9 +1139,11 @@ pub(super) async fn recover(ctx: Ctx<'_>, mut rec: ActiveSequenceRecord) -> Resu
                 .is_err();
         if last_way {
             let hw = &room.hardware;
+            let ours = plumbing::ours(ctx.store)?;
             list = [&hw.pump_entity, &hw.pump_power_switch_entity]
                 .into_iter()
                 .flatten()
+                .filter(|e| ours.contains(*e))
                 .cloned()
                 .chain(list)
                 .collect();

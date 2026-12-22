@@ -1,17 +1,15 @@
-//! Leaving no water running when the process is told to stop.
+//! Leaving no water and no CO2 running when the process is told to stop.
 use anyhow::Result;
 use crop_steering_controller::Controller;
 use crop_steering_store::Store;
 use crop_steering_store::models::ControlMode;
-use std::collections::BTreeSet;
-use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::info;
 
 /// Rooms whose watering was switched off only because the process stopped.
 const PAUSED: &str = "paused_by_shutdown";
 
-/// Holds back new shots, closes what this controller has on, and waits for running shots to be
-/// counted. The caller limits the time.
+/// Holds back new shots, closes the water and the CO2 this controller has on until it reads off, and
+/// waits for running shots to be counted. The caller limits the time.
 pub async fn close_down(controller: &Controller) -> Result<()> {
     if controller.backend.is_demo() {
         return Ok(());
@@ -28,22 +26,7 @@ pub async fn close_down(controller: &Controller) -> Result<()> {
     for id in &live {
         store.update_room(id, |r| r.watering_enabled = false)?;
     }
-    let busy: BTreeSet<String> = store
-        .list_opened()?
-        .into_iter()
-        .map(|d| d.room_id)
-        .chain(store.list_active_shots()?.into_iter().map(|s| s.room_id))
-        .collect();
-    for id in &busy {
-        warn!(room = %id, "closing the room's water before exit");
-        if let Err(e) = controller.stop_all(id).await {
-            error!(room = %id, error = %format!("{e:#}"), "the room could not be stopped");
-        }
-    }
-    while !store.list_active_shots()?.is_empty() {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+    controller.close_down().await
 }
 
 /// Gives the rooms `close_down` paused their watering back, except where a fault was found since.

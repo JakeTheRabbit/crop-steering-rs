@@ -3,7 +3,7 @@
 //! Every backend the controller hands out is a `RoomGate`. Whatever calls it (a shot, a dose, the
 //! climate loop, the API, the AI), nothing moves for a room that is not live, or while another
 //! controller waters the room, or after a STOP ALL that came later than the hand-out.
-use crate::watchdog;
+use crate::{plumbing, safety, watchdog};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,7 +13,8 @@ use crop_steering_store::Store;
 use crop_steering_store::models::{ControlMode, DosingPump, OpenedDevice, Room};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -37,6 +38,28 @@ pub struct Gate {
     opened: Mutex<HashMap<String, bool>>,
     /// STOP ALL counts here: a sequence begun before it may switch nothing more on.
     stops: Mutex<HashMap<String, u64>>,
+    /// The process is stopping: nothing goes on any more.
+    closing: AtomicBool,
+}
+
+/// Volume numbers of dosing pumps that are being put back to what they were.
+static RESTORING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// While it lives, putting this number back passes a STOP ALL and a change to shadow: a run changed it,
+/// and ends only once it has its old value again.
+pub(crate) struct Restoring(String);
+
+impl Restoring {
+    pub fn new(entity: &str) -> Self {
+        lock(&RESTORING).insert(entity.to_string());
+        Self(entity.to_string())
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        lock(&RESTORING).remove(&self.0);
+    }
 }
 
 pub(crate) async fn other_controller(
@@ -81,6 +104,7 @@ impl Gate {
             clock,
             opened: Mutex::new(opened),
             stops: Mutex::default(),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -91,6 +115,18 @@ impl Gate {
             stops: Some(self.stops(room_id)),
             room_id: Some(room_id.to_string()),
             releasing: false,
+            by_person: false,
+        })
+    }
+
+    /// As `room`, for an OFF a person asked for: it closes the room's water whoever opened it.
+    pub fn by_person(self: &Arc<Self>, room_id: &str) -> Arc<dyn HardwareBackend> {
+        Arc::new(RoomGate {
+            gate: self.clone(),
+            stops: Some(self.stops(room_id)),
+            room_id: Some(room_id.to_string()),
+            releasing: false,
+            by_person: true,
         })
     }
 
@@ -102,6 +138,7 @@ impl Gate {
             stops: Some(self.stops(room_id)),
             room_id: Some(room_id.to_string()),
             releasing: true,
+            by_person: false,
         })
     }
 
@@ -113,6 +150,7 @@ impl Gate {
             stops: None,
             room_id: None,
             releasing: false,
+            by_person: false,
         })
     }
 
@@ -122,6 +160,11 @@ impl Gate {
 
     pub fn stop(&self, room_id: &str) {
         *lock(&self.stops).entry(room_id.to_string()).or_default() += 1;
+    }
+
+    /// For the end of the process: from here on nothing is switched on or set.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     fn stops(&self, room_id: &str) -> u64 {
@@ -179,6 +222,15 @@ pub(crate) fn water_entities(store: &Store, room: &Room) -> Result<HashSet<Strin
     Ok(out)
 }
 
+/// The devices water runs through: `water_entities` without the CO2 valve, which is one room's alone.
+fn feeds(store: &Store, room: &Room) -> Result<HashSet<String>> {
+    let mut out = water_entities(store, room)?;
+    if let Some(gas) = &room.hardware.co2_valve_entity {
+        out.remove(gas);
+    }
+    Ok(out)
+}
+
 fn mentions(v: &Value, entity: &str) -> bool {
     match v {
         Value::String(s) => s == entity,
@@ -215,6 +267,7 @@ pub struct RoomGate {
     room_id: Option<String>,
     stops: Option<u64>,
     releasing: bool,
+    by_person: bool,
 }
 
 impl RoomGate {
@@ -242,14 +295,22 @@ impl RoomGate {
             return Ok(true);
         }
         let rooms = self.rooms(entity)?;
-        let on = matches!(write, Write::On(_));
-        if !self.permits(entity, &rooms, on)? {
+        if !self.permits(entity, &rooms, !off)? {
             return Ok(false);
         }
         if off {
-            return Ok(true);
+            return self.may_close(entity, &rooms).await;
         }
-        for room in &rooms {
+        let mut others = rooms.clone();
+        if matches!(write, Write::On(_)) {
+            // One pump, two controllers: the switch of every room on it counts.
+            for room in &rooms {
+                if feeds(&self.gate.store, room)?.contains(entity) {
+                    others.extend(safety::rooms_sharing(&self.gate.store, room)?);
+                }
+            }
+        }
+        for room in &others {
             match self.gate.other_controller(room).await {
                 OtherController::Off => {}
                 OtherController::On => {
@@ -265,23 +326,52 @@ impl RoomGate {
             }
         }
         // Reading that took time, and a person may have used it.
-        self.permits(entity, &self.rooms(entity)?, on)
+        self.permits(entity, &self.rooms(entity)?, true)
     }
 
-    fn permits(&self, entity: &str, rooms: &[Room], on: bool) -> Result<bool> {
+    /// An OFF for what this controller did not open. Water of somebody else's is left on, and said to be:
+    /// taken for closed, it would hold the next shot for no reason anybody could see.
+    async fn may_close(&self, entity: &str, rooms: &[Room]) -> Result<bool> {
+        if self.by_person || plumbing::ours(&self.gate.store)?.contains(entity) {
+            return Ok(true);
+        }
+        for room in rooms {
+            if !feeds(&self.gate.store, room)?.contains(entity) {
+                continue;
+            }
+            let state = self.gate.inner.read_entity(entity).await?;
+            if state.and_then(|s| s.is_on()) != Some(false) {
+                bail!("{entity} was not switched on by this controller, so it is not switched off");
+            }
+        }
+        Ok(true)
+    }
+
+    /// `starts`: it can start something, so it needs more than an OFF does.
+    fn permits(&self, entity: &str, rooms: &[Room], starts: bool) -> Result<bool> {
         if rooms.is_empty() {
             bail!("{entity} is not mapped to a room, so it is not switched");
         }
         if rooms.iter().any(|r| r.control_mode != ControlMode::Live) {
             return Ok(false);
         }
+        if starts && self.gate.closing.load(Ordering::SeqCst) {
+            bail!("the controller is stopping: {entity} is not switched");
+        }
         if let (Some(id), Some(at_start)) = (&self.room_id, self.stops)
-            && on
+            && starts
             && self.gate.stops(id) != at_start
         {
             bail!("STOP ALL was pressed: {entity} stays off");
         }
         Ok(true)
+    }
+
+    /// Is this number on record as changed by a run, and being put back now?
+    fn puts_back(&self, entity: &str) -> Result<bool> {
+        Ok(lock(&RESTORING).contains(entity)
+            && (self.gate.store.list_active_sequences()?.iter())
+                .any(|r| r.restore.iter().any(|v| v.entity_id == entity)))
     }
 
     fn before_on(&self, entity: &str) -> Result<()> {
@@ -418,7 +508,7 @@ impl HardwareBackend for RoomGate {
     }
 
     async fn set_number(&self, entity_id: &str, value: f64) -> Result<()> {
-        if !self.passes(Write::Set(entity_id)).await? {
+        if !self.puts_back(entity_id)? && !self.passes(Write::Set(entity_id)).await? {
             return Ok(());
         }
         self.gate.inner.set_number(entity_id, value).await

@@ -1,5 +1,6 @@
 //! What the controller tells people, and the watches that only tell (or hold the daily minimum).
 use crate::Io;
+use crate::plumbing::{self, Around};
 use crate::sensing::{self, mapped};
 use crate::state::minutes;
 use anyhow::Result;
@@ -185,6 +186,8 @@ pub(crate) struct Watches {
     idle: Idle,
     /// CS-211: when a zone's shots were first held.
     held_since: HashMap<u32, DateTime<Utc>>,
+    /// Since when somebody else uses the plumbing.
+    others_since: Option<DateTime<Utc>>,
 }
 
 /// CS-209: hours without a shot.
@@ -214,6 +217,7 @@ impl Watches {
             deadhead_since: None,
             idle: Idle::default(),
             held_since: HashMap::new(),
+            others_since: None,
         }
     }
 
@@ -233,6 +237,7 @@ impl Watches {
         let idle = &mut self.idle;
         for t in [
             &mut self.deadhead_since,
+            &mut self.others_since,
             &mut idle.off,
             &mut idle.began,
             &mut idle.from,
@@ -252,6 +257,36 @@ impl Watches {
             ..Idle::default()
         };
         self.held_since.clear();
+        self.others_since = None;
+    }
+
+    /// Somebody else uses this room's plumbing, so its shots wait. A shot of the other controller is no
+    /// trouble; what is on for longer than one is told. It only tells.
+    pub async fn others(&mut self, io: Io<'_>, room: &Room, around: &Around) {
+        let now = io.clock.now();
+        let Some(why) = around.others.as_ref().or(around.in_use.as_ref()) else {
+            self.others_since = None;
+            return clear(io, room, plumbing::CODE, None);
+        };
+        let since = *self.others_since.get_or_insert(now);
+        if now - since < Duration::minutes(plumbing::TELL_AFTER_MIN) {
+            return;
+        }
+        let words = format!(
+            "{why}, for {:.0} min now. This room gets no shots, doses or fills meanwhile, and this controller does \
+             not switch it off. Find out what uses it: the other controller, an automation, a person or a switch \
+             that hangs. STOP ALL switches everything of the room off, whoever switched it on.",
+            minutes(since, now)
+        );
+        alert(
+            io,
+            room,
+            plumbing::CODE,
+            None,
+            "Something else uses the plumbing",
+            words,
+        )
+        .await;
     }
 
     /// CS-209: the lights are on, a zone is in P1 or P2, and no zone had a shot for the room's hours.
