@@ -51,6 +51,8 @@ pub(super) enum Verdict {
     NotEnough,
     /// Off the other side of its band before any dose. Nothing was given, so nothing failed.
     Turned,
+    /// Not readable just before the first dose, so none was given either.
+    Blind,
 }
 
 impl Verdict {
@@ -61,6 +63,9 @@ impl Verdict {
             Verdict::Overshot => "the pH went past the other side of its band",
             Verdict::Turned => {
                 "the pH was off the other side of its band by then, so nothing was given"
+            }
+            Verdict::Blind => {
+                "the probe could not be read just before the dose, so nothing was given"
             }
             Verdict::NotRead => "the probe could not be read after the mix",
             Verdict::Again | Verdict::NotEnough => "the doses did not bring the tank into its band",
@@ -166,6 +171,18 @@ fn locked(ctx: Ctx, room: &Room, ledger: &PhLedger) -> Result<bool> {
     Ok(false)
 }
 
+/// A person switched pH correction off: its lock ends.
+pub(super) fn unlock(ctx: Ctx, room: &Room) -> Result<()> {
+    let m = &room.manifold;
+    if m.ph_watch_enabled
+        || m.auto_ph_correct_enabled
+        || dose::ledger(ctx, &room.id)?.ph.latch.is_none()
+    {
+        return Ok(());
+    }
+    edit(ctx, &room.id, |p| p.latch = None)
+}
+
 /// The tank needs correcting and can't be: said once a day.
 async fn refuse(ctx: Ctx<'_>, room: &Room, ph: f64, band: (f64, f64), why: &str) -> Result<()> {
     let today = super::local_day(room, ctx.clock.now());
@@ -264,24 +281,23 @@ async fn doses(
     run: &mut Run<'_>,
     r: &Ready,
     way: Way,
-    from: f64,
     (lo, hi): (f64, f64),
     watched: bool,
     readings: &mut Vec<Option<f64>>,
 ) -> Result<Verdict> {
     let ctx = run.ctx;
-    let mut before = from;
-    // The hold and the mix took time: the tank may be inside its band by now.
-    if let Some(fresh) = tank::probe(ctx, &run.room, Quantity::Ph)
+    // The hold and the mix took time: only what the tank reads now is dosed on.
+    let Some(mut before) = tank::probe(ctx, &run.room, Quantity::Ph)
         .await
         .filter(|v| usable(*v))
-    {
-        before = fresh;
-        let now = side(fresh, lo, hi);
-        if now != Some(way) {
-            readings.push(Some(fresh));
-            return Ok(now.map_or(Verdict::Done, |_| Verdict::Turned));
-        }
+    else {
+        readings.push(None);
+        return Ok(Verdict::Blind);
+    };
+    let now = side(before, lo, hi);
+    if now != Some(way) {
+        readings.push(Some(before));
+        return Ok(now.map_or(Verdict::Done, |_| Verdict::Turned));
     }
     for _ in 0..r.tries {
         run.check().await?;
@@ -340,7 +356,7 @@ async fn settle(
                 p.last_done_at = Some(now);
             });
         }
-        Ok(Verdict::Turned) => return Ok(()),
+        Ok(Verdict::Turned | Verdict::Blind) => return Ok(()),
         Ok(v) => format!("finished: {}", v.words()),
         Err(why) => format!("stopped: {why}"),
     };
@@ -425,7 +441,7 @@ pub(super) async fn after_batch(run: &mut Run<'_>) -> Result<()> {
         }
     };
     let mut readings = Vec::new();
-    let end = doses(run, &ready, way, ph, band, false, &mut readings).await;
+    let end = doses(run, &ready, way, band, false, &mut readings).await;
     let words = match &end {
         Ok(v) => Ok(*v),
         Err(e) => Err(e.to_string()),
@@ -487,10 +503,7 @@ pub(super) async fn service(ctx: Ctx<'_>, room: &Room) -> Result<()> {
         if ledger.watch_last.is_some() || ledger.watch_since.is_some() {
             edit(ctx, &room.id, unwatch)?;
         }
-        if ledger.latch.is_some() && !room.manifold.auto_ph_correct_enabled {
-            edit(ctx, &room.id, |p| p.latch = None)?;
-        }
-        return Ok(());
+        return unlock(ctx, room);
     }
     if ledger
         .watch_read_at
@@ -558,7 +571,7 @@ pub(super) async fn service(ctx: Ctx<'_>, room: &Room) -> Result<()> {
     let end = async {
         run.isolate().await?;
         super::mix(&mut run).await?;
-        let end = doses(&mut run, &ready, way, ph, (lo, hi), true, &mut readings).await?;
+        let end = doses(&mut run, &ready, way, (lo, hi), true, &mut readings).await?;
         run.stop_pump().await?;
         Ok::<_, anyhow::Error>(end)
     }

@@ -1239,3 +1239,23 @@ async fn an_old_day_of_the_python_system_is_not_taken_for_today() {
     let live = rig.store.get_zone("room-a", 1).unwrap().unwrap().live;
     assert_eq!((live.daily_vol_l, live.phase), (0.0, Phase::P3));
 }
+
+#[tokio::test]
+async fn switching_ph_correction_off_and_on_at_once_ends_its_lock() {
+    let (_ha, rig) = live().await;
+    let key = "dosing:room-a";
+    rig.store
+        .put_runtime_state(key, &json!({ "ph": { "latch": "stopped" } }))
+        .unwrap();
+    let mut manifold = json!(rig.store.get_room("room-a").unwrap().unwrap().manifold);
+    let mut locked = Vec::new();
+    for on in [true, false, true] {
+        manifold["auto_ph_correct_enabled"] = json!(on);
+        let body = json!({ "manifold": manifold });
+        let (status, answer) = rig.ok("PATCH", "/api/rooms/room-a", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let book: Value = rig.store.get_runtime_state(key).unwrap().unwrap();
+        locked.push(book["ph"]["latch"].is_string());
+    }
+    assert_eq!(locked, [true, false, false]);
+}

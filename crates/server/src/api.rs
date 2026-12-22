@@ -670,6 +670,7 @@ async fn patch_room(
             room.manifold = m;
         }
     })?;
+    st.controller.settings_saved(&room).map_err(internal)?;
     st.log_change(
         &room_id,
         None,

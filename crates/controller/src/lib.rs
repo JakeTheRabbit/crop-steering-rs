@@ -604,6 +604,12 @@ impl Controller {
         .await
     }
 
+    /// A person saved the room's settings.
+    pub fn settings_saved(&self, room: &Room) -> Result<()> {
+        let (backend, clock) = (self.room_backend(&room.id), self.clock.as_ref());
+        manifold::settings_saved(&self.store, backend.as_ref(), clock, room)
+    }
+
     pub async fn set_sump_leak(&self, room_id: &str, leaking: bool) -> Result<Room> {
         if leaking {
             self.shared.gate.stop(room_id);

@@ -1014,6 +1014,80 @@ fn with_leak_sensor(state: &str) -> Sim {
 }
 
 #[tokio::test]
+async fn an_alert_of_what_goes_on_outlives_the_room_being_switched_off() {
+    // A leak, and with it a run whose valve does not close.
+    let sim = with_leak_sensor("off");
+    sim.until(t(1, 9, 0)).await;
+    sim.s().put(WASTE, "on");
+    sim.s().faults.insert(WASTE.into(), Fault::WontClose);
+    let stuck = serde_json::from_value(serde_json::json!({
+        "id": "run-1", "room_id": ROOM, "kind": "drain", "label": "Drain", "started_at": sim.now(),
+        "off": [WASTE], "opened": [WASTE]
+    }))
+    .unwrap();
+    sim.store.record_active_sequence(&stuck).unwrap();
+    sim.s().put(LEAK, "on");
+    sim.pass().await;
+    for code in ["CS-321", "CS-806"] {
+        assert!(
+            sim.codes().contains(&code.to_string()),
+            "{code}: {:?}",
+            sim.codes()
+        );
+    }
+    // An alert of the plants is over with the room.
+    let id = Some(ROOM.to_string());
+    sim.store
+        .raise_alert_at(
+            sim.now(),
+            "CS-209",
+            crop_steering_engine::AlertSeverity::Warning,
+            id,
+            None,
+            "Dry",
+            "Dry",
+        )
+        .unwrap();
+    sim.store.update_room(ROOM, |r| r.active = false).unwrap();
+    for _ in 0..3 {
+        sim.clock.set(sim.now() + Duration::minutes(1));
+        sim.pass().await;
+        for code in ["CS-321", "CS-806"] {
+            assert!(
+                sim.codes().contains(&code.to_string()),
+                "{code}: {:?}",
+                sim.codes()
+            );
+        }
+        assert!(!sim.codes().contains(&"CS-209".to_string()));
+    }
+}
+
+#[tokio::test]
+async fn a_ph_lock_ends_when_a_person_switches_the_correction_off() {
+    let sim = Sim::new(1);
+    let key = format!("dosing:{ROOM}");
+    let mut book: crop_steering_store::models::DosingLedger = Default::default();
+    book.ph.latch = Some("stopped".into());
+    sim.store.put_runtime_state(&key, &book).unwrap();
+    let locked = || {
+        let book: crop_steering_store::models::DosingLedger =
+            sim.store.get_runtime_state(&key).unwrap().unwrap();
+        book.ph.latch.is_some()
+    };
+    sim.store
+        .update_room(ROOM, |r| r.manifold.auto_ph_correct_enabled = true)
+        .unwrap();
+    sim.pass().await;
+    assert!(locked(), "still on");
+    sim.store
+        .update_room(ROOM, |r| r.manifold.auto_ph_correct_enabled = false)
+        .unwrap();
+    sim.pass().await;
+    assert!(!locked());
+}
+
+#[tokio::test]
 async fn a_leak_sensor_that_cannot_be_read_holds_the_water() {
     let sim = with_leak_sensor("unavailable");
     sim.until(t(1, 12, 0)).await;

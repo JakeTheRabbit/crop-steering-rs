@@ -221,7 +221,7 @@ pub(crate) async fn run(
                 "the sump watch",
                 sump::watch(io, &mut mem.sump, &room, &zones, &day).await,
             );
-            ph_watch(ctl, &room);
+            ph_watch(ctl, &room).await;
         }
     }
     ctl.tell(ControllerEvent::StateUpdated {
@@ -232,9 +232,15 @@ pub(crate) async fn run(
 }
 
 /// The pH watch takes minutes, so it runs beside the passes, holding the plumbing it uses.
-fn ph_watch(ctl: &Controller, room: &Room) {
-    if !room.manifold.ph_watch_enabled || room.control_mode != ControlMode::Live || !room.active {
+async fn ph_watch(ctl: &Controller, room: &Room) {
+    if room.control_mode != ControlMode::Live || !room.active {
         return;
+    }
+    if !room.manifold.ph_watch_enabled {
+        // It moves nothing, so it takes no turn: it forgets what it saw, and a lock ends.
+        let (backend, clock) = (ctl.room_backend(&room.id), ctl.clock.as_ref());
+        let done = manifold::service_ph(&ctl.store, backend.as_ref(), clock, &room.id).await;
+        return logged(&room.id, "the pH watch", done);
     }
     let Ok(entities) = gate::water_entities(&ctl.store, room) else {
         return;
@@ -661,11 +667,17 @@ fn idle(
     mem.watches.room_off(now);
     if room.runtime.off_since.is_none() {
         room.runtime.off_since = Some(now);
+        let stuck = (io.store.list_active_sequences()?.iter())
+            .any(|r| r.room_id == room.id && !r.left.is_empty());
         for a in io.store.list_alerts(true)? {
-            // A fault or hardware that may still run is not over because the room is.
-            if a.room_id.as_deref() == Some(&room.id)
-                && !matches!(a.code.as_str(), "CS-301" | "CS-308" | "CS-309")
-            {
+            // A fault, a leak or hardware that may still run is not over because the room is.
+            let lasts = match a.code.as_str() {
+                "CS-301" | "CS-308" | "CS-309" => true,
+                manifold::LEAK_CODE | climate::CO2_CODE | climate::LET_GO_CODE => true,
+                "CS-801" | "CS-806" => stuck,
+                _ => false,
+            };
+            if a.room_id.as_deref() == Some(&room.id) && !lasts {
                 io.store
                     .clear_alert(now, &a.code, Some(&room.id), a.zone_id)?;
             }

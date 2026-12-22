@@ -1574,6 +1574,22 @@ pub async fn service_ph(
     ph::service(ctx, &room).await
 }
 
+/// A person saved the room's settings. With pH correction off its lock ends now: it may be on again
+/// before the next pass.
+pub fn settings_saved(
+    store: &Store,
+    backend: &dyn HardwareBackend,
+    clock: &dyn Clock,
+    room: &Room,
+) -> Result<()> {
+    let ctx = Ctx {
+        store,
+        backend,
+        clock,
+    };
+    ph::unlock(ctx, room)
+}
+
 async fn watch_leak(ctx: Ctx<'_>, room: &Room) -> Result<()> {
     if ctx.backend.is_demo() {
         return Ok(());

@@ -31,8 +31,8 @@ const CO2_REST_S: i64 = 120;
 const CO2_RETRY_S: i64 = 10;
 const CO2_REALERT_S: i64 = 1800;
 /// Not a CS code: the live controller has none for climate.
-const CO2_CODE: &str = "CO2";
-const LET_GO_CODE: &str = "CLIMATE";
+pub(crate) const CO2_CODE: &str = "CO2";
+pub(crate) const LET_GO_CODE: &str = "CLIMATE";
 /// While a shot or a run holds up the climate step, its safety limits read their sensors this often, and
 /// a sensor that is slower than this to answer has not answered.
 const LIMITS_S: i64 = 10;

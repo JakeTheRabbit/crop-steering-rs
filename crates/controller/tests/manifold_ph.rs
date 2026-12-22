@@ -341,6 +341,32 @@ fn a_ph_that_went_to_the_other_side_meanwhile_gets_no_dose() {
 }
 
 #[test]
+fn a_probe_lost_before_the_dose_means_no_dose() {
+    for (what, reads) in [("lost", "unavailable"), ("absurd", "0.4")] {
+        let r = watched();
+        minutes(&r, 5);
+        r.advance(60);
+        let mut lost = false;
+        let _ = drive(
+            manifold::service_ph(&r.store, &*r.hw, &*r.clock, &r.room),
+            || {
+                if !lost && r.hw.is_on(PUMP) {
+                    lost = true;
+                    r.hw.set(PH, reads);
+                }
+            },
+        );
+        assert!(lost, "{what}");
+        assert_eq!(r.hw.count("press"), 0, "{what}");
+        assert!(ledger(&r).ph.latch.is_none(), "{what}: nothing was given");
+        r.assert_safe(what);
+        r.hw.set(PH, "5.6");
+        minutes(&r, 8);
+        assert_eq!(r.hw.count("press"), 1, "{what}: it reads again");
+    }
+}
+
+#[test]
 fn a_helper_that_is_on_or_off_shows_a_dose_too() {
     let r = Rig::new();
     let helper = "input_boolean.demo_dosing";
