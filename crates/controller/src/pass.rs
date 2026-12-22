@@ -1479,7 +1479,11 @@ async fn shoot(
         mem.waiting = Some((path, turn));
         return Ok(());
     }
-    for (id, d) in in_order(decided) {
+    for (i, (id, d)) in in_order(decided).into_iter().enumerate() {
+        if i > 0 && !io.backend.is_demo() && !io.backend.is_shadow() {
+            let climate = climate::between_shots(io, &room.id).await;
+            logged(&room.id, "the climate loop", climate);
+        }
         // One zone's trouble is not the next one's.
         if let Err(e) = shoot_one(ctl, io, &room.id, id, d).await {
             error!(room = %room.id, zone = id, error = %format!("{e:#}"), "a shot could not be given");

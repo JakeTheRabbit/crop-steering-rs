@@ -476,6 +476,12 @@ impl HardwareBackend for World {
     async fn set_humidifier(&self, e: &str, on: bool, _: Option<f64>) -> Result<()> {
         self.set_switch(e, on).await
     }
+    async fn set_light_brightness_pct(&self, e: &str, _: bool, pct: u8) -> Result<()> {
+        let mut s = self.lock();
+        let now = s.now;
+        s.writes.push((now, format!("light {e} {pct}")));
+        Ok(())
+    }
     async fn search_entities(
         &self,
         _: &str,
@@ -567,8 +573,12 @@ impl Sim {
 
     /// In shadow, as every room starts.
     pub fn starting(zones: u32, start: DateTime<Utc>) -> Sim {
+        Self::on(Store::open_in_memory().unwrap(), zones, start)
+    }
+
+    /// The same on a store of the test's own.
+    pub fn on(store: Store, zones: u32, start: DateTime<Utc>) -> Sim {
         let clock = Arc::new(ManualClock::new(start));
-        let store = Store::open_in_memory().unwrap();
         store.upsert_room(&a_room(ROOM)).unwrap();
         let mut slabs = BTreeMap::new();
         for id in 1..=zones {
@@ -750,7 +760,7 @@ impl Sim {
             let mut at = None;
             {
                 let look = async {
-                    while !self.s().on_now().iter().any(|e| e.contains("valve")) {
+                    while !self.s().on_now().iter().any(|e| e.contains("demo_valve")) {
                         tokio::task::yield_now().await;
                     }
                 };

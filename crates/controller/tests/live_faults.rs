@@ -1230,3 +1230,68 @@ async fn a_valve_closed_by_others_long_after_its_shot_counts_until_then() {
     let (counted, given) = (sim.counted(1), sim.given(1));
     assert!((given - counted).abs() < 1.0, "{counted} of {given}");
 }
+
+/// The disk takes everything but a zone's water count. A shot whose water was not counted keeps its record,
+/// and is counted once, later: forgotten, the same shot would be given again on the next pass.
+#[tokio::test]
+async fn water_that_can_not_be_counted_is_counted_later_and_exactly_once() {
+    for (hangs, restarts) in [(false, false), (true, false), (false, true)] {
+        let path = std::env::temp_dir().join(format!("crop-count-{}.db", uuid()));
+        let store = crop_steering_store::Store::open(&path).unwrap();
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        let mut sim = Sim::on(store, 1, t(1, 5, 30));
+        sim.store
+            .set_control_mode(ROOM, ControlMode::Live, "test")
+            .unwrap();
+        sim.until(t(1, 7, 50)).await;
+        let count = "$.live.daily_vol_l";
+        sql.execute_batch(&format!(
+            "CREATE TRIGGER full BEFORE UPDATE ON zones WHEN json_extract(NEW.data_json, '{count}') > \
+             json_extract(OLD.data_json, '{count}') BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        ))
+        .unwrap();
+        if hangs {
+            sim.s().dry_run_limit = 1_000_000;
+            let from = t(1, 8, 0);
+            sim.s().at(from, |s, _| {
+                s.faults.insert(valve(1), Fault::WontClose);
+            });
+        }
+        sim.until(t(1, 8, 20)).await;
+        assert!(sim.given(1) > 1.0);
+        let opened = |sim: &Sim| {
+            let on = format!("on {}", valve(1));
+            sim.s().writes.iter().filter(|w| w.1 == on).count()
+        };
+        assert_eq!(opened(&sim), 1, "the same shot again");
+        assert_eq!(sim.store.list_active_shots().unwrap().len(), 1);
+        assert_eq!(sim.zone(1).live.daily_vol_l, 0.0);
+        assert_eq!(sim.shots().len(), 0);
+        if restarts {
+            sim.restart();
+        }
+        if hangs {
+            sim.s().faults.clear();
+        }
+        let given = sim.given(1);
+        sql.execute_batch("DROP TRIGGER full").unwrap();
+        sim.pass().await;
+        let vol = sim.zone(1).live.daily_vol_l;
+        assert!(
+            (vol - given).abs() < 0.2,
+            "{hangs} {restarts}: {vol} of {given}"
+        );
+        assert_eq!(sim.shots().len(), 1);
+        sim.until(t(1, 12, 0)).await;
+        if !hangs {
+            sim.assert_counted();
+        }
+        assert_eq!(sim.store.list_active_shots().unwrap().len(), 0);
+        drop((sim, sql));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn uuid() -> String {
+    format!("{:?}-{}", std::thread::current().id(), std::process::id()).replace(['(', ')'], "")
+}

@@ -232,11 +232,9 @@ async fn the_switch_next_door_ends_a_running_shot() {
 #[tokio::test]
 async fn stop_all_is_a_persons_and_closes_the_room_whoever_opened_it() {
     let sim = Sim::new(1);
-    let mut s = sim.s();
     for e in [PUMP, MAIN, &valve(1)] {
-        s.put(e, "on");
+        sim.s().put(e, "on");
     }
-    drop(s);
     sim.ctl.stop_all(ROOM).await.unwrap();
     assert_eq!(sim.s().on_now(), Vec::<String>::new());
 }

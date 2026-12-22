@@ -288,3 +288,30 @@ async fn a_clock_set_back_mid_shot_does_not_lengthen_the_shot() {
     assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     sim.assert_safe();
 }
+
+/// Python smooths the pore EC once a minute, 0.3 of the reading each time. A faster poll must not make
+/// the EC steer faster.
+#[tokio::test]
+async fn the_ec_is_smoothed_by_time_and_not_by_passes() {
+    // What Python holds after `min` minutes on a probe that went from 3 to 5.
+    let python = |min: i32| (0..min).fold(3.0, |prev, _| 0.3 * 5.0 + 0.7 * prev);
+    for (poll_s, min) in [15, 60, 120]
+        .into_iter()
+        .flat_map(|p| [2, 4, 8].map(|m| (p, m)))
+    {
+        let mut sim = Sim::new(1);
+        sim.poll_s = poll_s;
+        let change = t(1, 5, 40) + Duration::seconds(1);
+        sim.s().at(change, |s, _| {
+            s.put(&ec(1), "5.0");
+            s.cut.push(ec(1));
+        });
+        sim.until(change + Duration::minutes(min)).await;
+        let got = sim.zone(1).live.ec_smooth.unwrap();
+        let want = python(min as i32);
+        assert!(
+            (got - want).abs() < 0.03,
+            "{poll_s} s, {min} min: {got}, Python {want}"
+        );
+    }
+}

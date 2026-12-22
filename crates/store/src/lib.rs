@@ -784,6 +784,36 @@ impl Store {
         })
     }
 
+    /// Count a shot's water into its zone and, in the same step, save its record as `rec` now is, or drop it
+    /// once nothing it opened is left on (`done`). Both or neither: water is never counted twice, and a
+    /// shot whose water is not counted is never forgotten.
+    pub fn count_shot(
+        &self,
+        rec: &ActiveShotRecord,
+        done: bool,
+        f: impl FnOnce(&mut Zone),
+    ) -> Result<Zone> {
+        let record = serde_json::to_string(rec)?;
+        self.write_db(|conn, _, zones| {
+            let json = row_json(conn, ZONE_SQL, params![rec.room_id, rec.zone_id])?
+                .with_context(|| format!("zone {} not found in {}", rec.zone_id, rec.room_id))?;
+            let mut zone = zones.get(json, "zone")?.as_ref().clone();
+            f(&mut zone);
+            zone.loaded = Loaded::default();
+            put_zone(conn, &zone)?;
+            if done {
+                conn.execute("DELETE FROM active_shots WHERE id = ?1", params![rec.id])?;
+            } else {
+                conn.execute(
+                    "UPDATE active_shots SET data_json = ?2 WHERE id = ?1",
+                    params![rec.id, record],
+                )?;
+            }
+            zone.loaded = Loaded(Some(Arc::new(zone.clone())));
+            Ok(zone)
+        })
+    }
+
     pub fn delete_zone(&self, room_id: &str, zone_id: u32) -> Result<bool> {
         let conn = self.lock();
         let n = conn.execute(

@@ -14,7 +14,7 @@ use crop_steering_ha::clock::Clock;
 use crop_steering_ha::{EntityState, HardwareBackend};
 use crop_steering_store::Store;
 use crop_steering_store::models::{
-    ControlMode, HardwareMapping, HourlySetpoint, Room, StrainRecipe,
+    ClimateControlConfig, ControlMode, HardwareMapping, HourlySetpoint, Room, StrainRecipe,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,6 +33,10 @@ const CO2_REALERT_S: i64 = 1800;
 /// Not a CS code: the live controller has none for climate.
 const CO2_CODE: &str = "CO2";
 const LET_GO_CODE: &str = "CLIMATE";
+/// While a shot or a run holds up the climate step, its safety limits read their sensors this often, and
+/// a sensor that is slower than this to answer has not answered.
+const LIMITS_S: i64 = 10;
+const LIMIT_READ: std::time::Duration = std::time::Duration::from_secs(1);
 /// The canopy must read too hot this long before the lights are touched.
 const HOT_S: i64 = 120;
 /// CO2 must read low, or recovered, this long before the lights follow it.
@@ -146,6 +150,8 @@ struct Runtime {
     /// The writes below were dropped, not sent.
     shadow: bool,
     last_tick: Option<DateTime<Utc>>,
+    /// When the safety limits last read their sensors between two of those.
+    limits_at: Option<DateTime<Utc>>,
     /// The last command to each device.
     writes: BTreeMap<String, Write>,
     /// What did not take the command that lets go of it when the room left this controller's hands.
@@ -332,6 +338,17 @@ fn photo_hours(room: &Room) -> f64 {
     (room.lights_off_hour - room.lights_on_hour).rem_euclid(24.0)
 }
 
+/// Two sensors: both must answer, and the higher one counts.
+async fn co2_ppm(ctx: Ctx<'_>, hw: &HardwareMapping) -> Option<f64> {
+    let ppm = Unit::Named(&["ppm"]);
+    let mains = fresh(ctx, &hw.co2_entity, ppm, CO2_PPM).await?;
+    if hw.co2_secondary_entity.is_none() {
+        return Some(mains);
+    }
+    let second = fresh(ctx, &hw.co2_secondary_entity, ppm, CO2_PPM).await?;
+    Some(mains.max(second))
+}
+
 /// Read every mapped climate sensor into the room. One that does not answer reads nothing: an old
 /// value must never look like a new one.
 async fn sense(ctx: Ctx<'_>, room: &mut Room, now: DateTime<Utc>) -> Sensed {
@@ -342,19 +359,7 @@ async fn sense(ctx: Ctx<'_>, room: &mut Room, now: DateTime<Utc>) -> Sensed {
         rh: fresh(ctx, &hw.humidity_entity, Unit::Named(&["%"]), RH_PCT).await,
         co2: None,
     };
-    let ppm = Unit::Named(&["ppm"]);
-    let mains = fresh(ctx, &hw.co2_entity, ppm, CO2_PPM).await;
-    got.co2 = match &hw.co2_secondary_entity {
-        // Two sensors: both must answer, and the higher one counts.
-        Some(_) => match (
-            mains,
-            fresh(ctx, &hw.co2_secondary_entity, ppm, CO2_PPM).await,
-        ) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            _ => None,
-        },
-        None => mains,
-    };
+    got.co2 = co2_ppm(ctx, &hw).await;
     let env = &mut room.env;
     if hw.air_temp_entity.is_some() {
         env.air_temp_c = got.temp;
@@ -939,19 +944,18 @@ impl Control<'_> {
         close_co2(self.ctx, &self.room_id, &mut self.rt, why).await
     }
 
-    /// The lights by the schedule and the target, dimmed or cut only by readings that hold.
-    async fn lights(&mut self, room: &mut Room, got: &Sensed) -> Result<()> {
-        let c = room.climate.clone();
+    /// Whether the canopy has been hot for long enough to dim or cut the lights.
+    fn heat(&mut self, c: &ClimateControlConfig, temp: Option<f64>) {
         let now = self.now;
-        let hot = got.temp.is_some_and(|t| t >= c.high_temp_dim_c);
-        let too_hot = got.temp.is_some_and(|t| t >= c.high_temp_cutoff_c);
+        let hot = temp.is_some_and(|t| t >= c.high_temp_dim_c);
+        let too_hot = temp.is_some_and(|t| t >= c.high_temp_cutoff_c);
         if held(&mut self.rt.hot_since, now, hot, HOT_S) {
             self.rt.hot = true;
         }
         if held(&mut self.rt.cutoff_since, now, too_hot, HOT_S) {
             self.rt.cut = true;
         }
-        match got.temp {
+        match temp {
             Some(t) => {
                 self.rt.cut &= t > c.high_temp_cutoff_c - 2.0;
                 self.rt.hot = self.rt.cut || (self.rt.hot && t > c.high_temp_dim_c - 1.5);
@@ -960,6 +964,38 @@ impl Control<'_> {
             None if self.rt.cut => (self.rt.cut, self.rt.hot) = (false, true),
             None => {}
         }
+    }
+
+    /// Between two climate steps: lights that this controller put on are dimmed or cut when the canopy
+    /// gets too hot. It only takes light away; the next step gives it back.
+    async fn cool(&mut self, room: &Room) -> Result<()> {
+        let Some(e) = room.hardware.light_dimmer_entity.clone() else {
+            return Ok(());
+        };
+        let read = fresh(self.ctx, &room.hardware.air_temp_entity, TEMP, AIR_C);
+        let temp = tokio::time::timeout(LIMIT_READ, read).await.ok().flatten();
+        self.heat(&room.climate, temp);
+        save(self.ctx, &self.room_id, &self.rt)?;
+        let most = match (self.rt.cut, self.rt.hot) {
+            (true, _) => 0,
+            (_, true) => 60,
+            _ => return Ok(()),
+        };
+        let has = match self.rt.writes.get(&e).map(|w| &w.cmd) {
+            Some(Cmd::Light(pct)) => *pct,
+            _ => return Ok(()),
+        };
+        if has > most && self.drive(&e, Cmd::Light(most)).await? {
+            (self.ctx.store).update_room(&room.id, |r| r.env.light_dimmer_pct = most)?;
+        }
+        Ok(())
+    }
+
+    /// The lights by the schedule and the target, dimmed or cut only by readings that hold.
+    async fn lights(&mut self, room: &mut Room, got: &Sensed) -> Result<()> {
+        let c = room.climate.clone();
+        let now = self.now;
+        self.heat(&c, got.temp);
         // Dimming follows a CO2 shortage only while enrichment is what the room is set up for.
         let enriching =
             c.low_co2_dim_enabled && c.target_co2_ppm >= 800.0 && got.lights_on == Some(true);
@@ -1530,8 +1566,10 @@ pub(crate) async fn release(
     result
 }
 
-/// Close the room's CO2 valve once its time is up, its room is off or the controller has restarted.
-/// Cheap when it is shut: call it at startup, on every pass and while anything long runs.
+/// The limits of the room's climate that wait for nothing. The CO2 valve is closed once its time is up,
+/// its room is off, the lights are off, the air holds too much or can't be read, or the controller has
+/// restarted; the lights are dimmed or cut in a canopy that is too hot. Cheap when there is nothing to
+/// watch: call it at startup, on every pass and while anything long runs.
 pub async fn enforce_climate_limits(
     store: &Store,
     backend: &dyn HardwareBackend,
@@ -1544,20 +1582,69 @@ pub async fn enforce_climate_limits(
         clock,
     };
     let mut rt = load(ctx, room_id)?;
-    let Some(open) = &rt.co2 else {
+    let room = store.get_room(room_id)?;
+    let now = clock.now();
+    let live = !backend.is_demo() && !backend.is_shadow();
+    let watched = (room.as_ref())
+        .filter(|r| live && r.climate.enabled && r.active)
+        .filter(|r| r.hardware.light_dimmer_entity.is_some());
+    if rt.co2.is_none() && watched.is_none() {
         return Ok(());
-    };
-    let why = match store.get_room(room_id)? {
-        Some(room) => co2_must_close(open, &room, clock.now()),
-        None => Some("its room was deleted"),
-    };
-    if let Some(why) = why {
-        close_co2(ctx, room_id, &mut rt, why).await?;
-        if rt.co2.is_none() && store.get_room(room_id)?.is_some() {
-            store.update_room(room_id, |r| r.env.co2_injecting = false)?;
+    }
+    // The climate step reads the same sensors, so what it just saw is not read again.
+    let read_at = rt.limits_at.max(rt.last_tick);
+    let due = read_at.is_none_or(|at| passed(now, at, LIMITS_S));
+    if due {
+        rt.limits_at = Some(now);
+        save(ctx, room_id, &rt)?;
+    }
+    if let Some(open) = &rt.co2 {
+        let mut why = match &room {
+            Some(room) => co2_must_close(open, room, now),
+            None => Some("its room was deleted"),
+        };
+        if let Some(room) = room.as_ref().filter(|_| why.is_none() && live) {
+            why = if scheduled_lights(room, now) != Some(true) {
+                Some("the lights are off")
+            } else if due {
+                let read = co2_ppm(ctx, &room.hardware);
+                match tokio::time::timeout(LIMIT_READ, read).await.ok().flatten() {
+                    None => Some("the air's CO2 can't be read"),
+                    Some(ppm) if ppm < room.climate.max_co2_safety_ppm => None,
+                    Some(_) => Some("the air holds more CO2 than its safety limit"),
+                }
+            } else {
+                None
+            };
+        }
+        if let Some(why) = why {
+            close_co2(ctx, room_id, &mut rt, why).await?;
+            if rt.co2.is_none() && room.is_some() {
+                store.update_room(room_id, |r| r.env.co2_injecting = false)?;
+            }
         }
     }
+    if let Some(room) = watched.filter(|_| due) {
+        let mut c = Control {
+            ctx,
+            rt,
+            room_id: room_id.into(),
+            now,
+            notes: Vec::new(),
+        };
+        c.cool(room).await?;
+    }
     Ok(())
+}
+
+/// The climate step of a live room between two shots of one pass, which together can take most of an hour.
+pub(crate) async fn between_shots(io: Io<'_>, room_id: &str) -> Result<()> {
+    let Some(mut room) = io.store.get_room(room_id)? else {
+        return Ok(());
+    };
+    let now = io.clock.now();
+    tick_room_climate(io.store, io.backend, io.clock, &mut room, now, 0.0).await?;
+    io.store.upsert_room(&room)
 }
 
 /// The demo's climate: its own readings, no hardware, and a room that drifts to its targets.

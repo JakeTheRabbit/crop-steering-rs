@@ -15,6 +15,8 @@ const GAIN_ALPHA: f64 = 0.3;
 const GAIN_HEADROOM_PTS: f64 = 2.0;
 /// Least rise that is not a flat shot, and the share of the learned rise that is.
 const FLAT_RISE_PTS: f64 = 0.3;
+/// The smoothed EC takes 0.3 of the reading in this time, however often it is read.
+const EC_SMOOTH_S: f64 = 60.0;
 /// What stands in for "never watered".
 pub const NEVER_MIN: f64 = 1e9;
 
@@ -62,6 +64,7 @@ pub fn shift(live: &mut ZoneLiveState, by: Duration) {
         &mut live.blind_since,
         &mut live.backed_up_at,
         &mut live.last_reading_at,
+        &mut live.ec_read_at,
     ] {
         mv(t);
     }
@@ -112,13 +115,19 @@ fn probe_suspect(live: &ZoneLiveState) -> bool {
 /// The pore EC the EC rules act on: a reading the last shot's feed has left, else the last such one.
 fn settle_ec(live: &mut ZoneLiveState, settle_min: f64, now: DateTime<Utc>) -> Option<f64> {
     let ec = live.ec?;
+    let since = live.ec_read_at.replace(now);
+    let secs = since.map_or(EC_SMOOTH_S, |t| minutes(t, now) * 60.0);
     let settled = live.last_shot_is_anchor
         || live
             .last_shot_at
             .is_none_or(|t| minutes(t, now) >= settle_min);
     if settled {
         live.ec_smooth = Some(match live.ec_smooth.filter(|v| v.is_finite()) {
-            Some(prev) => 0.3 * ec + 0.7 * prev,
+            Some(prev) => {
+                // A gap in the readings is no reason for a bigger step than the slowest poll gives.
+                let keep = 0.7_f64.powf(secs.min(2.0 * EC_SMOOTH_S) / EC_SMOOTH_S);
+                (1.0 - keep) * ec + keep * prev
+            }
             None => ec,
         });
         live.ec_settled = Some(ec);

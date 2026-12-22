@@ -896,6 +896,9 @@ pub struct ZoneLiveState {
     pub vwc_window: Vec<(DateTime<Utc>, f64)>,
     #[serde(default)]
     pub ec_smooth: Option<f64>,
+    /// The last pass that read the EC, settled or not: `ec_smooth` moves by the time since.
+    #[serde(default)]
+    pub ec_read_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub p1_peak_before_shot: Option<f64>,
     #[serde(default)]
@@ -993,6 +996,7 @@ impl Default for ZoneLiveState {
             last_shot_is_anchor: false,
             vwc_window: Vec::new(),
             ec_smooth: None,
+            ec_read_at: None,
             p1_peak_before_shot: None,
             p1_expected_rise: None,
             p1_stall: None,

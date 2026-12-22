@@ -791,7 +791,13 @@ pub async fn execute_shot(
     let litres = plan.litres * share;
     let ended = io.clock.now();
     let test = !plan.steering;
-    let counted = io.store.update_zone(&room.id, zone.id, |z| {
+    if !closed {
+        // The record stays until every one of them reads off, and what runs until then is counted from here.
+        let opened = shot.valve_opened.unwrap_or(closing_at);
+        shot.rec.counted_to =
+            Some(opened + Span::milliseconds((open_s.unwrap_or(0.0) * 1000.0) as i64));
+    }
+    let counted = io.store.count_shot(&shot.rec, closed, |z| {
         z.live.valve_open = !closed;
         match &end {
             End::NoStart {
@@ -838,22 +844,7 @@ pub async fn execute_shot(
             z.live.max_run_latched_at.get_or_insert(ended);
         }
     });
-    let after = match counted {
-        Ok(z) => z,
-        Err(e) => {
-            error!(room = %room.id, zone = zone.id, error = %e, "the shot's water could not be counted");
-            zone.clone()
-        }
-    };
-    if closed {
-        io.store.clear_active_shot(&shot.rec.id)?;
-        watchdog::settle(io, &room.id).await?;
-    } else {
-        // The record stays until every one of them reads off.
-        let opened = shot.valve_opened.unwrap_or(closing_at);
-        shot.rec.counted_to =
-            Some(opened + Span::milliseconds((open_s.unwrap_or(0.0) * 1000.0) as i64));
-        let _ = io.store.record_active_shot(&shot.rec);
+    if !closed {
         latch(io, room, &format!("{} shot", zone.name), &left).await;
     }
     if litres > 0.0 && mapped(&room.hardware.sump_power_entity) {
@@ -870,6 +861,11 @@ pub async fn execute_shot(
             clock: io.clock,
         };
         manifold::trip_leak(ctx, &room.id).await?;
+    }
+    // Its record is still there, so no shot runs on this plumbing until a pass has counted it.
+    let after = counted.context("the shot's water could not be counted, so it is counted later")?;
+    if closed {
+        watchdog::settle(io, &room.id).await?;
     }
 
     let metered = match (&end, closed, meter_before) {
@@ -1326,7 +1322,18 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
                             at
                         }
                     }
-                    _ => io.clock.now(),
+                    // Still on: until the pump or the line in front of it went off.
+                    _ => {
+                        let went =
+                            |((_, at), s): (&(String, DateTime<Utc>), &Option<EntityState>)| {
+                                let off = on(s) == Some(false);
+                                let when = s.as_ref().filter(|_| off).and_then(changed_at)?;
+                                Some(when.max(*at))
+                            };
+                        let now = io.clock.now();
+                        let dry = order.iter().zip(&states).filter_map(went).min();
+                        dry.map_or(now, |t| t.clamp((*opened).min(now), now))
+                    }
                 };
                 (*opened, shut_at)
             });
@@ -1335,9 +1342,8 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
     };
     if let Some((from, to)) = ran {
         let secs = ((to - from).num_milliseconds() as f64 / 1000.0).max(0.0);
-        count_interrupted(io, &rec, secs, to)?;
-        rec.counted_to = Some(io.clock.now().max(to));
-        io.store.record_active_shot(&rec)?;
+        let settled = left.is_empty() && unsure.is_empty();
+        count_interrupted(io, &mut rec, secs, to, settled)?;
     }
     if !left.is_empty() {
         latch(io, &room, "interrupted shot", &left).await;
@@ -1388,13 +1394,16 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
     Ok(())
 }
 
-/// Count the water of a shot whose end nobody saw, and show it among the shots.
+/// Count the water of a shot whose end nobody saw, up to `ended`, and show it among the shots. `settled`:
+/// nothing of it is on any more.
 fn count_interrupted(
     io: Io<'_>,
-    rec: &ActiveShotRecord,
+    rec: &mut ActiveShotRecord,
     secs: f64,
     ended: DateTime<Utc>,
+    settled: bool,
 ) -> Result<()> {
+    let was = rec.counted_to.replace(io.clock.now().max(ended));
     let Some(zone) = io.store.get_zone(&rec.room_id, rec.zone_id)? else {
         return Ok(());
     };
@@ -1410,22 +1419,24 @@ fn count_interrupted(
         0.0
     };
     if litres > 0.0 {
-        io.store.update_zone(&rec.room_id, rec.zone_id, |z| {
+        io.store.count_shot(rec, settled, |z| {
             state::count_water(
                 z,
                 &Water {
                     kind: rec.kind.clone(),
                     size_pct,
                     litres,
-                    steering: rec.counted_to.is_none() && rec.kind != "test_shot",
+                    steering: was.is_none() && rec.kind != "test_shot",
                     learn: false,
                     p1_stall_now: 0,
                     ended,
                 },
             );
         })?;
+    } else {
+        io.store.record_active_shot(rec)?;
     }
-    let words = match rec.counted_to {
+    let words = match was {
         None => "Interrupted: the controller stopped or lost Home Assistant during the shot",
         Some(_) => "It ran on after its shot: Home Assistant did not switch it off",
     };
@@ -1441,8 +1452,12 @@ fn count_interrupted(
         None,
         FlowVerdict::Unmetered,
     );
-    ev.at = rec.counted_to.unwrap_or(rec.started_at);
-    io.store.record_shot(&ev)
+    ev.at = was.unwrap_or(rec.started_at);
+    if let Err(e) = io.store.record_shot(&ev) {
+        // Its water is counted: only its line in the list is missing.
+        error!(room = %rec.room_id, zone = rec.zone_id, error = %e, "a shot could not be listed");
+    }
+    Ok(())
 }
 
 /// Release a hardware fault once watering is off in every room on that hardware and all of it reads
