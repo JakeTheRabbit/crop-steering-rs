@@ -179,7 +179,11 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
 
-  patchRoom: (roomId: string, body: Partial<Room>) =>
+  /** In `hardware`, an entity left out stays as it is and null takes it off. */
+  patchRoom: (
+    roomId: string,
+    body: Partial<Omit<Room, "hardware">> & { hardware?: Partial<HardwareMapping> },
+  ) =>
     req<{ room: Room }>(
       `/api/rooms/${roomId}`,
       () => demoApi.patchRoom(roomId, body),
@@ -305,7 +309,7 @@ export const api = {
   // ---- Room Climate Control & HA Auto-Discovery ----
   patchRoomClimate: (
     roomId: string,
-    body: { climate?: ClimateControlConfig; hardware?: HardwareMapping },
+    body: { climate?: ClimateControlConfig; hardware?: Partial<HardwareMapping> },
   ) =>
     req<{ room: Room }>(
       `/api/rooms/${roomId}/climate`,
@@ -448,6 +452,7 @@ export const api = {
         | "drippers_per_plant"
         | "dripper_flow_lph"
         | "valve_entity"
+        | "flush_valve_entity"
       >
     >,
   ) =>

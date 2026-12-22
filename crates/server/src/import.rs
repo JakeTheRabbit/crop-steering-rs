@@ -2,6 +2,7 @@
 //! room it makes is in shadow with watering off.
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use crop_steering_controller::mapping::still_open;
 use crop_steering_engine::{
     P2Mode, SteeringMode, SubstrateProfile, TwoPointCalibration, ZoneParams, validate_params,
 };
@@ -891,6 +892,9 @@ pub fn write(store: &Store, plan: &Plan, replace: bool, incomplete: bool) -> Res
                 "nothing written: room {} is already here. Use --replace to import it again",
                 old.id
             );
+        }
+        if let Some(why) = still_open(store, &old.id)? {
+            bail!("nothing written: {why}");
         }
         store.delete_room(&old.id)?;
     }

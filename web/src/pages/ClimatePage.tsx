@@ -36,6 +36,7 @@ import { Progress, TabsList } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { calcVpd } from "@/lib/athena-recipes";
+import { LIVE_MAPPING_NOTE, changedOnly } from "@/lib/utils";
 import type {
   ClimateControlConfig,
   HardwareMapping,
@@ -138,7 +139,7 @@ export function ClimatePage({
     try {
       await api.patchRoomClimate(room.id, {
         climate: nextClimate,
-        hardware: nextHw,
+        hardware: changedOnly(room.hardware, nextHw),
       });
       onNotify(`Saved climate configuration & HA mappings for ${room.name}`);
       onRefresh();
@@ -908,7 +909,10 @@ export function ClimatePage({
               ))}
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex items-center justify-end gap-3">
+              {room.control_mode === "live" && (
+                <span className="text-xs text-muted-foreground">{LIVE_MAPPING_NOTE}</span>
+              )}
               <Button onClick={() => saveClimate()} disabled={saving}>
                 <Save className="h-4 w-4" /> Save HA Entity Mappings
               </Button>

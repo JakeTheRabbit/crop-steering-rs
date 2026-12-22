@@ -45,7 +45,7 @@ import type {
   OverviewResponse,
   TwoPointCalibration,
 } from "@/lib/types";
-import { cn, fmtDateTime } from "@/lib/utils";
+import { LIVE_MAPPING_NOTE, changedOnly, cn, fmtDateTime } from "@/lib/utils";
 
 interface DosingPageProps {
   overview: OverviewResponse;
@@ -300,18 +300,29 @@ export function DosingPage({
     setSavingManifold(true);
     try {
       await api.patchRoom(room.id, {
-        hardware: hwDraft,
+        hardware: changedOnly(room.hardware, hwDraft),
         manifold: manifoldDraft,
       });
-      for (const z of zones) {
+      const wanted = zones.flatMap((z) => {
         const zd = zoneValvesDraft[z.id];
-        if (zd) {
-          await api.patchZoneControls(room.id, z.id, {
-            valve_entity: zd.valve,
-            flush_valve_entity: zd.flush,
-          } as Partial<typeof z>);
-        }
+        const now = { valve_entity: z.valve_entity, flush_valve_entity: z.flush_valve_entity ?? null };
+        const change = changedOnly(now, {
+          valve_entity: zd?.valve ?? now.valve_entity,
+          flush_valve_entity: zd?.flush ?? now.flush_valve_entity,
+        });
+        return Object.keys(change).length > 0 ? [{ z, change }] : [];
+      });
+      // A valve has one zone at a time, so one that moves is first taken off the zone it leaves.
+      const moving = new Set(wanted.flatMap(({ change }) => Object.values(change)));
+      for (const { z, change } of wanted) {
+        const off = Object.fromEntries(
+          (Object.keys(change) as (keyof typeof change)[])
+            .filter((k) => z[k] && moving.has(z[k] ?? null))
+            .map((k) => [k, null]),
+        );
+        if (Object.keys(off).length > 0) await api.patchZoneControls(room.id, z.id, off);
       }
+      for (const { z, change } of wanted) await api.patchZoneControls(room.id, z.id, change);
       onNotify("Saved hydraulic solenoid mappings & sequence timings");
       onRefresh();
     } catch (err) {
@@ -1168,6 +1179,9 @@ export function DosingPage({
                       }
                     />
                   </div>
+                  {room.control_mode === "live" && (
+                    <p className="text-xs text-muted-foreground">{LIVE_MAPPING_NOTE}</p>
+                  )}
                   <Button type="submit" size="sm" disabled={savingManifold}>
                     <Save className="h-3.5 w-3.5" />
                     {savingManifold ? "Saving..." : "Save Solenoids & Sequence Config"}

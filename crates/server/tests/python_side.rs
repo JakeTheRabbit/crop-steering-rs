@@ -7,7 +7,7 @@ use crop_steering_engine::{Phase, SteeringMode, SubstrateProfile};
 use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_server::{compare, import};
 use crop_steering_store::Store;
-use crop_steering_store::models::{ControlMode, DecisionRecord};
+use crop_steering_store::models::{ControlMode, DecisionRecord, OpenedDevice};
 use fake_ha::{FakeHa, TOKEN};
 use serde_json::{Value, json};
 
@@ -153,6 +153,15 @@ async fn an_import_takes_the_python_room_over_in_shadow_with_watering_off() {
     assert!(ha.commands().is_empty(), "{:?}", ha.commands());
 
     assert!(import::write(&store, &plan, false, false).is_err());
+    let opened = OpenedDevice {
+        entity_id: "switch.demo_pump".into(),
+        room_id: "demo_room".into(),
+        at: Utc::now(),
+    };
+    store.note_opened(&opened).unwrap();
+    let e = import::write(&store, &plan, true, false).unwrap_err();
+    assert!(e.to_string().contains("switch.demo_pump"), "{e}");
+    store.clear_opened("switch.demo_pump").unwrap();
     import::write(&store, &plan, true, false).unwrap();
     store
         .set_control_mode("demo_room", ControlMode::Live, "test")

@@ -2,9 +2,10 @@
 use axum::Json;
 use axum::http::StatusCode;
 use crop_steering_ha::client::valid_entity_id;
+use crop_steering_store::models::HardwareMapping;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub type Denied = (StatusCode, Json<Value>);
 
@@ -109,4 +110,36 @@ pub fn block<T: Serialize + DeserializeOwned>(settings: T) -> Result<T, Denied> 
     let mut v = serde_json::to_value(settings).map_err(|e| bad(e.to_string()))?;
     tidy("", &mut v)?;
     serde_json::from_value(v).map_err(|e| bad(e.to_string()))
+}
+
+/// One mapping as a caller sent it: None when it was not named, Some(None) to take it off.
+pub fn mapping(key: &str, sent: Option<Value>) -> Result<Option<Option<String>>, Denied> {
+    let Some(mut v) = sent else { return Ok(None) };
+    tidy(key, &mut v)?;
+    match v {
+        Value::Null => Ok(Some(None)),
+        Value::String(id) => Ok(Some(Some(id))),
+        _ => Err(bad(format!("{key} must be an entity id or null"))),
+    }
+}
+
+/// The mapping with only the named entities changed. A key this version does not know is refused: it
+/// would seem saved.
+pub fn patched(now: &HardwareMapping, sent: Map<String, Value>) -> Result<HardwareMapping, Denied> {
+    let mut all = serde_json::to_value(now).map_err(|e| bad(e.to_string()))?;
+    for (key, mut v) in sent {
+        let Some(slot) = all.get_mut(&key) else {
+            return Err(bad(format!("hardware: {key} is not a mapping")));
+        };
+        tidy(&key, &mut v)?;
+        if v.is_null() && slot.is_array() {
+            v = json!([]);
+        }
+        // An old mapping saved as "" is not a change of one sent as null.
+        let mut was = slot.clone();
+        if tidy(&key, &mut was).is_err() || was != v {
+            *slot = v;
+        }
+    }
+    serde_json::from_value(all).map_err(|e| bad(format!("hardware: {e}")))
 }

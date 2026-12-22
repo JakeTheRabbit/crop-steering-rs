@@ -23,7 +23,7 @@ pub enum IrrigationMode {
     Timer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HardwareMapping {
     pub pump_entity: Option<String>,
     #[serde(default)]

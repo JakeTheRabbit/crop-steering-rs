@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
+use crop_steering_controller::mapping::Refused;
 use crop_steering_controller::{Controller, ai, climate, safety};
 use crop_steering_engine::{
     Quantity, SteeringMode, SubstrateProfile, TimerProgram, TwinSampleInput, ZoneHealthRadar,
@@ -23,9 +24,8 @@ use crop_steering_ha::recipes_seed::{build_stage_hourly_profile, ensure_default_
 use crop_steering_ha::simulator::seed_demo_data;
 use crop_steering_store::models::{
     AiPowers, AlertRule, ChangeLogEntry, ClimateControlConfig, ControlMode, DosingPump,
-    DosingPumpSetup, GrowPlan, GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode,
-    ManifoldConfig, RecipeStage, Room, RoomBundle, RoomOptions, RoomType, SpotCheckRecord,
-    StrainRecipe, Zone, ZoneProbeMapping,
+    DosingPumpSetup, GrowPlan, GrowPlanStage, GrowRun, IrrigationMode, ManifoldConfig, RecipeStage,
+    Room, RoomBundle, RoomOptions, RoomType, SpotCheckRecord, StrainRecipe, Zone, ZoneProbeMapping,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,20 @@ impl AppState {
             .store
             .update_zone(room_id, id, f)
             .map_err(internal)
+    }
+
+    /// The room with settings of the caller's, and the entities it named mapped as it said.
+    fn map_room(
+        &self,
+        room: &Room,
+        hardware: Option<serde_json::Map<String, Value>>,
+        f: impl FnOnce(&mut Room),
+    ) -> Result<Room, Denied> {
+        let saw = room.hardware.clone();
+        let hardware = hardware
+            .map(|h| valid::patched(&saw, h).map(|new| (saw, new)))
+            .transpose()?;
+        (self.controller.edit_room(&room.id, hardware, f)).map_err(refused)
     }
 
     fn client(&self) -> Result<&HomeAssistantClient, Denied> {
@@ -146,6 +160,14 @@ async fn to_the_end<T: Send + 'static>(
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Denied {
     (status, Json(json!({ "error": msg.into() })))
+}
+
+/// A mapping that is refused says why; anything else is an error of the server.
+fn refused(e: anyhow::Error) -> Denied {
+    match e.downcast_ref::<Refused>() {
+        Some(why) => err_resp(StatusCode::CONFLICT, why.to_string()),
+        None => internal(e),
+    }
 }
 
 /// The detail goes to the log; a caller gets no paths, addresses or queries.
@@ -494,7 +516,7 @@ async fn add_zone(
     }
     zone.valve_entity = body.valve_entity;
     let zone = valid::block(zone)?;
-    st.controller.store.upsert_zone(&zone).map_err(internal)?;
+    let zone = (st.controller.edit_zone(&zone, |_| {})).map_err(refused)?;
     Ok(Json(json!({ "zone": zone })))
 }
 
@@ -555,7 +577,8 @@ struct PatchRoomBody {
     tank_min_pct: Option<f64>,
     notify_targets: Option<Vec<String>>,
     manifold: Option<ManifoldConfig>,
-    hardware: Option<HardwareMapping>,
+    /// Only the entities named here change; null takes one off.
+    hardware: Option<serde_json::Map<String, Value>>,
     options: Option<RoomOptions>,
 }
 
@@ -616,8 +639,7 @@ async fn patch_room(
         check_options(o)?;
     }
     let manifold = b.manifold.map(valid::block).transpose()?;
-    let hardware = b.hardware.map(valid::block).transpose()?;
-    let room = st.edit_room(&room_id, |room| {
+    let room = st.map_room(&now, b.hardware, |room| {
         macro_rules! take {
             ($($field:ident),*) => { $(if let Some(v) = b.$field { room.$field = v; })* };
         }
@@ -646,9 +668,6 @@ async fn patch_room(
         );
         if let Some(m) = manifold {
             room.manifold = m;
-        }
-        if let Some(hw) = hardware {
-            room.hardware = hw;
         }
     })?;
     st.log_change(
@@ -1260,9 +1279,16 @@ struct ZoneControlsBody {
     substrate_l_per_plant: Option<f64>,
     drippers_per_plant: Option<u32>,
     dripper_flow_lph: Option<f64>,
-    valve_entity: Option<String>,
-    flush_valve_entity: Option<String>,
+    /// Not named: as it is. null: not mapped.
+    #[serde(default, deserialize_with = "named_or_null")]
+    valve_entity: Option<Value>,
+    #[serde(default, deserialize_with = "named_or_null")]
+    flush_valve_entity: Option<Value>,
     probes: Option<Vec<ProbeBody>>,
+}
+
+fn named_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1325,15 +1351,9 @@ async fn patch_zone_controls(
         }
         probes = Some(kept);
     }
-    let (valve_set, flush_set) = (b.valve_entity.is_some(), b.flush_valve_entity.is_some());
-    // The same checks as any mapping, on just the two valves.
-    let valves = valid::block(json!({
-        "valve_entity": b.valve_entity.take(),
-        "flush_valve_entity": b.flush_valve_entity.take(),
-    }))?;
-    let sent = |key: &str| valves[key].as_str().map(str::to_string);
-    let (valve, flush) = (sent("valve_entity"), sent("flush_valve_entity"));
-    let zone = st.edit_zone(&room_id, zone_id, |zone| {
+    let valve = valid::mapping("valve_entity", b.valve_entity.take())?;
+    let flush = valid::mapping("flush_valve_entity", b.flush_valve_entity.take())?;
+    let zone = st.controller.edit_zone(&before, |zone| {
         macro_rules! take {
             ($($field:ident),*) => { $(if let Some(v) = b.$field { zone.$field = v; })* };
         }
@@ -1347,16 +1367,17 @@ async fn patch_zone_controls(
             drippers_per_plant,
             dripper_flow_lph
         );
-        if valve_set {
-            zone.valve_entity = valve;
+        if let Some(v) = valve {
+            zone.valve_entity = v;
         }
-        if flush_set {
-            zone.flush_valve_entity = flush;
+        if let Some(v) = flush {
+            zone.flush_valve_entity = v;
         }
         if let Some(p) = probes {
             zone.probes = p;
         }
-    })?;
+    });
+    let zone = zone.map_err(refused)?;
     st.log_change(
         &room_id,
         Some(zone_id),
@@ -2677,7 +2698,8 @@ async fn apply_recipe_to_room(
 #[derive(Debug, Deserialize)]
 struct PatchClimateBody {
     climate: Option<ClimateControlConfig>,
-    hardware: Option<HardwareMapping>,
+    /// Only the entities named here change; null takes one off.
+    hardware: Option<serde_json::Map<String, Value>>,
 }
 
 async fn patch_room_climate(
@@ -2686,7 +2708,6 @@ async fn patch_room_climate(
     Json(body): Json<PatchClimateBody>,
 ) -> ApiResult<Value> {
     let climate = body.climate.map(valid::block).transpose()?;
-    let hardware = body.hardware.map(valid::block).transpose()?;
     if let Some(c) = &climate {
         for (name, v, lo, hi) in [
             ("target_temp_c", c.target_temp_c, 5.0, 45.0),
@@ -2703,16 +2724,14 @@ async fn patch_room_climate(
             number(name, v, lo, hi)?;
         }
     }
-    let room = st.edit_room(&room_id, |room| {
+    let now = st.room(&room_id)?;
+    let room = st.map_room(&now, body.hardware, |room| {
         if let Some(mut c) = climate {
             // The loop's own memory is not the caller's to set.
             c.pid_integral = room.climate.pid_integral;
             c.pid_prev_error = room.climate.pid_prev_error;
             c.last_decision_reasons = std::mem::take(&mut room.climate.last_decision_reasons);
             room.climate = c;
-        }
-        if let Some(h) = hardware {
-            room.hardware = h;
         }
     })?;
     Ok(Json(json!({ "room": room })))
@@ -2769,7 +2788,11 @@ async fn discover_room_climate(
     .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
     if body.apply {
         let found = valid::block(report.suggested.clone())?;
-        room = st.edit_room(&room_id, |r| r.hardware = found)?;
+        let saw = room.hardware.clone();
+        room = (st
+            .controller
+            .edit_room(&room_id, Some((saw, found)), |_| {}))
+        .map_err(refused)?;
     }
     Ok(Json(
         json!({ "report": report, "applied": body.apply, "room": room }),

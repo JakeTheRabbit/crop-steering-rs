@@ -1251,9 +1251,13 @@ export const demoApi = {
     return { room: structuredClone(room), zones_created: zones.length };
   },
 
-  async patchRoom(roomId: string, body: Partial<Room>): Promise<{ room: Room }> {
+  async patchRoom(
+    roomId: string,
+    { hardware, ...body }: Partial<Omit<Room, "hardware">> & { hardware?: Partial<HardwareMapping> },
+  ): Promise<{ room: Room }> {
     const b = findBundle(roomId);
     Object.assign(b.room, body);
+    Object.assign(b.room.hardware, hardware);
     return { room: structuredClone(b.room) };
   },
 
@@ -1504,11 +1508,11 @@ export const demoApi = {
 
   async patchRoomClimate(
     roomId: string,
-    body: { climate?: ClimateControlConfig; hardware?: HardwareMapping },
+    body: { climate?: ClimateControlConfig; hardware?: Partial<HardwareMapping> },
   ): Promise<{ room: Room }> {
     const b = findBundle(roomId);
     if (body.climate) b.room.climate = structuredClone(body.climate);
-    if (body.hardware) b.room.hardware = structuredClone(body.hardware);
+    Object.assign(b.room.hardware, structuredClone(body.hardware));
     return { room: structuredClone(b.room) };
   },
 

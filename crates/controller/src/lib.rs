@@ -5,6 +5,7 @@ pub mod ai;
 pub mod climate;
 pub mod gate;
 pub mod manifold;
+pub mod mapping;
 pub mod monitors;
 mod pass;
 mod plumbing;
@@ -21,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use crop_steering_ha::HardwareBackend;
 use crop_steering_ha::clock::{Clock, SystemClock};
 use crop_steering_store::Store;
-use crop_steering_store::models::{ControlMode, Room, ShotEvent};
+use crop_steering_store::models::{ControlMode, Room, ShotEvent, Zone};
 use gate::{Gate, OtherController, lock};
 use pass::Memory;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub(crate) struct Shared {
     pub turns: Arc<Turns>,
     /// One room is read at a time, so that all its readings are of one moment. Shots run outside it.
     pub sense: tokio::sync::Mutex<()>,
+    /// Held from the check of a mapping to its save, and while a room goes live on the one it was checked with.
+    mapping: Mutex<()>,
     rooms: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Memory>>>>,
 }
 
@@ -88,6 +91,7 @@ impl Controller {
                 gate,
                 turns: Arc::default(),
                 sense: tokio::sync::Mutex::new(()),
+                mapping: Mutex::default(),
                 rooms: Mutex::default(),
             }),
         }
@@ -210,6 +214,12 @@ impl Controller {
         confirm_name: &str,
     ) -> Result<Room> {
         let room = self.room(room_id)?;
+        let valves = |zones: Vec<Zone>| -> Vec<_> {
+            (zones.into_iter())
+                .map(|z| (z.id, z.valve_entity, z.flush_valve_entity))
+                .collect()
+        };
+        let checked = valves(self.store.list_zones(room_id)?);
         if mode == ControlMode::Live {
             if confirm_name != room.name {
                 bail!(
@@ -252,7 +262,20 @@ impl Controller {
             ControlMode::Shadow => "Put in shadow by a person",
         };
         let was = room.control_mode;
-        self.store.set_control_mode(room_id, mode, note)?;
+        {
+            let _one = lock(&self.shared.mapping);
+            if mode == ControlMode::Live {
+                if self.room(room_id)?.hardware != room.hardware
+                    || valves(self.store.list_zones(room_id)?) != checked
+                {
+                    bail!("the room's mapping was changed meanwhile: check it and try again");
+                }
+                if let Some(why) = mapping::fault(&self.store, &room)? {
+                    bail!("{why}");
+                }
+            }
+            self.store.set_control_mode(room_id, mode, note)?;
+        }
         if mode == ControlMode::Shadow && was == ControlMode::Live {
             // A shot sees it by itself and closes; a dose is asked to.
             manifold::request_stop(room_id);

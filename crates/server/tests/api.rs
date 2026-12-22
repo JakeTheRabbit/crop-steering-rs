@@ -13,7 +13,7 @@ use crop_steering_server::auth::Auth;
 use crop_steering_server::import::{blank_room, blank_zone};
 use crop_steering_server::start::{HaSource, Started, backend, claim_database};
 use crop_steering_store::Store;
-use crop_steering_store::models::ControlMode;
+use crop_steering_store::models::{ControlMode, OpenedDevice};
 use fake_ha::{FakeHa, TOKEN as HA_TOKEN};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -836,4 +836,307 @@ async fn a_shadow_room_decides_and_logs_and_home_assistant_gets_no_command() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ha.commands(), Vec::<String>::new());
+}
+
+/// A second room on the same pump, with its own valve, in shadow.
+fn room_b(store: &Store) {
+    let mut room = blank_room("room-b", "Room B");
+    room.timezone = "Etc/UTC".into();
+    room.hardware.pump_entity = Some("switch.demo_pump".into());
+    room.hardware.other_controller_switch_entity = Some("switch.demo_other_controller_b".into());
+    store.upsert_room(&room).unwrap();
+    let mut zone = blank_zone("room-b", 1, "Zone 1", Default::default());
+    zone.valve_entity = Some("switch.demo_valve_b1".into());
+    store.upsert_zone(&zone).unwrap();
+    store
+        .upsert_zone(&blank_zone("room-b", 2, "Zone 2", Default::default()))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_entity_never_does_two_things() {
+    let (ha, rig) = live().await;
+    room_b(&rig.store);
+    let pump = json!({
+        "name": "Pump 1", "product": "Demo part A", "power_entity": "switch.demo_dose_power",
+        "start_entity": "button.demo_dose_start", "volume_entity": "number.demo_dose_ml",
+        "dosing_entity": "sensor.demo_dose_status", "dosing_prefix": "Dosing", "restore_volume": true,
+        "target_ml_per_100l": 120.0, "stock_remaining_l": 4.0, "stock_capacity_l": 5.0
+    });
+    let (status, body) = rig.ok("POST", "/api/rooms/room-b/dosing", pump).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let was = |s: &Store| {
+        let rooms: Vec<_> = ["room-a", "room-b"]
+            .iter()
+            .map(|r| {
+                (
+                    s.get_room(r).unwrap().unwrap().hardware,
+                    s.list_zones(r).unwrap(),
+                )
+            })
+            .collect();
+        serde_json::to_string(&rooms).unwrap()
+    };
+    let before = was(&rig.store);
+    let zone_2 = "/api/rooms/room-b/zones/2/controls";
+    let climate = "/api/rooms/room-b/climate";
+    let hw = |key: &str, id: &str| json!({ "hardware": { key: id } });
+    for (method, path, body) in [
+        // Another zone's, in this room and in another.
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_valve_b1" }),
+        ),
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_valve_1" }),
+        ),
+        (
+            "PATCH",
+            zone_2,
+            json!({ "flush_valve_entity": "switch.demo_valve_b1" }),
+        ),
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_x", "flush_valve_entity": "switch.demo_x" }),
+        ),
+        // The pump, a dosing pump and the other controller's switch are no valves.
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_pump" }),
+        ),
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_dose_power" }),
+        ),
+        (
+            "PATCH",
+            zone_2,
+            json!({ "valve_entity": "switch.demo_other_controller" }),
+        ),
+        (
+            "POST",
+            "/api/rooms/room-b/zones",
+            json!({ "name": "Zone 3", "valve_entity": "switch.demo_valve_1" }),
+        ),
+        (
+            "PATCH",
+            "/api/rooms/room-b",
+            hw("main_line_entity", "switch.demo_pump"),
+        ),
+        (
+            "PATCH",
+            "/api/rooms/room-b",
+            hw("fill_valve_entity", "switch.demo_valve_1"),
+        ),
+        (
+            "PATCH",
+            climate,
+            hw("co2_valve_entity", "switch.demo_valve_1"),
+        ),
+        (
+            "PATCH",
+            climate,
+            hw("heater_entity", "switch.demo_dose_power"),
+        ),
+        (
+            "PATCH",
+            climate,
+            json!({ "hardware": { "keep_on_entities": ["switch.demo_pump"] } }),
+        ),
+    ] {
+        let (status, answer) = rig.ok(method, path, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} {body}: {answer}");
+    }
+    assert_eq!(was(&rig.store), before);
+    // A pump and a main line may serve two rooms, and so may one switch of the other controller.
+    for hardware in [
+        json!({ "main_line_entity": "switch.demo_line" }),
+        json!({ "other_controller_switch_entity": "switch.demo_other_controller" }),
+    ] {
+        for room in ["room-a", "room-b"] {
+            let (status, body) = rig
+                .ok(
+                    "PATCH",
+                    &format!("/api/rooms/{room}"),
+                    json!({ "hardware": hardware }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    assert!(ha.commands().is_empty());
+}
+
+#[tokio::test]
+async fn a_mapping_not_named_stays_and_only_null_takes_one_off() {
+    let (_ha, rig) = live().await;
+    let hw = || rig.store.get_room("room-a").unwrap().unwrap().hardware;
+    for path in ["/api/rooms/room-a", "/api/rooms/room-a/climate"] {
+        let (status, body) = rig
+            .ok(
+                "PATCH",
+                path,
+                json!({ "hardware": { "air_temp_entity": "sensor.demo_air" } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            hw().other_controller_switch_entity.as_deref(),
+            Some("switch.demo_other_controller"),
+            "{path}"
+        );
+        assert_eq!(hw().pump_entity.as_deref(), Some("switch.demo_pump"));
+    }
+    // A name nobody knows would seem saved.
+    let odd = json!({ "hardware": { "pump_entitty": "switch.demo_pump" } });
+    assert_eq!(
+        rig.ok("PATCH", "/api/rooms/room-a", odd).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let off = json!({ "hardware": { "other_controller_switch_entity": null } });
+    assert_eq!(
+        rig.ok("PATCH", "/api/rooms/room-a", off).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(hw().other_controller_switch_entity, None);
+    let zone = || {
+        rig.store
+            .get_zone("room-a", 1)
+            .unwrap()
+            .unwrap()
+            .valve_entity
+    };
+    let path = "/api/rooms/room-a/zones/1/controls";
+    rig.ok("PATCH", path, json!({ "plant_count": 9 })).await;
+    assert_eq!(zone().as_deref(), Some("switch.demo_valve_1"));
+    rig.ok("PATCH", path, json!({ "valve_entity": null })).await;
+    assert_eq!(zone(), None);
+}
+
+#[tokio::test]
+async fn a_mapping_never_changes_under_a_live_room_or_an_open_device() {
+    let (_ha, rig) = live().await;
+    room_b(&rig.store);
+    let hw = |r: &str| rig.store.get_room(r).unwrap().unwrap().hardware;
+    let mode = |m| rig.store.set_control_mode("room-a", m, "test").unwrap();
+    mode(ControlMode::Live);
+    let zone = "/api/rooms/room-a/zones/1/controls";
+    let refused = [
+        (
+            "PATCH",
+            "/api/rooms/room-a",
+            json!({ "hardware": { "other_controller_switch_entity": null } }),
+        ),
+        (
+            "PATCH",
+            "/api/rooms/room-a",
+            json!({ "hardware": { "pump_entity": "switch.demo_pump_2" } }),
+        ),
+        (
+            "PATCH",
+            "/api/rooms/room-a/climate",
+            json!({ "hardware": { "co2_entity": "sensor.demo_co2" } }),
+        ),
+        (
+            "PATCH",
+            zone,
+            json!({ "valve_entity": "switch.demo_valve_9" }),
+        ),
+        ("PATCH", zone, json!({ "valve_entity": null })),
+        (
+            "POST",
+            "/api/rooms/room-a/zones",
+            json!({ "name": "Zone 2", "valve_entity": "switch.demo_valve_2" }),
+        ),
+        // The live room holds its shots by these.
+        (
+            "PATCH",
+            "/api/rooms/room-b",
+            json!({ "hardware": { "other_controller_switch_entity": null } }),
+        ),
+        (
+            "PATCH",
+            "/api/rooms/room-b/zones/1/controls",
+            json!({ "valve_entity": null }),
+        ),
+    ];
+    let before = (hw("room-a"), hw("room-b"));
+    for (method, path, body) in &refused {
+        let (status, answer) = rig.ok(method, path, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} {body}: {answer}");
+    }
+    assert_eq!((hw("room-a"), hw("room-b")), before);
+    // The dashboard sends the whole block back with every save: the same entities are no change.
+    let same = json!({ "tank_min_pct": 12.0, "hardware": before.0 });
+    assert_eq!(
+        rig.ok("PATCH", "/api/rooms/room-a", same).await.0,
+        StatusCode::OK
+    );
+    let same = json!({ "enabled": false, "valve_entity": "switch.demo_valve_1", "flush_valve_entity": "" });
+    assert_eq!(rig.ok("PATCH", zone, same).await.0, StatusCode::OK);
+    // More of the plumbing may be told while the other room is live.
+    let more = json!({ "valve_entity": "switch.demo_valve_b2" });
+    let path = "/api/rooms/room-b/zones/2/controls";
+    assert_eq!(rig.ok("PATCH", path, more).await.0, StatusCode::OK);
+
+    mode(ControlMode::Shadow);
+    let opened = OpenedDevice {
+        entity_id: "switch.demo_pump".into(),
+        room_id: "room-a".into(),
+        at: chrono::Utc::now(),
+    };
+    rig.store.note_opened(&opened).unwrap();
+    let change = json!({ "hardware": { "pump_entity": "switch.demo_pump_2" } });
+    let (status, body) = rig.ok("PATCH", "/api/rooms/room-a", change.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    rig.store.clear_opened("switch.demo_pump").unwrap();
+    assert_eq!(
+        rig.ok("PATCH", "/api/rooms/room-a", change).await.0,
+        StatusCode::OK
+    );
+}
+
+/// From before the rule: such a room still takes its other settings, and does not go live.
+#[tokio::test]
+async fn a_room_saved_with_one_valve_on_two_zones_loads_and_does_not_go_live() {
+    let (ha, rig) = live().await;
+    ha.set("switch.demo_other_controller", "off");
+    let mut twin = blank_zone("room-a", 2, "Zone 2", Default::default());
+    twin.valve_entity = Some("switch.demo_valve_1".into());
+    rig.store.upsert_zone(&twin).unwrap();
+    let patch =
+        json!({ "tank_min_pct": 12.0, "hardware": { "air_temp_entity": "sensor.demo_air" } });
+    assert_eq!(
+        rig.ok("PATCH", "/api/rooms/room-a", patch).await.0,
+        StatusCode::OK
+    );
+    let go = json!({ "mode": "live", "confirm": "Room A" });
+    let (status, body) = rig
+        .ok("POST", "/api/rooms/room-a/control-mode", go.clone())
+        .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("switch.demo_valve_1"),
+        "{body}"
+    );
+    let other = json!({ "valve_entity": null });
+    rig.ok("PATCH", "/api/rooms/room-a/zones/2/controls", other)
+        .await;
+    rig.ok(
+        "PATCH",
+        "/api/rooms/room-a/zones/2/controls",
+        json!({ "enabled": false }),
+    )
+    .await;
+    let (status, body) = rig.ok("POST", "/api/rooms/room-a/control-mode", go).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
