@@ -68,8 +68,10 @@ struct Did {
     ever_live: bool,
     /// Times the clock was set.
     jumps: u32,
-    /// Seconds it was set back, all together.
+    /// Seconds it was set back, as far as that cannot be told.
     back_s: i64,
+    /// Seconds the process was away, until it has run a pass: a clock set back before then hides them.
+    away_s: i64,
     /// Something disturbed the plumbing or its connection until then.
     noisy_until: DateTime<Utc>,
     poll_s: i64,
@@ -718,7 +720,7 @@ async fn act(sim: &Sim, did: &Shared, what: u64, zone: u32, by: i64) {
             {
                 let mut d = did.lock().unwrap();
                 d.jumps += 1;
-                d.back_s += if by < 0 { (-by).min(90) } else { 0 };
+                d.back_s += if by < 0 { (-by).min(90) + d.away_s } else { 0 };
             }
             sim.world.jump(Duration::seconds(by));
             noisy(did);
@@ -754,6 +756,7 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
         ever_live: begins_live,
         jumps: 0,
         back_s: 0,
+        away_s: 0,
         noisy_until: start,
         poll_s: sim.poll_s,
         stopping_s: 0,
@@ -895,6 +898,7 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             .await
         });
         if ended {
+            did.lock().unwrap().away_s = 0;
             // What runs beside the passes ends before time moves on without it.
             sim.clock.set(
                 (now + Duration::seconds(sim.poll_s))
@@ -912,6 +916,7 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             sim.restart();
             let mut d = did.lock().unwrap();
             d.alive = true;
+            d.away_s += away as i64;
             d.noisy_until = sim.now() + Duration::seconds(200);
         }
         drop(sim.s());

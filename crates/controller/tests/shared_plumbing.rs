@@ -422,3 +422,29 @@ async fn a_stop_all_next_door_ends_the_shot_it_takes_the_pump_from() {
     assert!(shot.commanded_l < sim.given(1) + 5.0 * sim.zone(1).flow_lps());
     sim.assert_counted();
 }
+
+#[tokio::test]
+async fn a_pump_the_other_controller_takes_up_the_second_it_is_let_go_stays_on() {
+    let shot = async |from: Option<DateTime<Utc>>| {
+        let sim = Sim::new(1);
+        next_door(&sim);
+        if let Some(from) = from {
+            their_shot(&sim, from, from + Duration::minutes(5));
+        }
+        let end = from.map_or(t(1, 12, 0), |f| f + Duration::minutes(4));
+        sim.until(end).await;
+        sim
+    };
+    let off = format!("off {PUMP}");
+    let alone = shot(None).await;
+    let let_go = alone.s().writes.iter().find(|w| w.1 == off).unwrap().0;
+    // Before the off is read back.
+    let from = let_go + Duration::milliseconds(300);
+    let sim = shot(Some(from)).await;
+    assert_eq!(since(&sim, from), Vec::<String>::new());
+    assert!(sim.s().is_on(PUMP) && sim.s().is_on(MAIN) && sim.s().is_on(&valve(THEIRS)));
+    assert_eq!(sim.room().hardware_fault_latch, None);
+    assert_eq!(sim.shots()[0].status, "completed");
+    sim.until(from + Duration::minutes(8)).await;
+    assert!(sim.store.list_opened().unwrap().is_empty());
+}

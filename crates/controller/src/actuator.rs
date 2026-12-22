@@ -121,11 +121,18 @@ async fn send(io: Io<'_>, entity: &str, on: bool) -> Result<()> {
 
 /// Wait until all of these read off, sending OFF once more to what does not -> what still does not.
 pub(crate) async fn confirm_off(io: Io<'_>, entities: &[String]) -> Vec<String> {
-    confirm_off_first(io, entities).await.0
+    confirm_off_first(io, entities, None).await.0
 }
 
-/// `confirm_off`, and how many seconds the first of them took when its first OFF did nothing.
-async fn confirm_off_first(io: Io<'_>, entities: &[String]) -> (Vec<String>, Option<f64>) {
+/// `confirm_off`, and how many seconds the first of them took when its first OFF did nothing. With
+/// `beside`, what went off and was switched on again for somebody else's valve is left to them.
+async fn confirm_off_first(
+    io: Io<'_>,
+    entities: &[String],
+    beside: Option<&Room>,
+) -> (Vec<String>, Option<f64>) {
+    // The commands were just sent: some may be off by now.
+    let sent = io.clock.now() - Span::seconds(5);
     let mut left = entities.to_vec();
     let mut resent = false;
     let mut late = None;
@@ -154,6 +161,9 @@ async fn confirm_off_first(io: Io<'_>, entities: &[String]) -> (Vec<String>, Opt
             watch.nap(POLL_S).await;
         }
         if window == CONFIRM_S {
+            if let Some(room) = beside {
+                left = still_own(io, room, left, sent).await;
+            }
             resent = entities.first().is_some_and(|e| left.contains(e));
             for e in &left {
                 let _ = send(io, e, false).await;
@@ -164,8 +174,33 @@ async fn confirm_off_first(io: Io<'_>, entities: &[String]) -> (Vec<String>, Opt
     (left, late.or(first_left.then(|| watch.secs())))
 }
 
+/// These without the pump and the line that went off since `sent` and that another valve got back on.
+async fn still_own(
+    io: Io<'_>,
+    room: &Room,
+    mut left: Vec<String>,
+    sent: DateTime<Utc>,
+) -> Vec<String> {
+    let feed = [&room.hardware.pump_entity, &room.hardware.main_line_entity];
+    for e in feed.into_iter().flatten() {
+        if left.contains(e)
+            && is_on(io, e).await == Some(true)
+            && let Some(other) = plumbing::other_valve(io, room).await
+            && went_off(io, e, sent).await.is_some()
+        {
+            warn!(room = %room.id, "{e} went off and is on again: {other} is open on it");
+            left.retain(|x| x != e);
+        }
+    }
+    left
+}
+
 /// Switch these off, valve first and a second before what feeds it -> as `confirm_off_first`.
-async fn switch_off(io: Io<'_>, entities: &[String]) -> (Vec<String>, Option<f64>) {
+async fn switch_off(
+    io: Io<'_>,
+    entities: &[String],
+    beside: Option<&Room>,
+) -> (Vec<String>, Option<f64>) {
     if entities.is_empty() {
         return (Vec::new(), None);
     }
@@ -177,7 +212,7 @@ async fn switch_off(io: Io<'_>, entities: &[String]) -> (Vec<String>, Option<f64
             warn!(entity = %e, error = %err, "off was not taken");
         }
     }
-    confirm_off_first(io, entities).await
+    confirm_off_first(io, entities, beside).await
 }
 
 /// A shot, sized and allowed.
@@ -575,7 +610,7 @@ impl Shot<'_> {
             }
             close.push(e);
         }
-        let (left, late) = switch_off(self.io, &close).await;
+        let (left, late) = switch_off(self.io, &close, self.beside()).await;
         let late = late.filter(|_| close.first() == Some(&valve));
         let open_s = closed_at
             .zip(self.valve_opened)
@@ -597,6 +632,11 @@ impl Shot<'_> {
             did.push("Nothing the shot opened was still on.".into());
         }
         (left, open_s, did.join(" "))
+    }
+
+    /// The room whose pump somebody else may take up again. With a leak nobody may.
+    fn beside(&self) -> Option<&Room> {
+        (!self.leaked).then_some(self.room)
     }
 
     /// A valve somebody else has open on this pump: cut off now, their shot is counted and gives nothing.
@@ -635,7 +675,7 @@ impl Shot<'_> {
         let sent = self.watch.secs();
         let mut closed = self.devices();
         closed.retain(|e| *e == valve || upstream.contains(e));
-        let (left, late) = confirm_off_first(self.io, &closed).await;
+        let (left, late) = confirm_off_first(self.io, &closed, self.beside()).await;
         // Its first OFF never landed, so water ran until the second did.
         let late = late.map(|s| sent + s - self.valve_at.unwrap_or(sent));
         (left, open_s.map(|s| late.map_or(s, |l| l.max(s))))
@@ -1282,7 +1322,7 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
         }
     }
 
-    let (left, _) = switch_off(io, &close).await;
+    let (left, _) = switch_off(io, &close, Some(&room)).await;
     let mut rec = rec.clone();
     let on = |s: &Option<EntityState>| s.as_ref().and_then(EntityState::is_on);
     let ran = if let Some(from) = rec.counted_to {
