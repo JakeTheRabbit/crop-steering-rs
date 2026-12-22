@@ -417,7 +417,9 @@ async fn batch_plan(
         return Err(why);
     }
     mixes(ctx, room)?;
-    if !fresh {
+    if fresh {
+        tank_before(ctx, room).await?;
+    } else {
         if !ctx.backend.is_demo() && !is_filled(ctx, room).await? {
             return Err("the tank does not read full, and its doses are for a full tank".into());
         }
@@ -484,10 +486,80 @@ async fn is_filled(ctx: Ctx<'_>, room: &Room) -> Result<bool, String> {
     }
 }
 
+/// What a refill starts from.
+enum Before {
+    /// Near enough to nothing for a whole recipe.
+    Empty,
+    /// A part of an older batch, at this EC: only the water that is added gets a recipe.
+    PartUsed { pct: f64, ec: f64 },
+}
+
+/// A tank up to this far above its minimum is a used-up one, but never one with more than a fifth in it.
+const NEAR_EMPTY_OVER_PCT: f64 = 5.0;
+const NEAR_EMPTY_MOST_PCT: f64 = 20.0;
+/// The most EC a refill's own water may bring into the mix.
+const WATER_EC: f64 = 0.5;
+
+/// Read the tank before its refill, or say why what goes in could not be worked out.
+async fn tank_before(ctx: Ctx<'_>, room: &Room) -> Result<Before, String> {
+    if ctx.backend.is_demo() {
+        return Ok(Before::Empty);
+    }
+    let pct = match tank::level(ctx, room).await {
+        tank::Level::Pct { high, .. } => high.max(0.0),
+        tank::Level::Unreadable(why) => return Err(why),
+        tank::Level::NotMapped => {
+            return Err(
+                "the tank has no level sensor, so how much water a refill adds is not known. Fill the tank with \
+                 plain water and use the full-tank dose"
+                    .into(),
+            );
+        }
+    };
+    let ec = tank::probe(ctx, room, Quantity::Ec).await;
+    let near = room.tank_min_pct.max(tank::MIN_PCT) + NEAR_EMPTY_OVER_PCT;
+    match ec {
+        Some(ec) if pct > near.min(NEAR_EMPTY_MOST_PCT) => Ok(Before::PartUsed { pct, ec }),
+        None if pct > near.min(NEAR_EMPTY_MOST_PCT) || room.hardware.feed_ec_entity.is_some() => {
+            Err(format!(
+                "the tank is at {pct:.0}% and its EC can't be read, so what is in it is not known"
+            ))
+        }
+        _ => Ok(Before::Empty),
+    }
+}
+
+/// The share of a whole recipe that the water just added needs.
+async fn added_share(ctx: Ctx<'_>, room: &Room, before: &Before) -> Result<f64> {
+    let Before::PartUsed { pct, .. } = before else {
+        return Ok(1.0);
+    };
+    match tank::level(ctx, room).await {
+        tank::Level::Pct { low, .. } => Ok(((low.min(100.0) - pct) / 100.0).clamp(0.0, 1.0)),
+        tank::Level::Unreadable(why) => bail!(why),
+        tank::Level::NotMapped => bail!("the tank's level is not known any more"),
+    }
+}
+
+/// The tank is mixed, so the probe reads all of it: no more salt in it than what it held before.
+async fn no_double_dose_after(ctx: Ctx<'_>, room: &Room, before: &Before) -> Result<(), String> {
+    let (pct, ec) = match before {
+        Before::PartUsed { pct, ec } => (*pct, *ec),
+        Before::Empty if room.hardware.feed_ec_entity.is_none() => return Ok(()),
+        Before::Empty => return no_double_dose(ctx, room).await,
+    };
+    let max = (ec * pct / 100.0 + WATER_EC).max(room.manifold.double_dose_max_ec);
+    double_dose(tank::probe(ctx, room, Quantity::Ec).await, max)
+}
+
 /// A whole recipe never goes on top of another one: the tank's EC must read, and read low.
 async fn no_double_dose(ctx: Ctx<'_>, room: &Room) -> Result<(), String> {
     let max = room.manifold.double_dose_max_ec;
-    match tank::probe(ctx, room, Quantity::Ec).await {
+    double_dose(tank::probe(ctx, room, Quantity::Ec).await, max)
+}
+
+fn double_dose(ec: Option<f64>, max: f64) -> Result<(), String> {
+    match ec {
         Some(ec) if ec < max => Ok(()),
         Some(ec) => Err(format!(
             "Double-dose guard: Tank EC is already {ec:.2} mS/cm (>= {max:.1} mS/cm limit). Refill with plain water first."
@@ -544,8 +616,20 @@ async fn batch(ctx: Ctx<'_>, room_id: &str, skip_fill: bool) -> Result<Room> {
     };
     let done: Result<()> = async {
         run.isolate().await?;
+        let mut refill = None;
         if fresh {
+            let before = tank_before(ctx, &run.room)
+                .await
+                .map_err(anyhow::Error::msg)?;
             fill(&mut run).await?;
+            let share = added_share(ctx, &run.room, &before).await?;
+            if let Before::PartUsed { pct, .. } = &before {
+                run.steps.push(format!(
+                    "The tank held {pct:.0}% before, so the water added gets {:.0}% of the recipe",
+                    share * 100.0
+                ));
+            }
+            refill = Some((before, share));
         } else {
             run.steps
                 .push("No fill: the tank reads full already".into());
@@ -557,20 +641,23 @@ async fn batch(ctx: Ctx<'_>, room_id: &str, skip_fill: bool) -> Result<Room> {
         if !run.demo() {
             // Mixed now, so the probe reads the whole tank: a last look before a whole recipe goes in.
             let room = load_room(ctx, room_id)?;
-            let seen = no_double_dose(ctx, &room).await;
-            if let Err(why) = seen
-                && (!fresh || tank::probe(ctx, &room, Quantity::Ec).await.is_some())
-            {
-                bail!(why);
+            match &refill {
+                Some((before, _)) => no_double_dose_after(ctx, &room, before).await,
+                None => no_double_dose(ctx, &room).await,
             }
+            .map_err(anyhow::Error::msg)?;
         }
-        for (i, (pump, ml)) in plan.iter().enumerate() {
+        let share = refill.map_or(1.0, |(_, share)| share);
+        let doses = (plan.iter())
+            .map(|(pump, ml)| (pump, dose::whole_ml(ml * share)))
+            .filter(|(_, ml)| *ml > 0.0);
+        for (i, (pump, ml)) in doses.enumerate() {
             if i > 0 {
                 run.wait(f64::from(between)).await?;
                 run.steps
                     .push(format!("Mixed {between} s between concentrates"));
             }
-            dose::give(&mut run, pump, *ml)
+            dose::give(&mut run, pump, ml)
                 .await
                 .with_context(|| pump.name.clone())
                 .map_err(|e| anyhow::anyhow!("{e:#}"))?;

@@ -8,6 +8,7 @@ use fake::*;
 #[test]
 fn a_batch_closes_fills_mixes_and_doses_in_order() {
     let r = Rig::new();
+    r.hw.lock().tank_pct = 12.0;
     seq(&r, "batch_refill", false).unwrap();
     r.assert_safe("batch");
     let calls = r.hw.calls();
@@ -1175,4 +1176,77 @@ fn a_run_ends_when_somebody_else_opens_a_valve() {
     );
     assert_eq!(r.hw.count("press"), 0);
     assert_eq!(r.records(), 0);
+}
+
+fn given(r: &Rig) -> Vec<(String, f64)> {
+    let doses = ledger(r).doses;
+    let one = |d: &crop_steering_store::models::DoseEntry| (d.pump_id.clone(), d.ml);
+    doses.iter().rev().map(one).collect()
+}
+
+/// A recipe is for a whole tank of water. What was in the tank has its share already.
+#[test]
+fn a_recipe_is_whole_only_for_a_tank_that_was_near_empty() {
+    for (before, want) in [
+        (9.0, [30.0, 20.0, 20.0]),
+        (14.0, [30.0, 20.0, 20.0]),
+        (33.0, [20.0, 13.0, 13.0]),
+        (60.0, [12.0, 8.0, 8.0]),
+        (90.0, [3.0, 2.0, 2.0]),
+    ] {
+        let r = Rig::new();
+        r.hw.lock().tank_pct = before;
+        seq(&r, "batch_refill", false).unwrap();
+        r.assert_safe("batch");
+        let ml: Vec<f64> = given(&r).iter().map(|d| d.1).collect();
+        assert_eq!(ml, want, "from {before}%");
+    }
+}
+
+#[test]
+fn a_part_used_tank_is_refilled_and_dosed_by_what_was_added() {
+    // 40 % of a strong mix, thinned to 1.0 by the water.
+    let r = Rig::new();
+    r.hw.lock().tank_pct = 40.0;
+    r.hw.set(EC, "2.5");
+    r.hw.after(8, EC, "1.2");
+    seq(&r, "batch_refill", false).unwrap();
+    assert_eq!(given(&r)[0].1, 18.0);
+    // It does not get thinner: more salt than was in it, from somewhere.
+    let r = Rig::new();
+    r.hw.lock().tank_pct = 40.0;
+    r.hw.set(EC, "2.5");
+    let no = seq(&r, "batch_refill", false).unwrap_err();
+    assert!(no.contains("EC"), "{no}");
+    assert_eq!(r.hw.count("press"), 0);
+    r.assert_safe("too strong");
+}
+
+#[test]
+fn a_batch_never_goes_into_a_tank_it_can_not_read() {
+    // Before anything moves.
+    for level in [33.0, 9.0] {
+        let r = Rig::new();
+        r.hw.lock().tank_pct = level;
+        r.hw.set(EC, "unavailable");
+        let no = seq(&r, "batch_refill", false).unwrap_err();
+        assert!(no.contains("EC can't be read"), "{no}");
+        assert_eq!(r.hw.count("on "), 0);
+    }
+    // After the fill, with the tank mixed.
+    for level in [33.0, 9.0] {
+        let r = Rig::new();
+        r.hw.lock().tank_pct = level;
+        r.hw.after(3, EC, "unavailable");
+        let no = seq(&r, "batch_refill", false).unwrap_err();
+        assert!(no.contains("EC can't be read"), "{no}");
+        assert_eq!(r.hw.count("press"), 0);
+        r.assert_safe("no EC");
+    }
+    // Only a float says when it is full: how much went in is not known.
+    let r = Rig::new();
+    r.edit(|x| x.hardware.tank_level_entity = None);
+    let no = seq(&r, "batch_refill", false).unwrap_err();
+    assert!(no.contains("level"), "{no}");
+    assert_eq!(r.hw.count("on "), 0);
 }

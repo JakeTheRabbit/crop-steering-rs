@@ -67,6 +67,10 @@ fn rig(name: &str) -> Rig {
         x.manifold.max_ph_attempts = 2;
         x.manifold_state.tank_last_filled = Some(t0() - chrono::Duration::hours(3));
     });
+    if name.starts_with("batch/") {
+        // Python gives a whole recipe to any refill. Here only a tank that was near empty gets one.
+        r.hw.lock().tank_pct = 12.0;
+    }
     r.pump("balance", |p| p.batch_ml = 300.0);
     r.pump("bloom", |p| {
         p.batch_ml = 150.0;
