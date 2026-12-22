@@ -786,6 +786,27 @@ fn a_dose_has_a_daily_limit_and_a_calibration_age() {
 }
 
 #[test]
+fn a_day_of_many_doses_still_counts_them_all() {
+    let r = Rig::new();
+    r.pump("balance", |p| p.setup.max_daily_ml = Some(100.0));
+    let mut book = ledger(&r);
+    dose(&r, "balance", 30.0).unwrap();
+    let mut one = ledger(&r).doses.remove(0);
+    (one.ml, one.given_ml) = (0.25, Some(0.25));
+    let day = chrono::Duration::days(1);
+    book.doses = vec![one.clone(); 300];
+    one.at -= day * 5;
+    book.doses.extend(vec![one; 300]);
+    let key = format!("dosing:{}", r.room);
+    r.store.put_runtime_state(&key, &book).unwrap();
+    dose(&r, "balance", 20.0).unwrap();
+    // 75 mL of small doses and 20: another 20 is over.
+    let e = dose(&r, "balance", 20.0).unwrap_err();
+    assert!(e.contains("gave 95 mL today"), "{e}");
+    assert_eq!(ledger(&r).doses.len(), 301, "days long gone are dropped");
+}
+
+#[test]
 fn units_are_read_and_not_guessed() {
     // A flow in mL/min.
     let r = Rig::new();

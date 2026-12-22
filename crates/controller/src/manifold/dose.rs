@@ -59,7 +59,13 @@ pub(super) fn edit_ledger(
 ) -> Result<()> {
     let mut book = ledger(ctx, room_id)?;
     change(&mut book);
-    book.doses.truncate(LEDGER_KEEP);
+    // The daily limits add up every dose of the day, however many there were.
+    let recent = ctx.clock.now() - chrono::Duration::days(2);
+    let mut n = 0;
+    book.doses.retain(|d| {
+        n += 1;
+        n <= LEDGER_KEEP || d.at > recent
+    });
     ctx.store.put_runtime_state(&ledger_key(room_id), &book)
 }
 
