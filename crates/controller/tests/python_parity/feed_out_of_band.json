@@ -1,0 +1,333 @@
+{
+ "start": "2026-06-01T05:30:00",
+ "end": "2026-06-02T07:00:00",
+ "poll_s": 60,
+ "slabs": {
+  "1": {
+   "ec": 3.0,
+   "full": 66.0,
+   "dry_lit": 1.6,
+   "dry_dark": 0.5,
+   "uptake": 0.9,
+   "water": 55.4
+  },
+  "2": {
+   "ec": 3.0,
+   "full": 66.0,
+   "dry_lit": 1.6,
+   "dry_dark": 0.5,
+   "uptake": 0.9,
+   "water": 55.8
+  }
+ },
+ "events": [
+  [
+   "2026-06-01T08:30:00",
+   "sensor.demo_feed_ec",
+   "4.4"
+  ],
+  [
+   "2026-06-01T10:00:00",
+   "sensor.demo_feed_ec",
+   "2.4"
+  ],
+  [
+   "2026-06-01T12:00:00",
+   "sensor.demo_feed_ph",
+   "unavailable"
+  ],
+  [
+   "2026-06-01T17:00:00",
+   "sensor.demo_feed_ph",
+   "5.9"
+  ]
+ ],
+ "params": {
+  "1": {
+   "p1_target": 62.0,
+   "p2_threshold": 57.0,
+   "p2_shot_size": 3.0,
+   "p1_initial": 2.0,
+   "p1_incr": 0.5,
+   "p1_max_shots": 6,
+   "p1_time_between_min": 15.0,
+   "dryback_target": 15.0,
+   "p0_max_wait_min": 120.0,
+   "ec_target_p0": 3.0,
+   "ec_target_p1": 3.0,
+   "ec_target_p2": 3.2,
+   "p3_emergency_floor": 40.0,
+   "p3_emergency_shot": 2.0,
+   "max_daily_volume": 200.0,
+   "field_capacity": 68.0,
+   "max_ec": 9.0,
+   "stacking_on": false,
+   "watchdog_hours": 3.0,
+   "p2_min_interval_min": 10.0,
+   "min_daily_volume": 0.0,
+   "p1_min_shots": 3,
+   "drown_ceiling": 73.0,
+   "min_floor_finish_h": 3.0,
+   "p3_time_between_min": 10.0,
+   "p1_rise_pts": 0.5,
+   "p1_max_extra_shots": 3,
+   "p1_stall_shots": 2,
+   "p1_stall_band": 1.5,
+   "p0_additional_dryback": 0.0,
+   "p2_time_between_min": 0.0,
+   "p3_hold": false,
+   "p3_dryback_target": null,
+   "ec_settle_min": 45.0,
+   "p0_ec_flush_ratio": 2.5,
+   "p0_ec_flush_shot": 10.0,
+   "ec_adjust_up": [
+    [
+     1.5,
+     2.0
+    ],
+    [
+     1.2,
+     1.5
+    ],
+    [
+     1.0,
+     1.2
+    ]
+   ],
+   "ec_adjust_down": [
+    [
+     0.5,
+     0.5
+    ],
+    [
+     0.8,
+     0.7
+    ]
+   ],
+   "p0_min_wait_min": 0.0,
+   "p0_stall_exit": false,
+   "ec_flush_target": 0.0,
+   "p2_dilute_ratio": 1.2,
+   "p2_mode": "moisture",
+   "p2_timed_interval_min": 60.0,
+   "p2_timed_shot_size": 0.0,
+   "p2_timed_first_h": 0.0,
+   "p2_end_h_before_off": 0.0
+  },
+  "2": {
+   "p1_target": 62.0,
+   "p2_threshold": 57.0,
+   "p2_shot_size": 3.0,
+   "p1_initial": 2.0,
+   "p1_incr": 0.5,
+   "p1_max_shots": 6,
+   "p1_time_between_min": 15.0,
+   "dryback_target": 15.0,
+   "p0_max_wait_min": 120.0,
+   "ec_target_p0": 3.0,
+   "ec_target_p1": 3.0,
+   "ec_target_p2": 3.2,
+   "p3_emergency_floor": 40.0,
+   "p3_emergency_shot": 2.0,
+   "max_daily_volume": 200.0,
+   "field_capacity": 68.0,
+   "max_ec": 9.0,
+   "stacking_on": false,
+   "watchdog_hours": 3.0,
+   "p2_min_interval_min": 10.0,
+   "min_daily_volume": 0.0,
+   "p1_min_shots": 3,
+   "drown_ceiling": 73.0,
+   "min_floor_finish_h": 3.0,
+   "p3_time_between_min": 10.0,
+   "p1_rise_pts": 0.5,
+   "p1_max_extra_shots": 3,
+   "p1_stall_shots": 2,
+   "p1_stall_band": 1.5,
+   "p0_additional_dryback": 0.0,
+   "p2_time_between_min": 0.0,
+   "p3_hold": false,
+   "p3_dryback_target": null,
+   "ec_settle_min": 45.0,
+   "p0_ec_flush_ratio": 2.5,
+   "p0_ec_flush_shot": 10.0,
+   "ec_adjust_up": [
+    [
+     1.5,
+     2.0
+    ],
+    [
+     1.2,
+     1.5
+    ],
+    [
+     1.0,
+     1.2
+    ]
+   ],
+   "ec_adjust_down": [
+    [
+     0.5,
+     0.5
+    ],
+    [
+     0.8,
+     0.7
+    ]
+   ],
+   "p0_min_wait_min": 0.0,
+   "p0_stall_exit": false,
+   "ec_flush_target": 0.0,
+   "p2_dilute_ratio": 1.2,
+   "p2_mode": "moisture",
+   "p2_timed_interval_min": 60.0,
+   "p2_timed_shot_size": 0.0,
+   "p2_timed_first_h": 0.0,
+   "p2_end_h_before_off": 0.0
+  }
+ },
+ "phases": {
+  "1": [
+   [
+    "2026-06-01T05:30:00",
+    "P3"
+   ],
+   [
+    "2026-06-01T06:00:00",
+    "P0"
+   ],
+   [
+    "2026-06-01T08:00:00",
+    "P1"
+   ],
+   [
+    "2026-06-01T11:24:43",
+    "P2"
+   ],
+   [
+    "2026-06-01T18:00:06",
+    "P3"
+   ],
+   [
+    "2026-06-02T06:00:06",
+    "P0"
+   ]
+  ],
+  "2": [
+   [
+    "2026-06-01T05:30:00",
+    "P3"
+   ],
+   [
+    "2026-06-01T06:00:00",
+    "P0"
+   ],
+   [
+    "2026-06-01T08:00:00",
+    "P1"
+   ],
+   [
+    "2026-06-01T11:36:00",
+    "P2"
+   ],
+   [
+    "2026-06-01T18:00:06",
+    "P3"
+   ],
+   [
+    "2026-06-02T06:00:06",
+    "P0"
+   ]
+  ]
+ },
+ "shots": [
+  [
+   "2026-06-01T08:00:03",
+   1,
+   "p1_ramp",
+   298
+  ],
+  [
+   "2026-06-01T08:05:06",
+   2,
+   "p1_ramp",
+   298
+  ],
+  [
+   "2026-06-01T08:20:09",
+   1,
+   "p1_ramp",
+   373
+  ],
+  [
+   "2026-06-01T08:26:27",
+   2,
+   "p1_ramp",
+   373
+  ],
+  [
+   "2026-06-01T10:00:45",
+   1,
+   "p1_ramp",
+   448
+  ],
+  [
+   "2026-06-01T10:08:18",
+   2,
+   "p1_ramp",
+   448
+  ],
+  [
+   "2026-06-01T10:23:51",
+   1,
+   "p1_ramp",
+   522
+  ],
+  [
+   "2026-06-01T10:32:38",
+   2,
+   "p1_ramp",
+   522
+  ],
+  [
+   "2026-06-01T10:48:25",
+   1,
+   "p1_ramp",
+   597
+  ],
+  [
+   "2026-06-01T10:58:27",
+   2,
+   "p1_ramp",
+   597
+  ],
+  [
+   "2026-06-01T11:13:29",
+   1,
+   "p1_extra",
+   672
+  ],
+  [
+   "2026-06-01T11:24:46",
+   2,
+   "p1_extra",
+   672
+  ],
+  [
+   "2026-06-01T17:03:03",
+   1,
+   "p2_topup",
+   448
+  ],
+  [
+   "2026-06-01T17:14:36",
+   2,
+   "p2_topup",
+   448
+  ]
+ ],
+ "daily_l": {
+  "1": 0.0,
+  "2": 0.0
+ }
+}

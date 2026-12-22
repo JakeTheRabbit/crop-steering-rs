@@ -1,526 +1,1635 @@
-use anyhow::{Result, bail};
-use chrono::{Duration as ChronoDuration, Utc};
-use crop_steering_engine::{AlertSeverity, FlowVerdict, reconcile_flow, to_litres};
-use crop_steering_ha::HardwareBackend;
+//! One shot on real plumbing: written down before anything opens, read back at every step, stopped
+//! by whoever may stop it, and closed and proven closed however it ends.
+use crate::gate::{self, Gate, OtherController, lock};
+use crate::safety::{self, is_rescue};
+use crate::sensing::{changed_at, mapped};
+use crate::state::{self, Water};
+use crate::{Io, climate, manifold, monitors, watchdog};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as Span, Utc};
+use crop_steering_engine::{FlowVerdict, reconcile_flow, runoff, to_litres};
+use crop_steering_ha::clock::Clock;
+use crop_steering_ha::{EntityState, HardwareBackend};
 use crop_steering_store::Store;
-use crop_steering_store::models::{ActiveShotRecord, Room, ShotEvent, Zone};
+use crop_steering_store::models::{ActiveShotRecord, RescueCheck, Room, ShotEvent, Zone};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-/// Startup crash-recovery pass (CS-308 / CS-309):
-/// Checks persisted `active_shots` from any prior interrupted run. If a pump, main line,
-/// or valve is still ON (or unreadable), closes everything in reverse order, latches the
-/// room hardware fault, and raises CS-308 or CS-309.
-pub async fn recover_interrupted_shots(
-    store: &Store,
-    backend: &dyn HardwareBackend,
-) -> Result<usize> {
-    let dangling = store.list_active_shots()?;
-    if dangling.is_empty() {
-        return Ok(0);
-    }
-    let mut recovered = 0usize;
-    for rec in dangling {
-        let mut any_on = false;
-        let mut any_unknown = false;
-        for ent in [
-            Some(rec.valve_entity.as_str()),
-            rec.main_line_entity.as_deref(),
-            rec.pump_entity.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            match backend.read_entity(ent).await {
-                Ok(Some(st)) => match st.is_on() {
-                    Some(true) => any_on = true,
-                    None => any_unknown = true,
-                    Some(false) => {}
-                },
-                _ => any_unknown = true,
-            }
-            let _ = backend.set_switch_with_readback(ent, false).await;
-        }
+/// Read-back of a switch: first look, looks after it, how long, and how long once more. A Zigbee plug
+/// can report seconds late, and one that is really stuck must still be found within the minute.
+const FIRST_READ_S: f64 = 1.0;
+const POLL_S: f64 = 0.5;
+const CONFIRM_S: f64 = 6.0;
+const CONFIRM_RETRY_S: f64 = 10.0;
+/// The stop conditions are asked at least this often while anything is open.
+const STOP_CHECK_S: f64 = 2.0;
+/// No single request may hold a running shot for longer.
+const READ_LIMIT: Duration = Duration::from_secs(2);
+const SEND_LIMIT: Duration = Duration::from_secs(10);
+const PRIME_MAX_S: f64 = 20.0;
+const LEAD_MAX_S: f64 = 10.0;
+/// A switch that changed this long before to this long after the shot switched it is the shot's own.
+const OWN_WINDOW_S: (i64, i64) = (-5, 60);
+/// CS-312 after this many shots in a row cut to the longest allowed.
+const CAPPED_RUN: u32 = 3;
+const HEARTBEAT_S: f64 = 30.0;
 
-        if let Ok(Some(mut room)) = store.get_room(&rec.room_id) {
-            if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
-                let _ = backend.set_input_text(helper, "").await;
-            }
-            if any_on {
-                let msg = format!(
-                    "Interrupted shot on zone {} left hardware ON after restart — forced OFF",
-                    rec.zone_id
-                );
-                room.hardware_fault_latch = Some(msg.clone());
-                room.watering_enabled = false;
-                let _ = store.upsert_room(&room);
-                let _ = store.raise_alert(
-                    "CS-308",
-                    AlertSeverity::Critical,
-                    Some(room.id.clone()),
-                    Some(rec.zone_id),
-                    "Interrupted shot, hardware on",
-                    msg,
-                );
-            } else if any_unknown {
-                let msg = format!(
-                    "Interrupted shot on zone {} had unreadable hardware state on restart",
-                    rec.zone_id
-                );
-                let _ = store.raise_alert(
-                    "CS-309",
-                    AlertSeverity::Warning,
-                    Some(room.id.clone()),
-                    Some(rec.zone_id),
-                    "Interrupted shot, state unknown",
-                    msg,
-                );
-            }
-        }
-        store.clear_active_shot(&rec.id)?;
-        recovered += 1;
-    }
-    Ok(recovered)
+/// The shots this process is running: record id -> why each must stop, once asked. A record that is
+/// not here was left by a crash or a cancelled request.
+static LIVE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
+
+/// Is this process running that shot now?
+pub(crate) fn is_running(id: &str) -> bool {
+    lock(&LIVE).contains_key(id)
 }
 
-/// Execute a staged, readback-verified shot with crash journal + external HA watchdog + flow reconciliation:
-/// 1. Persist ActiveShotRecord (CS-308/309) & read pre-shot flow meter
-/// 2. Pump ON (prime) -> Main line ON (lead) -> Zone valve ON
-/// 3. Write external HA watchdog helper (CS-617)
-/// 4. Hold for duration, monitoring kill switch / zone switch / manual override every 2s
-/// 5. Reverse close: Zone valve OFF -> Main line OFF -> Pump OFF
-/// 6. Clear watchdog helper & active shot record; reconcile metered flow (CS-318)
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_shot(
-    store: &Store,
-    backend: &dyn HardwareBackend,
-    room: &mut Room,
-    zone: &mut Zone,
-    kind: &str,
-    reason: &str,
-    size_pct: f64,
-    duration_s: u64,
-    commanded_l: f64,
-    is_test: bool,
-) -> Result<ShotEvent> {
-    let Some(valve_entity) = zone.valve_entity.clone() else {
-        bail!("No valve entity mapped for zone {}", zone.id);
-    };
+struct LiveGuard(String);
 
-    let shot_id = Uuid::new_v4().to_string();
-    let now = Utc::now();
-    let active_rec = ActiveShotRecord {
-        id: shot_id.clone(),
+impl LiveGuard {
+    fn new(id: &str) -> Self {
+        lock(&LIVE).insert(id.to_string(), None);
+        Self(id.to_string())
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        lock(&LIVE).remove(&self.0);
+    }
+}
+
+/// Seconds since something began. Real time when sleeps take real time, so setting the clock back
+/// or forward never changes how long a valve is open.
+pub(crate) struct Watch<'a> {
+    clock: &'a dyn Clock,
+    wall: DateTime<Utc>,
+    real: tokio::time::Instant,
+    slept: f64,
+}
+
+impl<'a> Watch<'a> {
+    pub fn new(clock: &'a dyn Clock) -> Self {
+        Self {
+            clock,
+            wall: clock.now(),
+            real: tokio::time::Instant::now(),
+            slept: 0.0,
+        }
+    }
+
+    pub fn secs(&self) -> f64 {
+        let real = self.real.elapsed().as_secs_f64();
+        if self.slept > 0.0 && real >= self.slept * 0.5 {
+            return real.max(self.slept);
+        }
+        let wall = (self.clock.now() - self.wall).num_milliseconds() as f64 / 1000.0;
+        wall.max(self.slept).max(real)
+    }
+
+    pub async fn nap(&mut self, secs: f64) {
+        let secs = secs.max(0.05);
+        self.clock.sleep(Duration::from_secs_f64(secs)).await;
+        self.slept += secs;
+    }
+}
+
+async fn within<T>(limit: Duration, what: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, what)
+        .await
+        .context("Home Assistant did not answer in time")?
+}
+
+async fn read(io: Io<'_>, entity: &str) -> Option<EntityState> {
+    within(READ_LIMIT, io.backend.read_entity(entity))
+        .await
+        .ok()?
+}
+
+async fn is_on(io: Io<'_>, entity: &str) -> Option<bool> {
+    read(io, entity).await?.is_on()
+}
+
+async fn send(io: Io<'_>, entity: &str, on: bool) -> Result<()> {
+    within(SEND_LIMIT, io.backend.set_switch(entity, on)).await
+}
+
+/// Wait until all of these read off, sending OFF once more to what does not -> what still does not.
+pub(crate) async fn confirm_off(io: Io<'_>, entities: &[String]) -> Vec<String> {
+    confirm_off_first(io, entities).await.0
+}
+
+/// `confirm_off`, and how many seconds the first of them took when its first OFF did nothing.
+async fn confirm_off_first(io: Io<'_>, entities: &[String]) -> (Vec<String>, Option<f64>) {
+    let mut left = entities.to_vec();
+    let mut resent = false;
+    let mut late = None;
+    let mut watch = Watch::new(io.clock);
+    for (window, first) in [(CONFIRM_S, FIRST_READ_S), (CONFIRM_RETRY_S, POLL_S)] {
+        let end = watch.secs() + window;
+        watch.nap(first).await;
+        loop {
+            let mut still = Vec::new();
+            for e in left {
+                if is_on(io, &e).await != Some(false) {
+                    still.push(e);
+                }
+            }
+            let first_left = entities.first().is_some_and(|e| still.contains(e));
+            if resent && !first_left {
+                late.get_or_insert(watch.secs());
+            }
+            left = still;
+            if left.is_empty() {
+                return (left, late);
+            }
+            if watch.secs() >= end {
+                break;
+            }
+            watch.nap(POLL_S).await;
+        }
+        if window == CONFIRM_S {
+            resent = entities.first().is_some_and(|e| left.contains(e));
+            for e in &left {
+                let _ = send(io, e, false).await;
+            }
+        }
+    }
+    let first_left = entities.first().is_some_and(|e| left.contains(e));
+    (left, late.or(first_left.then(|| watch.secs())))
+}
+
+/// Switch these off, valve first and a second before what feeds it -> as `confirm_off_first`.
+async fn switch_off(io: Io<'_>, entities: &[String]) -> (Vec<String>, Option<f64>) {
+    if entities.is_empty() {
+        return (Vec::new(), None);
+    }
+    for (i, e) in entities.iter().enumerate() {
+        if i == 1 {
+            io.clock.sleep(Duration::from_secs(1)).await;
+        }
+        if let Err(err) = send(io, e, false).await {
+            warn!(entity = %e, error = %err, "off was not taken");
+        }
+    }
+    confirm_off_first(io, entities).await
+}
+
+/// A shot, sized and allowed.
+#[derive(Debug, Clone)]
+pub struct ShotPlan {
+    pub kind: String,
+    pub reason: String,
+    pub size_pct: f64,
+    pub duration_s: u64,
+    pub litres: f64,
+    /// False for a test shot: water, but not one of the day's shots.
+    pub steering: bool,
+    /// False for a timer's shot: nothing is learned from it.
+    pub learn: bool,
+    pub p1_stall_now: u32,
+    /// Cut to the room's longest shot.
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Stop {
+    /// Someone who may stop a shot did: why.
+    Operator(String),
+    /// Something else took or closed the feed path: which entity.
+    External(String),
+}
+
+/// What a failed start does to the zone's run of shots that could not start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tally {
+    Count,
+    /// It read on, only too late.
+    Reset,
+    /// The shot's own time cut the read-back short: not a definite failure.
+    Keep,
+}
+
+enum End {
+    Ran,
+    Stopped(Stop),
+    NoStart {
+        code: &'static str,
+        entity: String,
+        why: String,
+        /// The valve may have been open.
+        maybe_open: bool,
+        tally: Tally,
+    },
+    Error(anyhow::Error),
+}
+
+struct Shot<'a> {
+    io: Io<'a>,
+    room: &'a Room,
+    zone: &'a Zone,
+    plan: &'a ShotPlan,
+    rec: ActiveShotRecord,
+    watch: Watch<'a>,
+    /// Sent ON and not read back yet.
+    pending: Option<String>,
+    valve_at: Option<f64>,
+    valve_opened: Option<DateTime<Utc>>,
+    asked: f64,
+    beat: f64,
+    leak_blind: Option<f64>,
+    leaked: bool,
+}
+
+impl Shot<'_> {
+    async fn stopped(&mut self) -> Option<Stop> {
+        self.asked = self.watch.secs();
+        if let Some(why) = self.operator_stop().await {
+            return Some(Stop::Operator(why));
+        }
+        if let Some(why) = self.leak().await {
+            return Some(Stop::Operator(why));
+        }
+        let hw = &self.room.hardware;
+        for e in hw
+            .external_hold_entities
+            .iter()
+            .chain(&hw.waste_valve_entity)
+            .filter(|e| !e.trim().is_empty())
+        {
+            if is_on(self.io, e).await == Some(true) {
+                return Some(Stop::External(e.clone()));
+            }
+        }
+        None
+    }
+
+    /// No pass of the room looks at its leak sensor while a shot runs.
+    async fn leak(&mut self) -> Option<String> {
+        let sensor = self.room.hardware.leak_sensor_entity.clone()?;
+        if sensor.trim().is_empty() {
+            return None;
+        }
+        match is_on(self.io, &sensor).await {
+            Some(true) => {
+                self.leaked = true;
+                Some(format!("{sensor} reads water in the sump"))
+            }
+            Some(false) => {
+                self.leak_blind = None;
+                None
+            }
+            None => {
+                let since = *self.leak_blind.get_or_insert(self.watch.secs());
+                (self.watch.secs() - since >= manifold::LEAK_BLIND_S as f64)
+                    .then(|| format!("the leak sensor ({sensor}) cannot be read"))
+            }
+        }
+    }
+
+    async fn operator_stop(&self) -> Option<String> {
+        if let Some(Some(why)) = lock(&LIVE).get(&self.rec.id) {
+            return Some(why.clone());
+        }
+        let store = self.io.store;
+        let (room, zone) = match (
+            store.get_room(&self.room.id),
+            store.get_zone(&self.room.id, self.zone.id),
+        ) {
+            (Ok(Some(r)), Ok(Some(z))) => (r, z),
+            (Ok(_), Ok(_)) => return Some("the room or the zone was deleted".into()),
+            _ => return Some("the kill switch could not be read".into()),
+        };
+        let why = if !room.watering_enabled {
+            "the kill switch was set to off"
+        } else if !room.active {
+            "the room was switched off"
+        } else if !zone.enabled {
+            "this zone was set to off"
+        } else if zone.manual_override {
+            "manual override was set to on"
+        } else if room.dosing_hold {
+            "dosing started"
+        } else if room.manifold_state.leak_detected {
+            "a sump water leak was detected"
+        } else if room.hardware_fault_latch.is_some() {
+            "a hardware fault latched"
+        } else if self.io.backend.is_shadow() {
+            "the room is no longer live"
+        } else if matches!(
+            tokio::time::timeout(READ_LIMIT, gate::other_controller(self.io.backend, &room)).await,
+            Ok(OtherController::On)
+        ) {
+            "the other controller of this room was switched on"
+        } else {
+            return None;
+        };
+        Some(why.into())
+    }
+
+    /// Send one switch ON and read it back, then let the rest of `lead_s` pass.
+    async fn switch_on(
+        &mut self,
+        code: &'static str,
+        entity: &str,
+        lead_s: f64,
+        until: Option<f64>,
+    ) -> Result<(), End> {
+        // Written down with its own time before it can move.
+        self.rec
+            .opened
+            .push((entity.to_string(), self.io.clock.now()));
+        if let Err(e) = self.io.store.record_active_shot(&self.rec) {
+            self.rec.opened.pop();
+            return Err(End::Error(e.context("the shot's record was not saved")));
+        }
+        self.pending = Some(entity.to_string());
+        if let Err(e) = send(self.io, entity, true).await {
+            if let Some(stop) = self.stopped().await {
+                return Err(End::Stopped(stop));
+            }
+            return Err(End::NoStart {
+                code,
+                entity: entity.into(),
+                why: format!(
+                    "Home Assistant returned an error when {entity} was switched on ({e})."
+                ),
+                maybe_open: is_on(self.io, entity).await != Some(false),
+                tally: Tally::Count,
+            });
+        }
+        let acked = self.watch.secs();
+        let first = if lead_s > 0.0 {
+            lead_s.min(FIRST_READ_S)
+        } else {
+            FIRST_READ_S
+        };
+        let mut maybe_open = false;
+        let mut last = None;
+        let mut read_on = false;
+        'windows: for (window, first) in [(CONFIRM_S, first), (CONFIRM_RETRY_S, POLL_S)] {
+            let mut end = self.watch.secs() + window;
+            if let Some(u) = until {
+                end = end.min(u);
+            }
+            if let Some(stop) = self.stopped().await {
+                return Err(End::Stopped(stop));
+            }
+            self.watch.nap(first).await;
+            loop {
+                last = is_on(self.io, entity).await;
+                maybe_open |= last != Some(false);
+                if last == Some(true) {
+                    read_on = true;
+                    break 'windows;
+                }
+                if self.watch.secs() >= end {
+                    break;
+                }
+                if self.watch.secs() - self.asked >= STOP_CHECK_S
+                    && let Some(stop) = self.stopped().await
+                {
+                    return Err(End::Stopped(stop));
+                }
+                self.watch.nap(POLL_S).await;
+            }
+            if until.is_some_and(|u| self.watch.secs() >= u) {
+                break;
+            }
+        }
+        if !read_on {
+            let cut = until.is_some_and(|u| self.watch.secs() >= u);
+            return Err(End::NoStart {
+                code,
+                entity: entity.into(),
+                why: format!(
+                    "Home Assistant took the command, but {entity} did not read on within {:.0} s.",
+                    self.watch.secs() - acked
+                ),
+                maybe_open: maybe_open || cut,
+                tally: match last {
+                    Some(true) => Tally::Reset,
+                    _ if cut => Tally::Keep,
+                    _ => Tally::Count,
+                },
+            });
+        }
+        self.pending = None;
+        loop {
+            let left = lead_s - (self.watch.secs() - acked);
+            if left <= 0.0 {
+                return Ok(());
+            }
+            if let Some(stop) = self.stopped().await {
+                return Err(End::Stopped(stop));
+            }
+            self.watch.nap(left.min(STOP_CHECK_S)).await;
+        }
+    }
+
+    /// The shot, in the watchdog's helper.
+    fn what(&self) -> serde_json::Value {
+        serde_json::json!({
+            "zone": self.zone.id,
+            "valve": self.rec.valve_entity,
+            "kind": "shot",
+        })
+    }
+
+    async fn open(&mut self) -> Result<(), End> {
+        let bounded = |v: f64, max: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                max
+            }
+        };
+        let prime = bounded(self.room.pump_prime_s, PRIME_MAX_S);
+        let lead = bounded(self.room.main_line_lead_s, LEAD_MAX_S);
+        // Each of the two may take its whole read-back.
+        let until_valve = prime + lead + 2.0 * (CONFIRM_S + CONFIRM_RETRY_S);
+        let secs = until_valve + self.plan.duration_s as f64;
+        watchdog::arm_first(self.io, self.room, secs, self.what()).await;
+        if let Some(pump) = self.rec.pump_entity.clone() {
+            self.switch_on("CS-302", &pump, prime, None).await?;
+        }
+        if let Some(line) = self.rec.main_line_entity.clone() {
+            self.switch_on("CS-303", &line, lead, None).await?;
+        }
+        // The shot's time runs from here, read-back included: a late report over-counts a short shot,
+        // and never lets it run on.
+        let valve = self.rec.valve_entity.clone();
+        let at = self.watch.secs();
+        (self.valve_at, self.valve_opened) = (Some(at), Some(self.io.clock.now()));
+        let until = at + (self.plan.duration_s as f64).max(CONFIRM_S);
+        self.switch_on("CS-304", &valve, 0.0, Some(until)).await
+    }
+
+    /// The valve is open: hold it for the shot's time, looking who wants it closed.
+    async fn hold(&mut self) -> Result<(), End> {
+        let valve = self.rec.valve_entity.clone();
+        let deadline = self.valve_at.unwrap_or(0.0) + self.plan.duration_s as f64;
+        // Counted again from the valve, without the prime and its read-backs.
+        let left = (deadline - self.watch.secs()).max(1.0);
+        watchdog::arm(self.io, self.room, left, self.what()).await;
+        while self.watch.secs() < deadline {
+            if let Some(stop) = self.stopped().await {
+                return Err(End::Stopped(stop));
+            }
+            // It read on before this: an OFF now is somebody closing it.
+            if self.watch.secs() < deadline && is_on(self.io, &valve).await == Some(false) {
+                return Err(End::Stopped(Stop::External(valve)));
+            }
+            if self.watch.secs() - self.beat >= HEARTBEAT_S {
+                self.beat = self.watch.secs();
+                let now = self.io.clock.now();
+                let _ = self
+                    .io
+                    .store
+                    .update_room(&self.room.id, |r| r.last_heartbeat = now);
+                // Set back while it runs: a restart would have no other way to tell since when.
+                let ran = Span::milliseconds((self.watch.secs() * 1000.0) as i64);
+                let by = now - (self.rec.started_at + ran);
+                if by < Span::seconds(-5) {
+                    self.rec.started_at += by;
+                    self.rec.expected_end_at += by;
+                    let _ = self.io.store.record_active_shot(&self.rec);
+                }
+            }
+            // A CO2 valve must not stay open past its limit because a shot is running.
+            let left = deadline - self.watch.secs();
+            if left > 0.5 {
+                let limits = climate::enforce_climate_limits(
+                    self.io.store,
+                    self.io.backend,
+                    self.io.clock,
+                    &self.room.id,
+                );
+                let _ = within(Duration::from_secs_f64(left.min(STOP_CHECK_S)), limits).await;
+            }
+            let left = deadline - self.watch.secs();
+            if left > 0.0 {
+                self.watch.nap(left.min(STOP_CHECK_S)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything the shot can have on, valve first.
+    fn devices(&self) -> Vec<String> {
+        devices(&self.rec)
+    }
+
+    /// Close after something else took the feed path: only what is still this shot's, and never a
+    /// pump a hold now owns -> (what does not read off, seconds the valve was open, what was done).
+    async fn close_cut_short(&mut self) -> (Vec<String>, f64, String) {
+        let elapsed = self.valve_at.map_or(0.0, |t| self.watch.secs() - t);
+        let valve = self.rec.valve_entity.clone();
+        let mut close = Vec::new();
+        let mut kept = Vec::new();
+        let mut closed_at = None;
+        for e in self.devices() {
+            let state = read(self.io, &e).await;
+            let off = state.as_ref().and_then(EntityState::is_on) == Some(false);
+            if off && e == valve {
+                closed_at = state.as_ref().and_then(changed_at);
+            }
+            // An OFF not read back on yet may only be its old state, the ON still to land.
+            if off && self.pending.as_ref() != Some(&e) {
+                continue;
+            }
+            if Some(&e) == self.rec.pump_entity.as_ref() && hold_on(self.io, self.room).await {
+                kept.push(e);
+                continue;
+            }
+            close.push(e);
+        }
+        let (left, late) = switch_off(self.io, &close).await;
+        let late = late.filter(|_| close.first() == Some(&valve));
+        let open_s = closed_at
+            .zip(self.valve_opened)
+            .map(|(c, o)| (c - o).num_milliseconds() as f64 / 1000.0)
+            .filter(|s| (0.0..=elapsed).contains(s))
+            .unwrap_or(elapsed + late.unwrap_or(0.0));
+        let mut did = Vec::new();
+        if !close.is_empty() {
+            did.push(format!("{} switched off.", close.join(", ")));
+        }
+        if !kept.is_empty() {
+            did.push(format!(
+                "{} left on, because a hold uses it now.",
+                kept.join(", ")
+            ));
+        }
+        if did.is_empty() {
+            did.push("Nothing the shot opened was still on.".into());
+        }
+        (left, open_s, did.join(" "))
+    }
+
+    /// Valve, a second, main line, pump, and read them all back -> what does not read off.
+    async fn close(&mut self) -> (Vec<String>, Option<f64>) {
+        let valve = self.rec.valve_entity.clone();
+        let _ = send(self.io, &valve, false).await;
+        // Up to the command's acknowledgement: when it really closed is not known.
+        let open_s = self.valve_at.map(|t| self.watch.secs() - t);
+        let upstream: Vec<String> = self.devices().into_iter().filter(|e| *e != valve).collect();
+        if !upstream.is_empty() {
+            self.watch.nap(1.0).await;
+        }
+        for e in &upstream {
+            let _ = send(self.io, e, false).await;
+        }
+        let sent = self.watch.secs();
+        let (left, late) = confirm_off_first(self.io, &self.devices()).await;
+        // Its first OFF never landed, so water ran until the second did.
+        let late = late.map(|s| sent + s - self.valve_at.unwrap_or(sent));
+        (left, open_s.map(|s| late.map_or(s, |l| l.max(s))))
+    }
+}
+
+fn devices(rec: &ActiveShotRecord) -> Vec<String> {
+    [
+        Some(&rec.valve_entity),
+        rec.main_line_entity.as_ref(),
+        rec.pump_entity.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect()
+}
+
+async fn hold_on(io: Io<'_>, room: &Room) -> bool {
+    for e in &room.hardware.external_hold_entities {
+        if is_on(io, e).await == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A flow meter's total, and when it last reported.
+async fn meter(io: Io<'_>, room: &Room) -> Option<(f64, Option<DateTime<Utc>>)> {
+    let st = read(io, room.hardware.flow_meter_entity.as_deref()?).await?;
+    let litres = to_litres(st.as_f64()?, st.unit_of_measurement.as_deref())?;
+    let stamp = st.last_reported.as_deref().or(st.last_updated.as_deref());
+    let at = stamp
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc));
+    Some((litres, at))
+}
+
+/// Run a shot that was just allowed, and count what it gave. The caller holds the turn for its
+/// hardware. An error means nothing opened.
+pub async fn execute_shot(
+    io: Io<'_>,
+    room: &Room,
+    zone: &Zone,
+    plan: &ShotPlan,
+) -> Result<ShotEvent> {
+    if io.backend.is_demo() {
+        return demo_shot(io, room, zone, plan).await;
+    }
+    if io.backend.is_shadow() {
+        bail!("{} is in shadow: nothing is switched", room.name);
+    }
+    let Some(valve) = zone.valve_entity.clone().filter(|v| !v.trim().is_empty()) else {
+        bail!("no valve is mapped for {}", zone.name);
+    };
+    let started = io.clock.now();
+    let rec = ActiveShotRecord {
+        id: Uuid::new_v4().to_string(),
         room_id: room.id.clone(),
         zone_id: zone.id,
-        pump_entity: room.hardware.pump_entity.clone(),
-        main_line_entity: room.hardware.main_line_entity.clone(),
-        valve_entity: valve_entity.clone(),
-        started_at: now,
-        expected_end_at: now + ChronoDuration::seconds(duration_s as i64),
-        duration_s,
+        pump_entity: room
+            .hardware
+            .pump_entity
+            .clone()
+            .filter(|e| !e.trim().is_empty()),
+        main_line_entity: room
+            .hardware
+            .main_line_entity
+            .clone()
+            .filter(|e| !e.trim().is_empty()),
+        valve_entity: valve,
+        started_at: started,
+        expected_end_at: started + Span::seconds(plan.duration_s as i64),
+        duration_s: plan.duration_s,
+        opened: Vec::new(),
+        flow_lps: zone.flow_lps(),
+        kind: plan.kind.clone(),
+        counted_to: None,
     };
-    store.record_active_shot(&active_rec)?;
+    let _live = LiveGuard::new(&rec.id);
+    io.store
+        .record_active_shot(&rec)
+        .context("the shot's record was not saved, so nothing opens")?;
+    let meter_before = meter(io, room).await;
 
-    // Read pre-shot flow totalizer (if mapped)
-    let flow_before = read_flow_litres(backend, room.hardware.flow_meter_entity.as_deref()).await;
-
-    let mut opened_pump = false;
-    let mut opened_main = false;
-    let mut opened_valve = false;
-    let mut aborted_early = false;
-
-    // 1. Pump ON
-    if let Some(pump) = room.hardware.pump_entity.as_deref() {
-        match backend.set_switch_with_readback(pump, true).await {
-            Ok(true) => {
-                opened_pump = true;
-                if !backend.is_demo() && room.pump_prime_s > 0.0 {
-                    tokio::time::sleep(Duration::from_secs_f64(room.pump_prime_s)).await;
-                }
-            }
-            _ => {
-                let _ = store.clear_active_shot(&shot_id);
-                latch_fault(store, room, "CS-302", format!("Pump {pump} failed ON readback"))?;
-                bail!("Pump readback failed");
-            }
+    let mut shot = Shot {
+        io,
+        room,
+        zone,
+        plan,
+        rec,
+        watch: Watch::new(io.clock),
+        pending: None,
+        valve_at: None,
+        valve_opened: None,
+        asked: f64::NEG_INFINITY,
+        beat: 0.0,
+        leak_blind: None,
+        leaked: false,
+    };
+    let end = match shot.open().await {
+        Ok(()) => {
+            let _ = io.store.update_zone(&room.id, zone.id, |z| {
+                (z.live.start_failures, z.live.start_failed_at) = (0, None);
+                z.live.valve_open = true;
+            });
+            shot.hold().await.err().unwrap_or(End::Ran)
+        }
+        Err(end) => end,
+    };
+    if shot.rec.opened.is_empty() {
+        // Nothing was sent, so nothing is switched off: a person may be running the pump.
+        io.store.clear_active_shot(&shot.rec.id)?;
+        watchdog::settle(io, &room.id).await?;
+        match end {
+            End::Error(e) => return Err(e),
+            _ => bail!("the shot did not start"),
         }
     }
 
-    // 2. Main line ON
-    if let Some(main_line) = room.hardware.main_line_entity.as_deref() {
-        match backend.set_switch_with_readback(main_line, true).await {
-            Ok(true) => {
-                opened_main = true;
-                if !backend.is_demo() && room.main_line_lead_s > 0.0 {
-                    tokio::time::sleep(Duration::from_secs_f64(room.main_line_lead_s)).await;
-                }
-            }
-            _ => {
-                safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
-                let _ = store.clear_active_shot(&shot_id);
-                latch_fault(
-                    store,
-                    room,
-                    "CS-303",
-                    format!("Main line {main_line} failed ON readback"),
-                )?;
-                bail!("Main line readback failed");
-            }
-        }
+    let mut cut_note = String::new();
+    if let End::NoStart { entity, .. } = &end {
+        // It may be on all the same: off before anything else.
+        let _ = send(io, entity, false).await;
     }
-
-    // 3. Zone valve ON
-    match backend.set_switch_with_readback(&valve_entity, true).await {
-        Ok(true) => {
-            opened_valve = true;
-            zone.live.valve_open = true;
-            let _ = store.upsert_zone(zone);
-            // Notify external HA dead-man watchdog blueprint (CS-617)
-            if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
-                let payload = serde_json::json!({
-                    "room": room.id,
-                    "zone": zone.id,
-                    "valve": valve_entity,
-                    "duration_s": duration_s
-                })
-                .to_string();
-                let _ = backend.set_input_text(helper, &payload).await;
-            }
-        }
-        _ => {
-            safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
-            let _ = store.clear_active_shot(&shot_id);
-            latch_fault(
-                store,
-                room,
-                "CS-304",
-                format!("Valve {valve_entity} failed ON readback"),
-            )?;
-            bail!("Valve readback failed");
-        }
-    }
-
-    // 4. Wait for shot duration (snappy in demo mode; live mid-shot kill/override check every 2s)
-    if backend.is_demo() {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    let closing_at = io.clock.now();
+    let (left, open_s) = if let End::Stopped(Stop::External(_)) = &end {
+        let (left, open_s, did) = shot.close_cut_short().await;
+        cut_note = did;
+        (left, shot.valve_at.map(|_| open_s))
     } else {
-        let mut remaining = duration_s;
-        while remaining > 0 {
-            let step = remaining.min(2);
-            tokio::time::sleep(Duration::from_secs(step)).await;
-            remaining -= step;
-            if !is_test {
-                if let Ok(Some(fresh_room)) = store.get_room(&room.id)
-                    && !fresh_room.watering_enabled
-                {
-                    warn!(room = %room.id, zone = zone.id, "Shot aborted mid-run: kill switch OFF");
-                    aborted_early = true;
-                    break;
-                }
-                if let Ok(Some(fresh_zone)) = store.get_zone(&room.id, zone.id)
-                    && (!fresh_zone.enabled || fresh_zone.manual_override)
-                {
-                    warn!(room = %room.id, zone = zone.id, "Shot aborted mid-run: zone disabled or held");
-                    aborted_early = true;
-                    break;
-                }
+        shot.close().await
+    };
+    let closed = left.is_empty();
+
+    // The water first, so nothing below can lose it.
+    let open_s = match &end {
+        End::NoStart {
+            maybe_open: false, ..
+        } => None,
+        _ => open_s,
+    };
+    let share = open_s.map_or(0.0, |s| s / plan.duration_s.max(1) as f64);
+    let litres = plan.litres * share;
+    let ended = io.clock.now();
+    let test = !plan.steering;
+    let counted = io.store.update_zone(&room.id, zone.id, |z| {
+        z.live.valve_open = !closed;
+        match &end {
+            End::NoStart {
+                tally: Tally::Count,
+                ..
+            } if !test => {
+                z.live.start_failures += 1;
+                z.live.start_failed_at = Some(ended);
             }
-        }
-    }
-
-    // 5. Reverse close with readback
-    let close_ok =
-        safe_close(backend, room, &valve_entity, opened_valve, opened_main, opened_pump).await;
-    zone.live.valve_open = false;
-    if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
-        let _ = backend.set_input_text(helper, "").await;
-    }
-    store.clear_active_shot(&shot_id)?;
-
-    if !close_ok {
-        latch_fault(
-            store,
-            room,
-            "CS-301",
-            format!("Hardware failed OFF readback closing zone {}", zone.id),
-        )?;
-    }
-
-    if aborted_early {
-        let _ = store.raise_alert(
-            "CS-305",
-            AlertSeverity::Info,
-            Some(room.id.clone()),
-            Some(zone.id),
-            "Early shot stop",
-            format!("Zone {} shot stopped early due to switch/hold change", zone.id),
-        );
-    }
-
-    // 6. Flow reconciliation & physics/state update
-    let vwc_before = zone.live.vwc;
-    let (metered_l, flow_verdict) = if backend.is_demo() {
-        let met = commanded_l * 0.99;
-        let rec = reconcile_flow(commanded_l, Some(met));
-        if let Some(cur) = zone.live.vwc {
-            let gain = (size_pct * 0.85).min(6.5);
-            let next_vwc = (cur + gain).min(zone.params.field_capacity + 1.0);
-            let rounded = (next_vwc * 10.0).round() / 10.0;
-            zone.live.vwc = Some(rounded);
-            if rounded > zone.live.peak_vwc {
-                zone.live.peak_vwc = rounded;
+            End::NoStart {
+                tally: Tally::Reset,
+                ..
+            } => {
+                (z.live.start_failures, z.live.start_failed_at) = (0, None);
             }
-            if zone.live.phase == crop_steering_engine::Phase::P1 {
-                zone.live.p1_wetup_readings.push(rounded);
-                if zone.live.p1_wetup_readings.len() > 24 {
-                    zone.live.p1_wetup_readings.remove(0);
-                }
-            }
+            _ => {}
         }
-        if let (Some(ec), Some(feed_ec)) = (zone.live.ec, room.env.feed_ec) {
-            let diluted = ec - (ec - feed_ec) * (size_pct / 100.0) * 1.4;
-            let rounded = (diluted * 100.0).round() / 100.0;
-            zone.live.ec = Some(rounded);
-            zone.live.ec_settled = Some(rounded);
-        }
-        if let Some(tl) = room.env.tank_litres {
-            let next_tl = (tl - commanded_l).max(0.0);
-            room.env.tank_litres = Some((next_tl * 10.0).round() / 10.0);
-            room.env.tank_level_pct =
-                Some(((next_tl / room.env.tank_capacity_l) * 100.0 * 10.0).round() / 10.0);
-        }
-        (Some(met), rec.verdict)
-    } else {
-        let flow_after =
-            read_flow_litres(backend, room.hardware.flow_meter_entity.as_deref()).await;
-        let metered = match (flow_before, flow_after) {
-            (Some(a), Some(b)) if b >= a => Some(b - a),
-            _ => None,
-        };
-        let rec = reconcile_flow(commanded_l, metered);
-        if rec.verdict == FlowVerdict::Low {
-            let _ = store.raise_alert(
-                "CS-318",
-                AlertSeverity::Warning,
-                Some(room.id.clone()),
-                Some(zone.id),
-                "Less water than expected",
-                format!(
-                    "Zone {} metered {:.2}L vs {:.2}L commanded ({:.0}%)",
-                    zone.id,
-                    metered.unwrap_or(0.0),
-                    commanded_l,
-                    rec.ratio.unwrap_or(0.0) * 100.0
-                ),
+        if open_s.is_some() {
+            let before = z.live.vwc;
+            state::count_water(
+                z,
+                &Water {
+                    kind: plan.kind.clone(),
+                    size_pct: plan.size_pct * share,
+                    litres,
+                    steering: plan.steering,
+                    learn: plan.learn,
+                    p1_stall_now: plan.p1_stall_now,
+                    ended,
+                },
             );
+            if is_rescue(&plan.kind)
+                && let Some(before) = before
+            {
+                z.live.rescue_check = Some(RescueCheck { at: ended, before });
+            }
         }
-        (metered, rec.verdict)
+        z.live.capped_in_a_row = if plan.cut && !test {
+            z.live.capped_in_a_row + 1
+        } else {
+            0
+        };
+        if z.live.capped_in_a_row >= CAPPED_RUN && room.options.max_run_latch {
+            z.live.max_run_latched_at.get_or_insert(ended);
+        }
+    });
+    let after = match counted {
+        Ok(z) => z,
+        Err(e) => {
+            error!(room = %room.id, zone = zone.id, error = %e, "the shot's water could not be counted");
+            zone.clone()
+        }
     };
-
-    zone.live.daily_vol_l = ((zone.live.daily_vol_l + commanded_l) * 100.0).round() / 100.0;
-    zone.live.shot_count_today += 1;
-    if kind == "p1ramp" || kind == "p1extra" {
-        zone.live.p1_shot_count += 1;
-        zone.live.p1_settled_before_shot = vwc_before;
-        if kind == "p1extra" {
-            zone.live.p1_extra_shots += 1;
-        }
-    }
-    if kind == "flushhighec" || kind == "p2rescue" || kind == "p2dilute" {
-        if zone.params.ec_flush_target > 0.0 {
-            zone.live.ec_flushing = true;
-        }
-    }
-    zone.live.minutes_since_shot = 0.0;
-    zone.live.last_shot_at = Some(Utc::now());
-
-    let status = if aborted_early {
-        "aborted"
-    } else if is_test {
-        "test"
+    if closed {
+        io.store.clear_active_shot(&shot.rec.id)?;
+        watchdog::settle(io, &room.id).await?;
     } else {
-        "completed"
+        // The record stays until every one of them reads off.
+        let opened = shot.valve_opened.unwrap_or(closing_at);
+        shot.rec.counted_to =
+            Some(opened + Span::milliseconds((open_s.unwrap_or(0.0) * 1000.0) as i64));
+        let _ = io.store.record_active_shot(&shot.rec);
+        latch(io, room, &format!("{} shot", zone.name), &left).await;
+    }
+    if litres > 0.0 && mapped(&room.hardware.sump_power_entity) {
+        let at = ended.timestamp_millis() as f64 / 1000.0;
+        let _ = io
+            .store
+            .update_room(&room.id, |r| runoff::add_shot(&mut r.runoff, at, litres));
+    }
+
+    if shot.leaked {
+        let ctx = manifold::Ctx {
+            store: io.store,
+            backend: io.backend,
+            clock: io.clock,
+        };
+        manifold::trip_leak(ctx, &room.id).await?;
+    }
+
+    let metered = match (&end, closed, meter_before) {
+        (End::Ran, true, Some((before, _))) => meter_after(io, room, before, closing_at).await,
+        _ => None,
     };
+    let (status, note) = tell_end(io, room, &after, plan, &end, open_s, &cut_note).await;
+    tell_capped(io, room, &after, plan).await;
+    let verdict = tell_flow(io, room, zone, litres, metered).await;
 
     let mut ev = Store::new_shot_event(
         &room.id,
         zone,
-        kind,
+        &plan.kind,
         status,
-        reason,
-        size_pct,
-        duration_s,
-        commanded_l,
-        metered_l,
-        flow_verdict,
+        &note,
+        plan.size_pct * share,
+        open_s.unwrap_or(0.0).round() as u64,
+        litres,
+        metered,
+        verdict,
     );
-    ev.vwc_before = vwc_before;
-    ev.vwc_after = zone.live.vwc;
-
-    store.record_shot(&ev)?;
-    store.upsert_zone(zone)?;
-    store.upsert_room(room)?;
-
-    info!(
-        room = %room.id,
-        zone = zone.id,
-        kind,
-        duration_s,
-        commanded_l,
-        "Shot completed"
-    );
-
+    ev.at = started;
+    ev.vwc_after = None;
+    io.store.record_shot(&ev)?;
+    info!(room = %room.id, zone = zone.id, kind = %plan.kind, status, litres, "shot ended");
     Ok(ev)
 }
 
-async fn read_flow_litres(backend: &dyn HardwareBackend, entity: Option<&str>) -> Option<f64> {
-    let ent = entity?;
-    let st = backend.read_entity(ent).await.ok()??;
-    let raw = st.as_f64()?;
-    to_litres(raw, st.unit_of_measurement.as_deref())
+/// The meter's total once it has reported after the close; None when it does not within a few
+/// seconds: a part of a shot is never judged.
+async fn meter_after(io: Io<'_>, room: &Room, before: f64, closed: DateTime<Utc>) -> Option<f64> {
+    for _ in 0..4 {
+        let (after, at) = meter(io, room).await?;
+        if at.is_none_or(|t| t >= closed) {
+            return (after >= before).then_some(after - before);
+        }
+        io.clock.sleep(Duration::from_secs(1)).await;
+    }
+    None
 }
 
-async fn safe_close(
-    backend: &dyn HardwareBackend,
+async fn tell_flow(
+    io: Io<'_>,
     room: &Room,
-    valve_entity: &str,
-    opened_valve: bool,
-    opened_main: bool,
-    opened_pump: bool,
-) -> bool {
-    let mut all_ok = true;
-    if opened_valve
-        && !matches!(
-            backend.set_switch_with_readback(valve_entity, false).await,
-            Ok(true)
+    zone: &Zone,
+    litres: f64,
+    metered: Option<f64>,
+) -> FlowVerdict {
+    let flow = reconcile_flow(litres, metered);
+    if flow.verdict == FlowVerdict::Low {
+        monitors::alert(
+            io,
+            room,
+            "CS-318",
+            Some(zone.id),
+            "Less water than expected",
+            format!(
+                "The flow meter saw {:.2} L of the {litres:.2} L counted for the last shot of {}. Check its line, \
+                 drippers and filter, and the meter.",
+                metered.unwrap_or(0.0),
+                zone.name
+            ),
         )
-    {
-        error!(entity = valve_entity, "Failed OFF readback on zone valve");
-        all_ok = false;
+        .await;
+    } else if metered.is_some() {
+        monitors::clear(io, room, "CS-318", Some(zone.id));
     }
-    if opened_main
-        && let Some(main_line) = room.hardware.main_line_entity.as_deref()
-        && !matches!(
-            backend.set_switch_with_readback(main_line, false).await,
-            Ok(true)
-        )
-    {
-        error!(entity = main_line, "Failed OFF readback on main line");
-        all_ok = false;
-    }
-    if opened_pump
-        && let Some(pump) = room.hardware.pump_entity.as_deref()
-        && !matches!(
-            backend.set_switch_with_readback(pump, false).await,
-            Ok(true)
-        )
-    {
-        error!(entity = pump, "Failed OFF readback on pump");
-        all_ok = false;
-    }
-    all_ok
+    flow.verdict
 }
 
-fn latch_fault(store: &Store, room: &mut Room, code: &str, msg: String) -> Result<()> {
-    room.hardware_fault_latch = Some(msg.clone());
-    room.watering_enabled = false;
-    store.upsert_room(room)?;
-    let _ = store.raise_alert(
-        code,
-        AlertSeverity::Critical,
-        Some(room.id.clone()),
+async fn tell_capped(io: Io<'_>, room: &Room, zone: &Zone, plan: &ShotPlan) {
+    if zone.live.capped_in_a_row >= CAPPED_RUN {
+        let held = if zone.live.max_run_latched_at.is_some() {
+            "The zone gets no more water until this alert is dismissed."
+        } else {
+            "The zone still gets water."
+        };
+        monitors::alert(
+            io,
+            room,
+            "CS-312",
+            Some(zone.id),
+            "Shots keep hitting the longest allowed shot",
+            format!(
+                "The last {} shots of {} each needed more than the room's longest shot. {held} Check the probe, the \
+                 substrate volume and the dripper flow.",
+                zone.live.capped_in_a_row, zone.name
+            ),
+        )
+        .await;
+    } else if zone.live.max_run_latched_at.is_none() {
+        monitors::clear(io, room, "CS-312", Some(zone.id));
+    }
+    if plan.cut {
+        monitors::alert(
+            io,
+            room,
+            "CS-306",
+            Some(zone.id),
+            "Shot cut to its maximum length",
+            format!(
+                "A {} shot of {} was cut to {} s.",
+                plan.kind, zone.name, plan.duration_s
+            ),
+        )
+        .await;
+    } else {
+        monitors::clear(io, room, "CS-306", Some(zone.id));
+    }
+}
+
+/// Alert how a shot ended -> its status and its words.
+async fn tell_end(
+    io: Io<'_>,
+    room: &Room,
+    zone: &Zone,
+    plan: &ShotPlan,
+    end: &End,
+    open_s: Option<f64>,
+    cut_note: &str,
+) -> (&'static str, String) {
+    let when = match open_s {
+        Some(s) => format!("after {s:.0} s of {} s", plan.duration_s),
+        None => format!("before its valve opened (a {} s shot)", plan.duration_s),
+    };
+    match end {
+        End::Ran => (
+            if plan.steering { "completed" } else { "test" },
+            plan.reason.clone(),
+        ),
+        End::Stopped(Stop::Operator(why)) => {
+            let note = format!("Stopped {when}: {why}");
+            monitors::alert(
+                io,
+                room,
+                "CS-305",
+                Some(zone.id),
+                "Shot stopped early",
+                format!(
+                    "{}: {note}. The water up to the stop is counted.",
+                    zone.name
+                ),
+            )
+            .await;
+            ("aborted", format!("{note} ({})", plan.reason))
+        }
+        End::Stopped(Stop::External(entity)) => {
+            let note = if *entity == zone.valve_entity.clone().unwrap_or_default() {
+                format!("Stopped {when}: something else closed its valve {entity}")
+            } else {
+                format!("Stopped {when}: {entity} came on")
+            };
+            monitors::alert(
+                io,
+                room,
+                "CS-307",
+                Some(zone.id),
+                "Shot stopped early by an external change",
+                format!(
+                    "{}: {note}. {cut_note} Only the water of that time is counted.",
+                    zone.name
+                ),
+            )
+            .await;
+            ("aborted", format!("{note} ({})", plan.reason))
+        }
+        End::NoStart { code, why, .. } => {
+            let water = match open_s {
+                None => "No water went to the zone.".to_string(),
+                Some(s) => format!("Water may have flowed, so {s:.0} s are counted."),
+            };
+            let n = zone.live.start_failures;
+            let backoff = if n >= safety::BACKOFF_AFTER {
+                format!(
+                    " {n} shots of this zone in a row could not start, so it is tried at most once every {} min.",
+                    safety::BACKOFF_MIN
+                )
+            } else {
+                String::new()
+            };
+            let title = match *code {
+                "CS-302" => "Shot cancelled, the pump did not start",
+                "CS-303" => "Shot cancelled, the main-line valve did not open",
+                _ => "Shot cancelled, the zone valve did not open",
+            };
+            monitors::alert(
+                io,
+                room,
+                code,
+                Some(zone.id),
+                title,
+                format!("{why} {water}{backoff}"),
+            )
+            .await;
+            ("failed", format!("{title}: {why} {water}"))
+        }
+        End::Error(e) => ("failed", format!("Stopped {when}: {e:#}")),
+    }
+}
+
+/// Something does not read off: no water on this plumbing, in any room, until it does.
+async fn latch(io: Io<'_>, room: &Room, what: &str, left: &[String]) {
+    let why = format!("{} does not read off after the {what}", left.join(", "));
+    let rooms = safety::rooms_sharing(io.store, room).unwrap_or_else(|_| vec![room.clone()]);
+    for r in &rooms {
+        let saved = io.store.update_room(&r.id, |r| {
+            r.hardware_fault_latch.get_or_insert_with(|| why.clone());
+            r.watering_enabled = false;
+        });
+        if let Err(e) = saved {
+            error!(room = %r.id, error = %e, "the hardware fault could not be saved");
+        }
+    }
+    tell_fault(io, room, &why).await;
+}
+
+async fn tell_fault(io: Io<'_>, room: &Room, why: &str) {
+    monitors::alert(
+        io,
+        room,
+        "CS-301",
         None,
-        "Hardware fault latch triggered",
-        msg,
-    )?;
+        "Hardware fault, no shots",
+        format!(
+            "{why}. Watering is switched off here and in every room that shares this hardware. It may still run: go \
+             and look, and stop it by hand. The off is sent again until it reads off. Then switch watering on again."
+        ),
+    )
+    .await;
+}
+
+/// Did the shot switch this on and has nobody switched it since? None: it cannot be told.
+async fn is_own(
+    io: Io<'_>,
+    entity: &str,
+    state: &EntityState,
+    opened: DateTime<Utc>,
+) -> Option<bool> {
+    let (lo, hi) = (
+        opened + Span::seconds(OWN_WINDOW_S.0),
+        opened + Span::seconds(OWN_WINDOW_S.1),
+    );
+    if opened > io.clock.now() {
+        // The clock was set back since, so no time says whose it is. The record does: it was opened
+        // here, and never proven off.
+        return Some(true);
+    }
+    let changed = changed_at(state)?;
+    if (lo..=hi).contains(&changed) {
+        return Some(true);
+    }
+    // A Home Assistant restart or a reconnect moves the change time too: its history says who.
+    let rows = within(
+        SEND_LIMIT,
+        io.backend
+            .history(entity, opened - Span::seconds(60), io.clock.now()),
+    )
+    .await
+    .ok()?;
+    let mut on_since = None;
+    for (at, value) in &rows {
+        let row = EntityState {
+            entity_id: entity.into(),
+            state: value.clone(),
+            ..Default::default()
+        };
+        match row.is_on() {
+            Some(true) => on_since = on_since.or(Some(*at)),
+            Some(false) => on_since = None,
+            None => {}
+        }
+    }
+    (!rows.is_empty()).then(|| on_since.is_some_and(|t| (lo..=hi).contains(&t)))
+}
+
+/// When its history says an entity that was on since `opened` went off.
+async fn went_off(io: Io<'_>, entity: &str, opened: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let rows = io.backend.history(entity, opened, io.clock.now());
+    let rows = within(SEND_LIMIT, rows).await.ok()?;
+    let mut on = false;
+    for (at, value) in rows {
+        let row = EntityState {
+            state: value,
+            ..Default::default()
+        };
+        match row.is_on() {
+            Some(true) => on = true,
+            Some(false) if on && at > opened => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Another valve fed by the same main line or pump is open.
+async fn line_in_use(io: Io<'_>, room: &Room, valve: &str) -> Result<bool> {
+    for r in safety::rooms_sharing(io.store, room)? {
+        for z in io.store.list_zones(&r.id)? {
+            if let Some(v) = z.valve_entity.filter(|v| v != valve)
+                && is_on(io, &v).await == Some(true)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Move the records of a room's interrupted shots to a clock that was set back, so that what ran since
+/// is still water. The last heartbeat is the last moment known of the old time. When its devices were
+/// opened stays as it was noted: in the future, it tells `is_own` that no time can say whose they are.
+pub(crate) fn follow_clock_back(io: Io<'_>, room_id: &str) -> Result<()> {
+    let now = io.clock.now();
+    let mut heard = None;
+    for mut rec in io.store.list_active_shots()? {
+        if rec.room_id != room_id || is_running(&rec.id) {
+            continue;
+        }
+        let last = rec
+            .counted_to
+            .map_or(rec.started_at, |t| t.max(rec.started_at));
+        if last <= now {
+            continue;
+        }
+        if heard.is_none() {
+            heard = io.store.get_room(room_id)?.map(|r| r.last_heartbeat);
+        }
+        let by = now - heard.map_or(last, |h| h.max(last));
+        let stamps = [&mut rec.started_at, &mut rec.expected_end_at];
+        for at in stamps.into_iter().chain(&mut rec.counted_to) {
+            *at += by;
+        }
+        io.store.record_active_shot(&rec)?;
+    }
     Ok(())
 }
 
-/// Immediately switch off every pump power relay, zone/table valve, flush valve,
-/// main line, recirculation, manifold intake, fill, and waste solenoid in a room and disable watering.
+/// Settle every shot of a room whose close was never proven: at startup and before every pass. It
+/// closes what the shot opened, and nothing a person has switched since.
+pub(crate) async fn reconcile(io: Io<'_>, gate: &Gate, room_id: &str) -> Result<()> {
+    for rec in io.store.list_active_shots()? {
+        if rec.room_id != room_id || is_running(&rec.id) {
+            continue;
+        }
+        if let Err(e) = reconcile_one(io, gate, rec).await {
+            error!(room = %room_id, error = %e, "an interrupted shot could not be settled");
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result<()> {
+    let Some(room) = io.store.get_room(&rec.room_id)? else {
+        return Ok(());
+    };
+    let old_row = rec.opened.is_empty() && rec.flow_lps <= 0.0;
+    let order: Vec<(String, DateTime<Utc>)> = devices(&rec)
+        .into_iter()
+        .filter_map(|e| {
+            let at = rec.opened.iter().find(|(o, _)| *o == e).map(|(_, at)| *at);
+            at.or(old_row.then_some(rec.started_at)).map(|at| (e, at))
+        })
+        .collect();
+    let mut states = Vec::new();
+    let mut answered = order.is_empty();
+    for (e, _) in &order {
+        let state = within(READ_LIMIT, io.backend.read_entity(e)).await;
+        answered |= state.is_ok();
+        states.push(state.ok().flatten());
+    }
+    if !answered {
+        return Ok(()); // Home Assistant is not there: next pass
+    }
+
+    let mut close = Vec::new();
+    let mut theirs = Vec::new();
+    let mut unsure = Vec::new();
+    for (i, ((e, opened), state)) in order.iter().zip(&states).enumerate() {
+        let upstream = || {
+            order[i..]
+                .iter()
+                .map(|(e, _)| e.clone())
+                .collect::<Vec<_>>()
+        };
+        let on = state.as_ref().and_then(EntityState::is_on);
+        if on == Some(false) {
+            continue;
+        }
+        let own = match (on, state) {
+            (Some(true), Some(s)) => is_own(io, e, s, *opened).await,
+            _ => None,
+        };
+        let is_valve = *e == rec.valve_entity;
+        match own {
+            None if is_valve && on.is_some() => {
+                unsure = upstream();
+                break;
+            }
+            // The pump behind a valve or main line that reads nothing still tells whose it is.
+            None => unsure.push(e.clone()),
+            Some(true) if is_valve || !line_in_use(io, &room, &rec.valve_entity).await? => {
+                if Some(e) == rec.pump_entity.as_ref() && hold_on(io, &room).await {
+                    // The hold's while it lasts. It stays among what this controller opened, so the
+                    // sweep closes it if the hold leaves it on.
+                    break;
+                }
+                close.push(e.clone());
+            }
+            Some(_) => {
+                theirs = upstream();
+                break;
+            }
+        }
+    }
+
+    let (left, _) = switch_off(io, &close).await;
+    let mut rec = rec.clone();
+    let on = |s: &Option<EntityState>| s.as_ref().and_then(EntityState::is_on);
+    let ran = if let Some(from) = rec.counted_to {
+        // Its end was counted while it could not be closed: what ran since then is water too, until the
+        // first of them that reads off went off. One that reads nothing may still be on.
+        let now = io.clock.now();
+        let ended = |s: &Option<EntityState>| match on(s) {
+            Some(false) => s.as_ref().and_then(changed_at).unwrap_or(from),
+            _ => now,
+        };
+        let valve = order.iter().position(|(e, _)| *e == rec.valve_entity);
+        let known = valve.is_some_and(|i| on(&states[i]).is_some());
+        let to = states.iter().map(ended).min().unwrap_or(from).min(now);
+        (known && !theirs.contains(&rec.valve_entity) && to > from).then_some((from, to))
+    } else {
+        let valve = order
+            .iter()
+            .zip(&states)
+            .find(|((e, _), _)| *e == rec.valve_entity);
+        let mut ran = None;
+        if let Some(((e, opened), state)) = valve.filter(|((e, _), _)| !unsure.contains(e)) {
+            ran = Some({
+                let opened = if *opened > io.clock.now() {
+                    &rec.started_at
+                } else {
+                    opened
+                };
+                let shut_at = match on(state) {
+                    // Closed by something else: when, unless it never opened. A restart of Home Assistant
+                    // moves that time too, so past the shot's end its history has to say it.
+                    Some(false) => {
+                        let at = state.as_ref().and_then(changed_at).unwrap_or(*opened);
+                        let end = *opened + Span::seconds(rec.duration_s as i64);
+                        if at > end {
+                            went_off(io, e, *opened).await.unwrap_or(end)
+                        } else {
+                            at
+                        }
+                    }
+                    _ => io.clock.now(),
+                };
+                (*opened, shut_at)
+            });
+        }
+        ran
+    };
+    if let Some((from, to)) = ran {
+        let secs = ((to - from).num_milliseconds() as f64 / 1000.0).max(0.0);
+        count_interrupted(io, &rec, secs, to)?;
+        rec.counted_to = Some(io.clock.now().max(to));
+        io.store.record_active_shot(&rec)?;
+    }
+    if !left.is_empty() {
+        latch(io, &room, "interrupted shot", &left).await;
+        monitors::alert(
+            io,
+            &room,
+            "CS-308",
+            Some(rec.zone_id),
+            "The hardware of an interrupted shot is still on",
+            format!(
+                "A shot that started {} did not end. {} was told to switch off and does not read off. Water can \
+                 still flow: go and stop it by hand. The off is sent again on every pass.",
+                rec.started_at.format("%Y-%m-%d %H:%M UTC"),
+                left.join(", ")
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    if !unsure.is_empty() {
+        monitors::alert(
+            io,
+            &room,
+            "CS-309",
+            Some(rec.zone_id),
+            "The hardware of an interrupted shot can still be on",
+            format!(
+                "A shot that started {} did not end, and it cannot be told whether {} is still on from it. Check it \
+                 now, and switch it off by hand if water flows. It is looked at again on every pass.",
+                rec.started_at.format("%Y-%m-%d %H:%M UTC"),
+                unsure.join(", ")
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    for e in &theirs {
+        gate.disown(e)?;
+    }
+    io.store.clear_active_shot(&rec.id)?;
+    io.store
+        .update_zone(&rec.room_id, rec.zone_id, |z| z.live.valve_open = false)?;
+    watchdog::adopt(io, &room)?;
+    watchdog::settle(io, &room.id).await?;
+    for code in ["CS-308", "CS-309"] {
+        monitors::clear(io, &room, code, Some(rec.zone_id));
+    }
+    info!(room = %room.id, zone = rec.zone_id, closed = ?close, left_alone = ?theirs, "interrupted shot settled");
+    Ok(())
+}
+
+/// Count the water of a shot whose end nobody saw, and show it among the shots.
+fn count_interrupted(
+    io: Io<'_>,
+    rec: &ActiveShotRecord,
+    secs: f64,
+    ended: DateTime<Utc>,
+) -> Result<()> {
+    let Some(zone) = io.store.get_zone(&rec.room_id, rec.zone_id)? else {
+        return Ok(());
+    };
+    let flow = if rec.flow_lps > 0.0 {
+        rec.flow_lps
+    } else {
+        zone.flow_lps()
+    };
+    let litres = secs * flow;
+    let size_pct = if zone.total_substrate_l() > 0.0 {
+        litres / zone.total_substrate_l() * 100.0
+    } else {
+        0.0
+    };
+    if litres > 0.0 {
+        io.store.update_zone(&rec.room_id, rec.zone_id, |z| {
+            state::count_water(
+                z,
+                &Water {
+                    kind: rec.kind.clone(),
+                    size_pct,
+                    litres,
+                    steering: rec.counted_to.is_none() && rec.kind != "test_shot",
+                    learn: false,
+                    p1_stall_now: 0,
+                    ended,
+                },
+            );
+        })?;
+    }
+    let words = match rec.counted_to {
+        None => "Interrupted: the controller stopped or lost Home Assistant during the shot",
+        Some(_) => "It ran on after its shot: Home Assistant did not switch it off",
+    };
+    let mut ev = Store::new_shot_event(
+        &rec.room_id,
+        &zone,
+        &rec.kind,
+        "aborted",
+        words,
+        size_pct,
+        secs.round() as u64,
+        litres,
+        None,
+        FlowVerdict::Unmetered,
+    );
+    ev.at = rec.counted_to.unwrap_or(rec.started_at);
+    io.store.record_shot(&ev)
+}
+
+/// Release a hardware fault once watering is off in every room on that hardware and all of it reads
+/// off. Until then, say it again.
+pub(crate) async fn recover_faults(io: Io<'_>, room_id: &str) -> Result<()> {
+    let Some(room) = io.store.get_room(room_id)? else {
+        return Ok(());
+    };
+    let Some(why) = room.hardware_fault_latch.clone() else {
+        return Ok(());
+    };
+    let rooms = safety::rooms_sharing(io.store, &room)?;
+    let released = async {
+        if rooms
+            .iter()
+            .any(|r| r.watering_enabled || r.manifold_state.leak_detected)
+        {
+            return Ok(false);
+        }
+        let mut entities = Vec::new();
+        for r in &rooms {
+            entities.extend(safety::feed_path(io.store, r)?);
+        }
+        for e in &entities {
+            if is_on(io, e).await != Some(false) {
+                return Ok(false);
+            }
+        }
+        anyhow::Ok(!entities.is_empty())
+    }
+    .await?;
+    if !released {
+        if !room.manifold_state.leak_detected {
+            tell_fault(io, &room, &why).await;
+        }
+        return Ok(());
+    }
+    for r in &rooms {
+        io.store
+            .update_room(&r.id, |r| r.hardware_fault_latch = None)?;
+        monitors::clear(io, r, "CS-301", None);
+    }
+    info!(room = %room_id, "hardware fault released: watering is off and everything reads off");
+    Ok(())
+}
+
+/// Send OFF again to every device this controller switched on, that no shot or run accounts for and
+/// that never read off since.
+pub(crate) async fn sweep(io: Io<'_>, gate: &Gate, room_id: &str) -> Result<()> {
+    let Some(room) = io.store.get_room(room_id)? else {
+        return Ok(());
+    };
+    let opened = io.store.list_opened()?;
+    if !opened.iter().any(|d| d.room_id == room_id) {
+        return Ok(());
+    }
+    let shots = io.store.list_active_shots()?;
+    let runs = io.store.list_active_sequences()?;
+    let held = hold_on(io, &room).await;
+    for d in opened.iter().filter(|d| d.room_id == room_id) {
+        let accounted = shots.iter().any(|s| devices(s).contains(&d.entity_id))
+            || runs.iter().any(|r| r.off.contains(&d.entity_id));
+        // The CO2 valve has its own record and its own limit.
+        if accounted || room.hardware.co2_valve_entity.as_ref() == Some(&d.entity_id) {
+            continue;
+        }
+        let off = is_on(io, &d.entity_id).await == Some(false);
+        let age = io.clock.now() - d.at;
+        // Opened in the future: the clock was set back since.
+        if off && (age > Span::seconds(OWN_WINDOW_S.1) || age < Span::zero()) {
+            gate.disown(&d.entity_id)?;
+        } else if !held {
+            let _ = send(io, &d.entity_id, false).await;
+            let _ = is_on(io, &d.entity_id).await; // the gate forgets it once it reads off
+        }
+    }
+    Ok(())
+}
+
+/// STOP ALL: every pump and valve of the room off, the pump first, and watering off until a person
+/// switches it on again. It waits for no lock and for no shot.
 pub async fn stop_all_room(
     store: &Store,
     backend: &dyn HardwareBackend,
+    clock: &dyn Clock,
     room_id: &str,
 ) -> Result<Room> {
-    let mut room = store
-        .get_room(room_id)?
-        .ok_or_else(|| anyhow::anyhow!("room {room_id} not found"))?;
-    room.watering_enabled = false;
-    room.dosing_hold = false;
-
-    // 1. Cut pump power first so no line stays pressurized
-    if let Some(pump) = room.hardware.pump_entity.as_deref() {
-        let _ = backend.set_switch_with_readback(pump, false).await;
-    }
-    if let Some(pwr) = room.hardware.pump_power_switch_entity.as_deref() {
-        let _ = backend.set_switch_with_readback(pwr, false).await;
-    }
-
-    // 2. Close every table solenoid and table flush solenoid
-    let mut zones = store.list_zones(room_id)?;
-    for z in &mut zones {
-        if let Some(v) = z.valve_entity.as_deref() {
-            let _ = backend.set_switch_with_readback(v, false).await;
-        }
-        if let Some(fv) = z.flush_valve_entity.as_deref() {
-            let _ = backend.set_switch_with_readback(fv, false).await;
-        }
-        z.live.valve_open = false;
-        store.upsert_zone(z)?;
-    }
-
-    // 3. Close mainline, flush, recirc, manifold intake, RO fill, and waste solenoids
-    for ent in [
-        room.hardware.main_line_entity.as_deref(),
-        room.hardware.flush_valve_entity.as_deref(),
-        room.hardware.recirc_valve_entity.as_deref(),
-        room.hardware.manifold_intake_entity.as_deref(),
-        room.hardware.fill_valve_entity.as_deref(),
-        room.hardware.waste_valve_entity.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = backend.set_switch_with_readback(ent, false).await;
-    }
-
-    // 4. Stop any active dosing pump primes & kill dosing pump power relays
-    if let Ok(mut pumps) = store.list_dosing_pumps(room_id) {
-        for p in &mut pumps {
-            if let Some(pe) = p.power_entity.as_deref() {
-                let _ = backend.set_switch_with_readback(pe, false).await;
-            }
-            if p.prime_active {
-                p.prime_active = false;
-                let _ = store.upsert_dosing_pump(p);
-            }
+    let io = Io {
+        store,
+        backend,
+        clock,
+    };
+    let room = store.update_room(room_id, |r| {
+        r.watering_enabled = false;
+        r.dosing_hold = false;
+    })?;
+    manifold::request_stop(room_id);
+    let hw = &room.hardware;
+    let zones = store.list_zones(room_id)?;
+    let pumps = store.list_dosing_pumps(room_id)?;
+    let mut all: Vec<String> = Vec::new();
+    let list = [&hw.pump_entity, &hw.pump_power_switch_entity]
+        .into_iter()
+        .chain(pumps.iter().map(|p| &p.power_entity))
+        .chain(
+            zones
+                .iter()
+                .flat_map(|z| [&z.valve_entity, &z.flush_valve_entity]),
+        )
+        .chain([
+            &hw.main_line_entity,
+            &hw.flush_valve_entity,
+            &hw.recirc_valve_entity,
+            &hw.manifold_intake_entity,
+            &hw.fill_valve_entity,
+            &hw.waste_valve_entity,
+        ]);
+    for e in list.filter(|e| mapped(e)).flatten() {
+        if !all.contains(e) {
+            all.push(e.clone());
         }
     }
-
-    // 5. Reset live manifold state flags
-    room.manifold_state.pump_power_on = false;
-    room.manifold_state.pump_master_on = false;
-    room.manifold_state.pump_watts = 0.0;
-    room.manifold_state.recirc_valve_on = false;
-    room.manifold_state.manifold_intake_on = false;
-    room.manifold_state.main_line_on = false;
-    room.manifold_state.fill_valve_on = false;
-    room.manifold_state.waste_valve_on = false;
-    room.manifold_state.flush_valve_on = false;
-    room.manifold_state.zone_valves_on.clear();
-    room.manifold_state.zone_flush_valves_on.clear();
-    room.manifold_state.active_sequence = None;
-
-    if let Some(helper) = room.hardware.watchdog_helper_entity.as_deref() {
-        let _ = backend.set_input_text(helper, "").await;
+    // A shot of another room on this plumbing loses its water now: end it, so none is counted.
+    for s in store.list_active_shots()? {
+        if (s.room_id == room_id || devices(&s).iter().any(|e| all.contains(e)))
+            && let Some(why) = lock(&LIVE).get_mut(&s.id)
+        {
+            why.get_or_insert_with(|| "STOP ALL was pressed".into());
+        }
     }
-    store.upsert_room(&room)?;
-    info!(
-        room = %room_id,
-        "STOP ALL executed: pump power, master pump, all table/flush/mainline/recirc/fill/waste solenoids switched OFF"
-    );
+    if backend.is_shadow() {
+        // Another controller runs this room's hardware: only what this one opened is its to close.
+        let own = store.list_opened()?;
+        all.retain(|e| own.iter().any(|d| d.entity_id == *e));
+    }
+    for e in &all {
+        if let Err(err) = send(io, e, false).await {
+            warn!(entity = %e, error = %err, "STOP ALL: off was not taken");
+        }
+    }
+    let left = if all.is_empty() {
+        Vec::new()
+    } else {
+        confirm_off(io, &all).await
+    };
+    if !left.is_empty() {
+        latch(io, &room, "STOP ALL", &left).await;
+    }
+    for z in &zones {
+        let shut = z.valve_entity.as_ref().is_none_or(|v| !left.contains(v));
+        if z.live.valve_open && shut {
+            store.update_zone(room_id, z.id, |z| z.live.valve_open = false)?;
+        }
+    }
+    for mut p in pumps.into_iter().filter(|p| p.prime_active) {
+        p.prime_active = false;
+        store.upsert_dosing_pump(&p)?;
+    }
+    if left.is_empty() {
+        watchdog::adopt(io, &room)?;
+        watchdog::settle(io, room_id).await?;
+    }
+    let room = store.update_room(room_id, |r| {
+        let st = &mut r.manifold_state;
+        st.active_sequence = None;
+        if left.is_empty() {
+            st.pump_power_on = false;
+            st.pump_master_on = false;
+            st.pump_watts = 0.0;
+            st.recirc_valve_on = false;
+            st.manifold_intake_on = false;
+            st.main_line_on = false;
+            st.fill_valve_on = false;
+            st.waste_valve_on = false;
+            st.flush_valve_on = false;
+            st.zone_valves_on.clear();
+            st.zone_flush_valves_on.clear();
+        }
+    })?;
+    info!(room = %room_id, unproven = ?left, "STOP ALL");
     Ok(room)
+}
+
+/// The demo's shot: its slab takes the water up at once.
+async fn demo_shot(io: Io<'_>, room: &Room, zone: &Zone, plan: &ShotPlan) -> Result<ShotEvent> {
+    let started = io.clock.now();
+    let entities = safety::shot_entities(room, zone);
+    for e in &entities {
+        io.backend.set_switch_with_readback(e, true).await?;
+    }
+    io.store
+        .update_zone(&room.id, zone.id, |z| z.live.valve_open = true)?;
+    io.clock.sleep(Duration::from_millis(120)).await;
+    for e in entities.iter().rev() {
+        io.backend.set_switch_with_readback(e, false).await?;
+    }
+    let tenth = |v: f64| (v * 10.0).round() / 10.0;
+    let feed_ec = room.env.feed_ec;
+    let after = io.store.update_zone(&room.id, zone.id, |z| {
+        z.live.valve_open = false;
+        state::count_water(
+            z,
+            &Water {
+                kind: plan.kind.clone(),
+                size_pct: plan.size_pct,
+                litres: plan.litres,
+                steering: plan.steering,
+                learn: plan.learn,
+                p1_stall_now: plan.p1_stall_now,
+                ended: io.clock.now(),
+            },
+        );
+        if let Some(cur) = z.live.vwc {
+            let gain = (plan.size_pct * 0.85).min(6.5);
+            let next = tenth((cur + gain).min(z.params.field_capacity + 1.0));
+            z.live.vwc = Some(next);
+            z.live.peak_vwc = z.live.peak_vwc.max(next);
+        }
+        if let (Some(ec), Some(feed)) = (z.live.ec, feed_ec) {
+            let next = ec - (ec - feed) * (plan.size_pct / 100.0) * 1.4;
+            z.live.ec = Some((next * 100.0).round() / 100.0);
+            z.live.ec_settled = z.live.ec;
+        }
+    })?;
+    io.store.update_room(&room.id, |r| {
+        if let Some(l) = r.env.tank_litres {
+            let l = (l - plan.litres).max(0.0);
+            r.env.tank_litres = Some(tenth(l));
+            r.env.tank_level_pct = Some(tenth(l / r.env.tank_capacity_l.max(1.0) * 100.0));
+        }
+    })?;
+    let metered = plan.litres * 0.99;
+    let mut ev = Store::new_shot_event(
+        &room.id,
+        zone,
+        &plan.kind,
+        if plan.steering { "completed" } else { "test" },
+        &plan.reason,
+        plan.size_pct,
+        plan.duration_s,
+        plan.litres,
+        Some(metered),
+        reconcile_flow(plan.litres, Some(metered)).verdict,
+    );
+    ev.at = started;
+    ev.vwc_after = after.live.vwc;
+    io.store.record_shot(&ev)?;
+    Ok(ev)
 }

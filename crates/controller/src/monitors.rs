@@ -1,196 +1,588 @@
+//! What the controller tells people, and the watches that only tell (or hold the daily minimum).
+use crate::Io;
+use crate::sensing::{self, mapped};
+use crate::state::minutes;
 use anyhow::Result;
-use chrono::{Duration, Utc};
-use crop_steering_engine::{AlertSeverity, cross_zone_outliers, is_probe_flat, pick_sibling};
+use chrono::{DateTime, Duration, Utc};
+use crop_steering_engine::{
+    AlertSeverity, Phase, PhotoperiodState, Quantity, cross_zone_outliers, lookup_error_code,
+    to_canonical,
+};
 use crop_steering_ha::HardwareBackend;
+use crop_steering_ha::clock::{Clock, SystemClock};
 use crop_steering_store::Store;
 use crop_steering_store::models::{AlertRule, Room, Zone};
-use tracing::warn;
+use std::collections::HashMap;
+use tracing::{error, warn};
 
-/// Run live plumbing, probe, and cross-zone safety monitors on a room every pass.
-pub async fn run_room_monitors(
-    store: &Store,
-    backend: &dyn HardwareBackend,
+/// An alert that stays up is sent again this often.
+const REMIND: Duration = Duration::minutes(30);
+/// How long one notification may take: it is sent between passes, never with a valve open.
+const NOTIFY_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// CS-310: a rise of this much within the window, with no water for the grace before it.
+const BACKUP_RISE_PTS: f64 = 3.0;
+const BACKUP_WINDOW: Duration = Duration::minutes(60);
+const BACKUP_GRACE: Duration = Duration::minutes(45);
+const BACKUP_CLEAR: Duration = Duration::minutes(60);
+const DEADHEAD: Duration = Duration::seconds(60);
+/// CS-315: a rescue is judged after this long, on this much rise; this many misses tell.
+const RESCUE_SETTLE_MIN: f64 = 15.0;
+const RESCUE_RISE_PTS: f64 = 0.5;
+const RESCUE_MISSES: u32 = 4;
+
+/// Raise an alert, or keep the one that is up. Its severity is the error code's own. -> whether the
+/// people it is for have it.
+pub(crate) async fn alert(
+    io: Io<'_>,
     room: &Room,
-    zones: &mut [Zone],
-) -> Result<()> {
-    // 1. Pump running with every zone valve shut (CS-317)
-    if !backend.is_demo()
-        && let Some(pump_ent) = room.hardware.pump_entity.as_deref()
-        && let Ok(Some(pump_st)) = backend.read_entity(pump_ent).await
-        && pump_st.is_on() == Some(true)
+    code: &str,
+    zone_id: Option<u32>,
+    title: impl Into<String>,
+    message: impl Into<String>,
+) -> bool {
+    let severity = lookup_error_code(code).map_or(AlertSeverity::Warning, |c| c.severity);
+    match tell(
+        io,
+        room,
+        code,
+        severity,
+        zone_id,
+        title.into(),
+        message.into(),
+    )
+    .await
     {
-        let mut any_valve_on = false;
-        for z in zones.iter() {
-            if let Some(v) = z.valve_entity.as_deref()
-                && let Ok(Some(vst)) = backend.read_entity(v).await
-                && vst.is_on() == Some(true)
-            {
-                any_valve_on = true;
-                break;
-            }
-        }
-        if !any_valve_on {
-            dispatch_alert(
-                store,
-                backend,
-                room,
-                "CS-317",
-                AlertSeverity::Warning,
-                None,
-                "Pump runs with every valve shut",
-                format!("Pump {pump_ent} reads ON while all zone valves are closed."),
-            )
-            .await?;
+        Ok(told) => told,
+        Err(e) => {
+            error!(room = %room.id, code, error = %e, "alert could not be raised");
+            false
         }
     }
-
-    // 2. Drain backup detection (CS-310): VWC rises > 2.5 pts without a shot in the last 30 min
-    for z in zones.iter_mut() {
-        if let Some(vwc) = z.live.vwc {
-            z.live.vwc_recent_window.push(vwc);
-            if z.live.vwc_recent_window.len() > 20 {
-                z.live.vwc_recent_window.remove(0);
-            }
-            if z.live.minutes_since_shot > 30.0 && z.live.vwc_recent_window.len() >= 5 {
-                let oldest = z.live.vwc_recent_window[z.live.vwc_recent_window.len() - 5];
-                if vwc - oldest >= 2.5 {
-                    if !z.live.backed_up {
-                        z.live.backed_up = true;
-                        dispatch_alert(
-                            store,
-                            backend,
-                            room,
-                            "CS-310",
-                            AlertSeverity::Critical,
-                            Some(z.id),
-                            "Table drain blocked",
-                            format!(
-                                "{} moisture rose +{:.1}% with no watering in {:.0} min — table may be backed up.",
-                                z.name,
-                                vwc - oldest,
-                                z.live.minutes_since_shot
-                            ),
-                        )
-                        .await?;
-                    }
-                } else if z.live.backed_up && vwc <= oldest {
-                    z.live.backed_up = false;
-                }
-            }
-        }
-
-        // 3. Flat probe check (CS-101) across rolling samples
-        for probe in &mut z.probes {
-            if probe.kind == "vwc" && is_probe_flat(&probe.recent_values, 20, 0.01) {
-                probe.healthy = false;
-                probe.note = Some("Flat reading (>20 samples) CS-101".into());
-                dispatch_alert(
-                    store,
-                    backend,
-                    room,
-                    "CS-101",
-                    AlertSeverity::Warning,
-                    Some(z.id),
-                    "Flat moisture reading",
-                    format!("Probe {} on {} has not changed across 20 passes.", probe.entity_id, z.name),
-                )
-                .await?;
-            }
-        }
-    }
-
-    // 4. Blind-probe sibling fallback resolution
-    let healthy_siblings: Vec<(u32, f64)> = zones
-        .iter()
-        .filter(|z| z.live.vwc.is_some())
-        .map(|z| (z.id, z.params.p1_target))
-        .collect();
-    for z in zones.iter_mut() {
-        if z.live.vwc.is_none() {
-            let sib = pick_sibling(z.params.p1_target, &healthy_siblings);
-            z.live.blind_fallback_zone = sib;
-            dispatch_alert(
-                store,
-                backend,
-                room,
-                "CS-102",
-                AlertSeverity::Warning,
-                Some(z.id),
-                "Probe with no reading",
-                match sib {
-                    Some(s) => format!("{} VWC unavailable — following healthy sibling Zone {s}.", z.name),
-                    None => format!("{} VWC unavailable — no healthy sibling; using 90m blind safety fallback.", z.name),
-                },
-            )
-            .await?;
-        } else {
-            z.live.blind_fallback_zone = None;
-        }
-    }
-
-    // 5. Cross-zone under-drinking check (CS-501)
-    let vols: Vec<(u32, f64)> = zones
-        .iter()
-        .filter(|z| z.enabled)
-        .map(|z| (z.id, z.live.daily_vol_l))
-        .collect();
-    for warn_item in cross_zone_outliers(&vols) {
-        let _ = store.raise_alert(
-            "CS-501",
-            AlertSeverity::Info,
-            Some(room.id.clone()),
-            Some(warn_item.zone_id),
-            "Low water compared to room",
-            warn_item.reason,
-        );
-    }
-
-    // 6. Custom user alert rules
-    evaluate_alert_rules(store, backend, room, zones).await?;
-
-    Ok(())
 }
 
-/// Evaluate user-defined alert rules with cooldown enforcement and push/webhook routing.
-pub async fn evaluate_alert_rules(
+pub(crate) fn clear(io: Io<'_>, room: &Room, code: &str, zone_id: Option<u32>) {
+    if let Err(e) = io
+        .store
+        .clear_alert(io.clock.now(), code, Some(&room.id), zone_id)
+    {
+        error!(room = %room.id, code, error = %e, "alert could not be taken down");
+    }
+}
+
+pub(crate) async fn tell(
+    io: Io<'_>,
+    room: &Room,
+    code: &str,
+    severity: AlertSeverity,
+    zone_id: Option<u32>,
+    title: String,
+    message: String,
+) -> Result<bool> {
+    let now = io.clock.now();
+    let (rec, _) = io.store.raise_alert_at(
+        now,
+        code,
+        severity,
+        Some(room.id.clone()),
+        zone_id,
+        title.clone(),
+        message.clone(),
+    )?;
+    let due = rec.active && rec.pushed_at.is_none_or(|t| now - t >= REMIND || t > now);
+    if !due {
+        return Ok(true);
+    }
+    if rec.pushed_at.is_none() {
+        warn!(room = %room.id, code, zone = ?zone_id, "{title}: {message}");
+    }
+    let title = format!("[{code}] {}: {title}", room.name);
+    let mut sent = false;
+    let targets: Vec<Option<&str>> = if room.notify_targets.is_empty() {
+        vec![None]
+    } else {
+        room.notify_targets
+            .iter()
+            .map(|t| Some(t.as_str()))
+            .collect()
+    };
+    for target in targets {
+        let push = io.backend.notify(target, &title, &message);
+        sent |= matches!(tokio::time::timeout(NOTIFY_LIMIT, push).await, Ok(Ok(())));
+    }
+    if rec.pushed_at.is_none() && !io.backend.is_shadow() {
+        send_webhook(io.store, &title, &message);
+    }
+    if sent {
+        // Not sent: it is tried again on the next pass that raises it.
+        io.store.alert_pushed(&rec.id, now)?;
+    }
+    Ok(sent)
+}
+
+/// Raise an alert from outside a pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_alert(
     store: &Store,
     backend: &dyn HardwareBackend,
     room: &Room,
-    zones: &[Zone],
+    code: &str,
+    severity: AlertSeverity,
+    zone_id: Option<u32>,
+    title: impl Into<String>,
+    message: impl Into<String>,
 ) -> Result<()> {
-    let mut rules = store.list_alert_rules()?;
-    let now = Utc::now();
+    let clock: &dyn Clock = &SystemClock;
+    let io = Io {
+        store,
+        backend,
+        clock,
+    };
+    tell(
+        io,
+        room,
+        code,
+        severity,
+        zone_id,
+        title.into(),
+        message.into(),
+    )
+    .await
+    .map(|_| ())
+}
 
-    for rule in &mut rules {
-        if !rule.enabled {
-            continue;
+/// Sent on its own task: a slow receiver never holds up a pass.
+fn send_webhook(store: &Store, title: &str, message: &str) {
+    let url = match store.get_settings() {
+        Ok(s) if !s.webhook_url.trim().is_empty() => s.webhook_url,
+        _ => return,
+    };
+    let payload = serde_json::json!({
+        "title": title,
+        "message": message,
+        "text": format!("**{title}**\n{message}")
+    });
+    tokio::spawn(async move {
+        let sent = reqwest::Client::new()
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&payload)
+            .send()
+            .await;
+        if let Err(e) = sent {
+            // The address can hold a secret, so it is not logged.
+            warn!(error = %e.without_url(), "webhook alert was not sent");
         }
-        if let Some(rid) = rule.room_id.as_deref()
-            && rid != room.id
-        {
-            continue;
-        }
-        if let Some(last) = rule.last_fired_at
-            && now - last < Duration::minutes(rule.cooldown_min.max(1) as i64)
-        {
-            continue;
-        }
+    });
+}
 
-        if let Some((zone_id, msg)) = check_rule(rule, room, zones) {
-            rule.last_fired_at = Some(now);
-            store.upsert_alert_rule(rule)?;
-            let _ = store.raise_alert(
-                "RULE",
-                rule.severity,
-                Some(room.id.clone()),
-                zone_id,
-                rule.name.clone(),
-                msg.clone(),
+/// What the watches remember between passes. A restart starts them again.
+pub(crate) struct Watches {
+    started_at: DateTime<Utc>,
+    tracks: HashMap<u32, Vec<(DateTime<Utc>, f64)>>,
+    last_water: HashMap<u32, DateTime<Utc>>,
+    deadhead_since: Option<DateTime<Utc>>,
+    idle: Idle,
+    /// CS-211: when a zone's shots were first held.
+    held_since: HashMap<u32, DateTime<Utc>>,
+}
+
+/// CS-209: hours without a shot.
+#[derive(Default)]
+struct Idle {
+    /// The last pass that had nothing to count.
+    off: Option<DateTime<Utc>>,
+    /// When this count began, and how many of its hours were told.
+    began: Option<DateTime<Utc>>,
+    from: Option<DateTime<Utc>>,
+    told: i64,
+}
+
+/// What a pass came to for one zone that asked for water: what held it, and whether a person did.
+pub(crate) struct Asked {
+    pub zone_id: u32,
+    pub held: Option<String>,
+    pub by_person: bool,
+}
+
+impl Watches {
+    pub fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            started_at: now,
+            tracks: HashMap::new(),
+            last_water: HashMap::new(),
+            deadhead_since: None,
+            idle: Idle::default(),
+            held_since: HashMap::new(),
+        }
+    }
+
+    pub fn uptime_min(&self, now: DateTime<Utc>) -> f64 {
+        minutes(self.started_at, now)
+    }
+
+    /// Follow a clock that was set back.
+    pub fn shift(&mut self, by: Duration) {
+        self.started_at += by;
+        for (t, _) in self.tracks.values_mut().flatten() {
+            *t += by;
+        }
+        for t in self.last_water.values_mut() {
+            *t += by;
+        }
+        let idle = &mut self.idle;
+        for t in [
+            &mut self.deadhead_since,
+            &mut idle.off,
+            &mut idle.began,
+            &mut idle.from,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.held_since.values_mut())
+        {
+            *t += by;
+        }
+    }
+
+    /// The room is off: nothing is counted.
+    pub fn room_off(&mut self, now: DateTime<Utc>) {
+        self.idle = Idle {
+            off: Some(now),
+            ..Idle::default()
+        };
+        self.held_since.clear();
+    }
+
+    /// CS-209: the lights are on, a zone is in P1 or P2, and no zone had a shot for the room's hours.
+    /// Told once each time those hours pass again. It only tells.
+    pub async fn idle(
+        &mut self,
+        io: Io<'_>,
+        room: &Room,
+        zones: &[Zone],
+        photo: &PhotoperiodState,
+    ) {
+        let now = io.clock.now();
+        let wetting = |z: &&Zone| matches!(z.live.phase, Phase::P1 | Phase::P2);
+        if !(photo.lights_on && zones.iter().any(|z| wetting(&z))) {
+            self.idle = Idle {
+                off: Some(now),
+                ..Idle::default()
+            };
+            return clear(io, room, "CS-209", None);
+        }
+        let idle = &mut self.idle;
+        let off = idle.off;
+        // After a restart the saved phases say when it began, so a restart does not begin it again.
+        let began = *idle.began.get_or_insert_with(|| {
+            let lit = photo
+                .hours_since_lights_on
+                .map(|h| now - Duration::seconds((h * 3600.0) as i64));
+            let moved = zones.iter().filter(wetting);
+            let moved = moved.filter_map(|z| z.live.phase_started_at).min();
+            [lit, off, moved]
+                .into_iter()
+                .flatten()
+                .max()
+                .map_or(now, |t| t.min(now))
+        });
+        let shots = zones
+            .iter()
+            .filter(|z| !z.live.last_shot_is_anchor)
+            .filter_map(|z| z.live.last_shot_at);
+        let from = shots.fold(began, DateTime::max);
+        if idle.from != Some(from) {
+            (idle.from, idle.told) = (Some(from), 0);
+            clear(io, room, "CS-209", None);
+        }
+        let hours = room.options.idle_hours;
+        let hours = if (1.0..=12.0).contains(&hours) {
+            hours
+        } else {
+            3.0
+        };
+        let gone = minutes(from, now) / 60.0;
+        let due = (gone / hours) as i64;
+        if due <= idle.told {
+            return;
+        }
+        let every = if hours == 1.0 {
+            "hour".to_string()
+        } else {
+            format!("{hours} h")
+        };
+        let words = format!(
+            "No zone in this room got a shot for {gone:.1} h while its lights were on and a zone was in P1 or P2. \
+             {} This alert comes again each {every} while the condition stays. It clears at the next shot.",
+            idle_why(room, zones)
+        );
+        if alert(io, room, "CS-209", None, "No shots for some hours", words).await {
+            idle.told = due;
+        }
+    }
+
+    /// CS-211, for a room that asks for it: a zone asked for water and was held, with no shot since,
+    /// for that many hours. A hold a person set does not count. It only tells.
+    pub async fn held(&mut self, io: Io<'_>, room: &Room, zones: &[Zone], asked: &[Asked]) {
+        let now = io.clock.now();
+        let hours = room.options.held_alert_hours;
+        let on = hours.is_finite() && hours > 0.0;
+        for a in asked {
+            if on && a.held.is_some() && !a.by_person {
+                self.held_since.entry(a.zone_id).or_insert(now);
+            } else {
+                self.held_since.remove(&a.zone_id);
+            }
+        }
+        self.held_since
+            .retain(|id, _| on && zones.iter().any(|z| z.id == *id));
+        for z in zones {
+            let Some(since) = self.held_since.get(&z.id) else {
+                clear(io, room, "CS-211", Some(z.id));
+                continue;
+            };
+            let held_h = minutes(*since, now) / 60.0;
+            if held_h < hours {
+                continue;
+            }
+            let hold = z.live.blocked_by.as_deref();
+            let words = format!(
+                "{} asked for water and got no shot for {held_h:.1} h: a hold stops its shots. The hold now: {}. Your \
+                 limit for this alert is {hours} h. Remove the hold, or water the zone by hand. This alert comes again \
+                 every 30 minutes while the hold lasts. It clears at the next shot of the zone.",
+                z.name,
+                hold.unwrap_or("none at this moment")
             );
-            let _ = backend
-                .notify(rule.notify_target.as_deref(), &rule.name, &msg)
-                .await;
-            send_webhook(store, &rule.name, &msg).await;
+            alert(
+                io,
+                room,
+                "CS-211",
+                Some(z.id),
+                "Shots held for too long",
+                words,
+            )
+            .await;
+        }
+    }
+
+    /// CS-310: moisture that rises with no water is water coming up from a table that does not
+    /// drain. Sets `backed_up`, which holds the daily minimum and the EC flushes.
+    pub async fn backup(&mut self, io: Io<'_>, room: &Room, zone: &mut Zone, vwc: f64) {
+        let now = io.clock.now();
+        let valve = sensing::read(io.backend, &zone.valve_entity).await;
+        if valve.as_ref().and_then(|s| s.is_on()) == Some(true) {
+            self.last_water.insert(zone.id, now);
+        }
+        let live = &mut zone.live;
+        // An anchor counts too: what came before it is not known.
+        let wet = [self.last_water.get(&zone.id).copied(), live.last_shot_at]
+            .into_iter()
+            .flatten()
+            .max();
+        let mut from = (now - BACKUP_WINDOW).max(self.started_at + BACKUP_GRACE);
+        if let Some(wet) = wet {
+            from = from.max(wet + BACKUP_GRACE);
+        }
+        let track = self.tracks.entry(zone.id).or_default();
+        track.push((now, vwc));
+        track.retain(|(t, _)| *t >= from);
+        let mut recent: Vec<f64> = track
+            .iter()
+            .filter(|(t, _)| *t > now - Duration::minutes(5))
+            .map(|(_, v)| *v)
+            .collect();
+        recent.sort_by(f64::total_cmp);
+        let low = track.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+        let high = recent.get(recent.len() / 2).copied().unwrap_or(vwc);
+        let long = track
+            .first()
+            .is_some_and(|(t, _)| now - *t >= Duration::minutes(20));
+        let free = room.options.free_drain;
+        if !free && track.len() >= 3 && long && high - low >= BACKUP_RISE_PTS {
+            live.backed_up = true;
+            live.backed_up_at = Some(now);
+            alert(
+                io,
+                room,
+                "CS-310",
+                Some(zone.id),
+                "Moisture rises with no water: the table does not drain",
+                format!(
+                    "{} went from {low:.1} % to {high:.1} % with no water. The table, its drain or the sump is \
+                     blocked and the slabs stand in runoff. The daily minimum is held until it stops rising.",
+                    zone.name
+                ),
+            )
+            .await;
+        } else if live.backed_up
+            && (free || live.backed_up_at.is_none_or(|t| now - t >= BACKUP_CLEAR))
+        {
+            live.backed_up = false;
+            live.backed_up_at = None;
+            clear(io, room, "CS-310", Some(zone.id));
+        }
+    }
+
+    /// CS-317: the pump draws power with every zone valve shut and nothing using it.
+    pub async fn deadhead(&mut self, io: Io<'_>, room: &Room, zones: &[Zone], busy: bool) {
+        let hw = &room.hardware;
+        if !mapped(&hw.pump_power_sensor_entity) || !mapped(&hw.pump_entity) {
+            return;
+        }
+        let now = io.clock.now();
+        let watts = watts(io, &hw.pump_power_sensor_entity).await;
+        let mut free = !busy;
+        for e in &hw.external_hold_entities {
+            let state = sensing::read(io.backend, &Some(e.clone())).await;
+            free &= state.and_then(|s| s.is_on()) == Some(false);
+        }
+        let mut shut = true;
+        for z in zones {
+            if mapped(&z.valve_entity) {
+                let state = sensing::read(io.backend, &z.valve_entity).await;
+                shut &= state.and_then(|s| s.is_on()) == Some(false);
+            }
+        }
+        let limit = room.options.pump_deadhead_w;
+        let Some(w) = watts.filter(|w| free && *w > limit && shut) else {
+            self.deadhead_since = None;
+            if free && watts.is_some() {
+                clear(io, room, "CS-317", None);
+            }
+            return;
+        };
+        if now - *self.deadhead_since.get_or_insert(now) < DEADHEAD {
+            return;
+        }
+        alert(
+            io,
+            room,
+            "CS-317",
+            None,
+            "The pump runs with every valve shut",
+            format!(
+                "The pump draws {w:.0} W, more than {limit:.0} W, and every zone valve reads off. No shot, hold or \
+                 batch uses it. It is not switched off from here: stop it, or open the valve it should feed."
+            ),
+        )
+        .await;
+    }
+}
+
+fn idle_why(room: &Room, zones: &[Zone]) -> String {
+    if !room.watering_enabled {
+        return "The kill switch of this room is off.".into();
+    }
+    let holds: Vec<String> = zones
+        .iter()
+        .filter(|z| matches!(z.live.phase, Phase::P1 | Phase::P2))
+        .filter_map(|z| Some(format!("{}: {}", z.name, z.live.blocked_by.as_ref()?)))
+        .collect();
+    if holds.is_empty() {
+        "No zone asked for water: no zone in P1 or P2 became dry enough to reach its re-water point. If the plants \
+         drink, check the probes and the re-water point of each zone."
+            .into()
+    } else {
+        format!("A hold stops the shots. {}.", holds.join("; "))
+    }
+}
+
+pub(crate) async fn watts(io: Io<'_>, entity: &Option<String>) -> Option<f64> {
+    let st = sensing::read(io.backend, entity).await?;
+    to_canonical(
+        Quantity::Power,
+        st.as_f64()?,
+        st.unit_of_measurement.as_deref(),
+    )
+    .value
+}
+
+/// CS-315: did the zone's last rescue lift its moisture? `early`: another one is about to go.
+pub(crate) async fn judge_rescue(io: Io<'_>, room: &Room, zone: &mut Zone, vwc: f64, early: bool) {
+    let live = &mut zone.live;
+    let Some(check) = live.rescue_check.clone() else {
+        return;
+    };
+    if !early && minutes(check.at, io.clock.now()) < RESCUE_SETTLE_MIN {
+        return;
+    }
+    live.rescue_check = None;
+    if vwc - check.before >= RESCUE_RISE_PTS {
+        live.rescue_misses = 0;
+        clear(io, room, "CS-315", Some(zone.id));
+        return;
+    }
+    live.rescue_misses += 1;
+    if live.rescue_misses >= RESCUE_MISSES {
+        let n = live.rescue_misses;
+        alert(
+            io,
+            room,
+            "CS-315",
+            Some(zone.id),
+            "Rescue shots do not raise the moisture",
+            format!(
+                "The last {n} rescue shots of {} did not raise its moisture. Check its drippers, line, valve and \
+                 probe now. The rescue shots go on.",
+                zone.name
+            ),
+        )
+        .await;
+    }
+}
+
+/// CS-501: a zone that got much less water today than the others.
+pub(crate) async fn outliers(io: Io<'_>, room: &Room, zones: &[Zone]) {
+    let volumes: Vec<(u32, f64)> = zones
+        .iter()
+        .filter(|z| z.enabled && z.live.vwc.is_some())
+        .map(|z| (z.id, z.live.daily_vol_l))
+        .collect();
+    for w in cross_zone_outliers(&volumes) {
+        alert(
+            io,
+            room,
+            "CS-501",
+            Some(w.zone_id),
+            "Much less water than the other zones",
+            format!("{} Check its probe, valve and drippers.", w.reason),
+        )
+        .await;
+    }
+}
+
+/// The alert rules people wrote, each at most once in its cooldown.
+pub(crate) async fn rules(io: Io<'_>, room: &Room, zones: &[Zone]) -> Result<()> {
+    let now = io.clock.now();
+    for mut rule in io.store.list_alert_rules()? {
+        let elsewhere = rule.room_id.as_deref().is_some_and(|id| id != room.id);
+        let cooling = rule.last_fired_at.is_some_and(|t| {
+            t <= now && now - t < Duration::minutes(rule.cooldown_min.clamp(1, 1_000_000) as i64)
+        });
+        if !rule.enabled || elsewhere || cooling {
+            continue;
+        }
+        let Some((zone_id, message)) = check_rule(&rule, room, zones) else {
+            continue;
+        };
+        rule.last_fired_at = Some(now);
+        io.store.upsert_alert_rule(&rule)?;
+        io.store.raise_alert_at(
+            now,
+            "RULE",
+            rule.severity,
+            Some(room.id.clone()),
+            zone_id,
+            rule.name.clone(),
+            message.clone(),
+        )?;
+        let push = io
+            .backend
+            .notify(rule.notify_target.as_deref(), &rule.name, &message);
+        let _ = tokio::time::timeout(NOTIFY_LIMIT, push).await;
+        if !io.backend.is_shadow() {
+            send_webhook(io.store, &rule.name, &message);
         }
     }
     Ok(())
@@ -267,56 +659,5 @@ fn check_rule(rule: &AlertRule, room: &Room, zones: &[Zone]) -> Option<(Option<u
             None
         }
         _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn dispatch_alert(
-    store: &Store,
-    backend: &dyn HardwareBackend,
-    room: &Room,
-    code: &str,
-    severity: AlertSeverity,
-    zone_id: Option<u32>,
-    title: impl Into<String>,
-    message: impl Into<String>,
-) -> Result<()> {
-    let title_s = title.into();
-    let msg_s = message.into();
-    let (_rec, is_new) = store.raise_alert(
-        code,
-        severity,
-        Some(room.id.clone()),
-        zone_id,
-        title_s.clone(),
-        msg_s.clone(),
-    )?;
-    if is_new {
-        let full_title = format!("[{code}] {title_s}");
-        if room.notify_targets.is_empty() {
-            let _ = backend.notify(None, &full_title, &msg_s).await;
-        } else {
-            for tgt in &room.notify_targets {
-                let _ = backend.notify(Some(tgt), &full_title, &msg_s).await;
-            }
-        }
-        send_webhook(store, &full_title, &msg_s).await;
-    }
-    Ok(())
-}
-
-async fn send_webhook(store: &Store, title: &str, message: &str) {
-    let url = match store.get_settings() {
-        Ok(s) if !s.webhook_url.trim().is_empty() => s.webhook_url,
-        _ => return,
-    };
-    let client = reqwest::Client::new();
-    let payload = serde_json::json!({
-        "title": title,
-        "message": message,
-        "text": format!("**{title}**\n{message}")
-    });
-    if let Err(e) = client.post(&url).json(&payload).send().await {
-        warn!(error = %e, "Webhook alert dispatch failed");
     }
 }
