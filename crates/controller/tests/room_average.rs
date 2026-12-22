@@ -216,3 +216,40 @@ async fn in_shadow_a_room_on_its_average_sends_nothing() {
     let s = sim.s();
     assert!(s.writes.is_empty() && s.notes.is_empty(), "{:?}", s.writes);
 }
+
+#[tokio::test]
+async fn the_sump_balance_counts_the_water_each_zone_really_holds() {
+    for dead in [false, true] {
+        let sim = noon(true, [50.0, 60.0], [HOUR, HOUR]);
+        sim.store
+            .update_room(ROOM, |r| {
+                r.hardware.sump_power_entity = Some(SUMP.into());
+                r.runoff = Default::default();
+            })
+            .unwrap();
+        // The dry zone is the big one, so the average of the two is not the room's water.
+        sim.store
+            .update_zone(ROOM, 1, |z| z.plant_count = 126)
+            .unwrap();
+        {
+            let mut s = sim.s();
+            s.put(SUMP, "0");
+            s.unit(SUMP, "W");
+            if dead {
+                s.kill(&vwc(2));
+            }
+        }
+        sim.pass().await;
+        let day = sim.room().runoff.day.expect("a balance day is open");
+        if dead {
+            assert_eq!(
+                day.substrate_l, None,
+                "a zone nobody can read is not guessed"
+            );
+        } else {
+            let want = 8.3 * (126.0 * 0.50 + 63.0 * 0.60);
+            let got = day.substrate_l.unwrap();
+            assert!((got - want).abs() < 0.01, "{got} L, not {want}");
+        }
+    }
+}

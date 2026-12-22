@@ -132,11 +132,11 @@ fn litres_per_run(room: &Room, book: &RunoffBook) -> (Option<f64>, &'static str)
     }
 }
 
-/// Litres of water in the room's substrate; None while a zone has no reading.
+/// Litres of water in the room's substrate, by each zone's own probe; None while one has no reading.
 fn substrate_water(zones: &[Zone]) -> Option<f64> {
     zones
         .iter()
-        .map(|z| Some(z.live.vwc? / 100.0 * z.total_substrate_l()))
+        .map(|z| Some(z.live.own_reading().0? / 100.0 * z.total_substrate_l()))
         .sum()
 }
 
