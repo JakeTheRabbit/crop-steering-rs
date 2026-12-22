@@ -44,12 +44,20 @@ It has its own database, so it does not touch one installed from the repository.
 2. On the **Settings** page, use **Import a Room from the Python Controller**. It only reads Home Assistant. Walk the room
    with the list it shows: each zone's valve, moisture and EC sensors, and flow. It does not save a room with something
    missing unless you ask for that, and then the room stays switched off.
+   Under **MISSING HERE** it names what the Python system has in use for the room and this one does not do. You are asked
+   to accept that before the room goes live.
    Dosing pumps are not imported: add them on the **Dosing** page. A pump that is not set up says what is missing.
 3. Switch the room's watering on here. In shadow that waters nothing. It lets the controller log the shots it would have
    fired.
 4. Compare the two for at least a week with the room's **Compare** button. Look first at how many hours had data from both.
 5. To hand a room over: switch the Python controller off for that room, turn **shadow** off here, restart the add-on,
    then press **Go live** on the room. It asks for the room's name, and refuses while the Python controller's switch
-   reads on.
+   reads on, for this room or for any room on the same pump.
 
-Stopping the add-on closes any valve it has open before it exits.
+A room goes live only on a day whose lights-on this controller has seen, so leave it in shadow for one morning at least.
+It then goes on with today's phase, water and shots as the Python controller counted them, and does not start the day again.
+
+If rooms share a pump and one of them stays on the Python controller, read
+[Rooms on one pump](https://github.com/JakeTheRabbit/crop-steering-rs#rooms-on-one-pump) first.
+
+Stopping the add-on closes any valve it has open before it exits, the CO2 valve too.

@@ -155,7 +155,7 @@ sensors reported, and a dash where nothing is known.
 
 ### 12. Home Assistant Integration & External `CS-617` Dead-Man Watchdog Blueprint
 - Connect directly to Home Assistant with live entity autocomplete search (`switch.*`, `sensor.*`, `light.*`, `input_text.*`), connection tester, and room creation wizard (new rooms start in **shadow** with **watering off**).
-- **Zero-dependency External Dead-Man Watchdog (`CS-617`)**: [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml), with a copy button in Settings. If this program stops mid-shot, Home Assistant closes the zone valve, main line and pump itself once the shot's length plus a grace time has passed. It needs Home Assistant to be running, so it does not cover a power cut to both.
+- **Zero-dependency External Dead-Man Watchdog (`CS-617`)**: [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml), with a copy button in Settings. If this program stops in the middle of a shot or a CO2 injection, Home Assistant closes the zone valve, main line, pump and CO2 valve itself once the time it was given plus a grace time has passed. It needs Home Assistant to be running, so it does not cover a power cut to both.
 
 ![Home Assistant Settings and Watchdog Blueprint](docs/media/08-settings-watchdog.png)
 
@@ -294,7 +294,7 @@ cargo run --release --bin crop-steering -- \
 - If Home Assistant cannot be reached, the dashboard says so and nothing is watered.
 - The dashboard answers only on this machine. To open it to your network, add `--host 0.0.0.0` and set
   `CROP_STEERING_TOKEN` to a random text of 16 characters or more. The dashboard then asks for it.
-- To stop, press Ctrl+C once and wait: it closes any valve it has open first.
+- To stop, press Ctrl+C once and wait: it closes any valve it has open first, the CO2 valve too.
 
 ### Docker Compose
 
@@ -318,7 +318,9 @@ cargo run --release --bin crop-steering-mcp -- --db data/crop-steering.db
 
 1. In Home Assistant, make a text helper (`input_text`) for each room, with a maximum length of 255.
 2. Import [ha-blueprint/crop_steering_watchdog.yaml](ha-blueprint/crop_steering_watchdog.yaml), or copy it from the **Settings** page.
-3. Make one automation from it per room, and enter the helper as the room's watchdog helper.
+3. Make one automation from it per room, and enter the helper as the room's watchdog helper. Name every valve and pump
+   of the room, and its CO2 valve. An automation made from an earlier copy has no field for the CO2 valve: import the
+   blueprint again and fill it in.
 
 ---
 
@@ -338,6 +340,9 @@ so the Python controller keeps watering as before.
 
    It only reads Home Assistant, and guesses nothing: a room with something missing is not saved. Walk the room with the
    list it prints: each zone's valve, moisture and EC sensors, and flow.
+   A room that steers on its average there does so here too. Under **MISSING HERE** it names what the Python system has
+   in use for this room and this one does not do: automatic setpoints, and a recipe's feed EC where there is no feed EC
+   probe. Such a room is saved, and goes live only after you accept that.
 3. **Switch the room's watering on here.** In shadow that waters nothing. It lets the controller log the shots it *would*
    have fired.
 4. **Compare for at least a week**, with the room's **Compare** button or:
@@ -354,7 +359,43 @@ so the Python controller keeps watering as before.
    **Go live** on the room. It asks for the room's name, and refuses while the Python controller's switch still reads on.
    Stay in the room for the first shots.
 
-To go back, set the room to shadow, check that its valves are closed, then switch the Python controller on again.
+   It also refuses until this controller has run the room through a lights-on. A controller that meets a room at noon does
+   not know what it had that morning, and would give it a second ramp and a second day's water. If the Python system's
+   sensors show today's numbers, the room goes on from them: the Python phase, and the higher of the two counts of water,
+   shots and peak. If they cannot be read, it goes on from the shots it logged in shadow, and tells you so.
+
+### Rooms on one pump
+
+Two rooms may share a pump and a main line, and one of them may stay on the Python controller. Then:
+
+- Map the Python controller's switch in **both** rooms. No room goes live, waters, doses or fills while that switch of any
+  room on the same pump is on or cannot be read. So hand over all the rooms on one pump
+  together: beside a neighbour that the Python controller still waters, a room here gets no water at all.
+- A room that only the Python controller knows shows itself by its valve. If the pump, the main line or any mapped valve on
+  it is on, and this controller did not switch it on, or it cannot be read, nothing here goes on. After 15 minutes the room
+  has the alert `PLUMBING`. Map the neighbour's valves here as well, in a room that stays in shadow: only what is mapped is
+  looked at.
+- This controller never switches off what it did not switch on. A person's **STOP ALL** is the exception: it closes the
+  whole room, whoever opened it.
+- When the Python controller's switch of a live room goes on, the room goes back to shadow at once, and this controller closes
+  only what it had opened.
+
+### Going back
+
+Set the room to shadow, check that its valves are closed, then switch the Python controller on again.
+
+### Rules that can refuse you
+
+- **One entity does one thing.** A zone valve, a dosing pump or a CO2 valve already used elsewhere is refused. Only a pump
+  and a main line, and what stands on them, may serve two rooms.
+- **A live room's entities cannot be changed**, and no room's while something in it may still be on. Put it in shadow first.
+  Over the API, an entity left out of a save stays as it is, and `null` takes it off.
+- **A full-tank recipe goes into a nearly empty tank only.** A tank that still holds feed gets the share of the recipe that
+  belongs to the water added. Without a tank level, or with a mapped EC probe that cannot be read, a batch refill is refused.
+- **CO2** stops when the lights go off, when the reading is over its limit or cannot be read, and on every stop. That is
+  checked while shots run too.
+- `steer_on_room_average`, one of a room's options and off by default, lets every zone decide on the mean reading of
+  the enabled zones. Each zone still has its own settings, its own valve and its own daily limit.
 
 ---
 

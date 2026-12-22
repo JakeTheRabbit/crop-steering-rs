@@ -1,14 +1,14 @@
 blueprint:
   name: Crop Steering dead-man watchdog (CS-617)
   description: >
-    Closes the water when crop-steering-rs dies in the middle of a shot, a dose, a mix
-    or a fill.
+    Closes the water and the CO2 when crop-steering-rs dies in the middle of a shot, a
+    dose, a mix, a fill or a CO2 injection.
 
     Before anything goes on the controller writes how long it may last in an input_text
     helper, and empties the helper once everything reads off. During a dose, a mix or a
     fill it writes a short time again and again. If the helper is still full after its
     time plus the grace time, this automation closes the zone valves, the main line, the
-    pump and any other equipment you name, tries again if one stays on, and raises a
+    pump, the CO2 valve and any other equipment you name, tries again if one stays on, and raises a
     CS-617 notification. It also looks at the helper when Home Assistant starts.
 
     Make one automation from this blueprint for each room, and map the same helper
@@ -71,6 +71,20 @@ blueprint:
               - switch
               - valve
               - input_boolean
+    co2_valve:
+      name: CO2 valve
+      description: >
+        The room's CO2 solenoid. Leave it empty only when crop-steering-rs has no CO2 valve
+        for this room: without it here, gas that is on when the controller dies stays on.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain:
+              - switch
+              - valve
+              - input_boolean
     grace_seconds:
       name: Grace time after the shot or run should have ended
       default: 60
@@ -96,6 +110,7 @@ variables:
   mainline: !input mainline_valve
   pump: !input pump_switch
   others: !input other_equipment
+  co2: !input co2_valve
   shot_seconds: >
     {% set shot = states(helper) | from_json(default={}) %}
     {{ (shot.duration_s if shot is mapping and shot.duration_s is defined else 300) | int(300) }}
@@ -103,7 +118,7 @@ variables:
   # recirculation or waste valve it runs into.
   closing: >
     {% set ns = namespace(all=[]) %}
-    {% for part in [valves, mainline, pump, others] %}
+    {% for part in [valves, mainline, pump, others, co2] %}
     {% set ns.all = ns.all + ([part] if part is string else part | list) %}
     {% endfor %}
     {{ ns.all | reject('eq', '') | list }}
@@ -136,14 +151,15 @@ actions:
               value_template: >
                 {{ repeat.index >= 3
                    or closing | reject('is_state', ['off', 'closed']) | list | length == 0 }}
-      # A dosing pump is stopped without waiting for the valves.
+      # A dosing pump and the CO2 are stopped without waiting for the valves.
       - sequence:
           - delay:
               seconds: 5
           - repeat:
               for_each: >
                 {{ ([pump] if pump is string else pump | list)
-                   + ([others] if others is string else others | list) }}
+                   + ([others] if others is string else others | list)
+                   + ([co2] if co2 is string else co2 | list) }}
               sequence:
                 - action: >-
                     {{ 'valve.close_valve' if repeat.item.startswith('valve.')
@@ -156,11 +172,12 @@ actions:
               seconds: 20
           - action: persistent_notification.create
             data:
-              title: Crop Steering watchdog closed the water (CS-617)
+              title: Crop Steering watchdog closed the room (CS-617)
               message: >
                 {% set left = closing | reject('is_state', ['off', 'closed']) | list %}
-                The controller did not end a shot, dose, mix or fill in time, so Home Assistant closed the room.
-                {% if left %}NOT CONFIRMED CLOSED: {{ left | join(', ') }}. Shut the water off by hand now.
+                The controller did not end a shot, dose, mix, fill or CO2 injection in time, so Home Assistant closed
+                the room.
+                {% if left %}NOT CONFIRMED CLOSED: {{ left | join(', ') }}. Shut the water and the gas off by hand now.
                 {% else %}Every valve and pump this automation knows reads closed.{% endif %}
                 Find out why the controller stopped before you start it again.
               notification_id: crop_steering_cs617
