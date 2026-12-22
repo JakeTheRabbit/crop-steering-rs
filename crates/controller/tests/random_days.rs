@@ -625,11 +625,11 @@ fn next_door(sim: &Sim) {
 }
 
 /// The other controller waters next door. It looks whether the pump is free, and nobody tells this
-/// one; most times its switch is on for a while around it.
+/// one; at times its switch is on for a while around it.
 fn theirs(r: &mut Rng, sim: &Sim, did: &Shared, zones: u32, at: DateTime<Utc>) {
     let mut s = sim.s();
     let end = at + Duration::seconds(r.between(20, 600));
-    if r.chance(70) {
+    if r.chance(40) {
         let (from, to) = (
             at - Duration::seconds(r.between(0, 60)),
             end + Duration::seconds(r.between(0, 600)),
@@ -858,7 +858,7 @@ fn day(seed: u64, talk: bool) -> Result<Seen, String> {
             let at = soon(&mut r);
             person(&mut r, &sim, &did, zones, at);
         }
-        if shared && r.chance(10) {
+        if shared && r.chance(20) {
             let at = soon(&mut r) + Duration::seconds(60);
             theirs(&mut r, &sim, &did, zones, at);
         }
