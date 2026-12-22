@@ -1271,3 +1271,31 @@ fn a_batch_never_goes_into_a_tank_it_can_not_read() {
     assert!(no.contains("level"), "{no}");
     assert_eq!(r.hw.count("on "), 0);
 }
+
+#[test]
+fn a_tank_that_reads_litres_is_as_good_as_one_in_percent() {
+    let litres = |pct: f64| {
+        let r = Rig::new();
+        r.hw.lock().tank_pct = pct;
+        r.hw.set_unit(LEVEL, &format!("{}", pct * 2.0), "L");
+        r
+    };
+    let r = litres(33.0);
+    seq(&r, "recirculate", false).unwrap();
+    seq(&r, "fill_tank", false).unwrap();
+    let full = r.hw.lock().tank_pct;
+    assert!((99.0..=110.0).contains(&full), "{full}");
+    r.assert_safe("litres");
+    // 14 L is 7 %.
+    let r = litres(7.0);
+    seq(&r, "recirculate", false).unwrap_err();
+    assert_eq!(r.hw.count("on "), 0);
+    // Litres of a tank of no known size, and a unit that is no level.
+    let r = litres(33.0);
+    r.edit(|x| x.env.tank_capacity_l = 0.0);
+    seq(&r, "recirculate", false).unwrap_err();
+    let r = Rig::new();
+    r.hw.set_unit(LEVEL, "60", "cm");
+    seq(&r, "recirculate", false).unwrap_err();
+    assert_eq!(r.hw.count("on "), 0);
+}

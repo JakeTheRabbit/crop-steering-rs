@@ -463,6 +463,9 @@ impl HardwareBackend for World {
         Ok(())
     }
     async fn set_input_text(&self, e: &str, v: &str) -> Result<()> {
+        if self.lock().yields {
+            tokio::task::yield_now().await;
+        }
         let mut s = self.lock();
         let now = s.now;
         if s.down || s.faults.get(e) == Some(&Fault::Refuses) {

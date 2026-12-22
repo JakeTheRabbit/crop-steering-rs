@@ -11,6 +11,8 @@ use crop_steering_store::Store;
 use crop_steering_store::models::Room;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tracing::{error, warn};
 
@@ -38,6 +40,19 @@ struct Armed {
     texts: Vec<String>,
     #[serde(default)]
     until: Option<DateTime<Utc>>,
+}
+
+type Turns = HashMap<(usize, String), Arc<tokio::sync::Mutex<()>>>;
+static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
+
+/// One at a time looks at a room's helper and writes it: a helper emptied for what has ended must not
+/// be one just filled for what begins.
+async fn turn(io: Io<'_>, room_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let turn = crate::gate::lock(&TURNS)
+        .entry((io.store.id(), room_id.into()))
+        .or_default()
+        .clone();
+    turn.lock_owned().await
 }
 
 fn key(room_id: &str) -> String {
@@ -89,6 +104,11 @@ fn gas_s(io: Io<'_>, room_id: &str) -> Option<f64> {
 /// a run has the room to itself, but switches put on by hand can overlap: the longest of them counts.
 /// -> whether the helper took it. True without one.
 pub(crate) async fn arm(io: Io<'_>, room: &Room, secs: f64, what: Value) -> bool {
+    let _turn = turn(io, &room.id).await;
+    arm_now(io, room, secs, what).await
+}
+
+async fn arm_now(io: Io<'_>, room: &Room, secs: f64, what: Value) -> bool {
     let secs = by_hand_s(io, &room.id).map_or(secs, |s| secs.max(s));
     fill(io, room, secs, what).await
 }
@@ -141,9 +161,12 @@ async fn fill(io: Io<'_>, room: &Room, secs: f64, what: Value) -> bool {
 
 /// `arm`, before the first ON: nothing is open yet, so there is time to say that it failed.
 pub(crate) async fn arm_first(io: Io<'_>, room: &Room, secs: f64, what: Value) {
-    if arm(io, room, secs, what).await {
-        return;
+    if !arm(io, room, secs, what).await {
+        tell(io, room).await;
     }
+}
+
+async fn tell(io: Io<'_>, room: &Room) {
     let words = format!(
         "The helper {} could not be written, so Home Assistant would not close the water if this controller stopped \
          now. Check that it exists and takes 255 characters.",
@@ -155,6 +178,7 @@ pub(crate) async fn arm_first(io: Io<'_>, room: &Room, secs: f64, what: Value) {
 /// Before the CO2 valve opens, with its record written: a shot or a run that ends sooner has the helper
 /// right already.
 pub(crate) async fn arm_gas(io: Io<'_>, room: &Room, valve: &str) {
+    let turn = turn(io, &room.id).await;
     let Some(secs) = gas_s(io, &room.id) else {
         return;
     };
@@ -167,18 +191,23 @@ pub(crate) async fn arm_gas(io: Io<'_>, room: &Room, valve: &str) {
     if until.is_some_and(|t| (now..=end).contains(&t)) {
         return;
     }
-    arm_first(io, room, secs, json!({"kind": "co2", "valve": valve})).await;
+    let done = arm_now(io, room, secs, json!({"kind": "co2", "valve": valve})).await;
+    drop(turn);
+    if !done {
+        tell(io, room).await;
+    }
 }
 
 /// The CO2 valve that held the helper to its own, sooner time has shut: give the shot its time again.
 pub(crate) async fn extend(io: Io<'_>, room: &Room, secs: f64, what: Value) {
+    let _turn = turn(io, &room.id).await;
     let end = io.clock.now() + Span::seconds(secs as i64 - NEAR_S);
     let until = armed(io.store, &room.id)
         .ok()
         .flatten()
         .and_then(|a| a.until);
     if gas_s(io, &room.id).is_none() && until.is_some_and(|t| t < end) {
-        arm(io, room, secs, what).await;
+        arm_now(io, room, secs, what).await;
     }
 }
 
@@ -186,6 +215,7 @@ pub(crate) async fn extend(io: Io<'_>, room: &Room, secs: f64, what: Value) {
 /// only when all it switched on reads off. With something left, give it the time of that. Called wherever
 /// one may have gone, and on every pass, since a write can fail.
 pub(crate) async fn settle(io: Io<'_>, room_id: &str) -> Result<()> {
+    let _turn = turn(io, room_id).await;
     let Some(armed) = armed(io.store, room_id)? else {
         return Ok(());
     };

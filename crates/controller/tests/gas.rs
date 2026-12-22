@@ -308,3 +308,39 @@ async fn the_climate_is_run_between_the_shots_of_a_pass() {
     assert!(last - at < Duration::minutes(28), "not one pass");
     assert!((first..=last).contains(&on), "{on} {first} {last}");
 }
+
+#[tokio::test]
+async fn gas_opened_by_hand_as_a_shot_ends_keeps_its_watchdog() {
+    let mut beside = 0;
+    for n in 0..60 {
+        let sim = gassed(1);
+        with_helper(&sim);
+        (sim.store.update_room(ROOM, |r| r.climate.enabled = false)).unwrap();
+        sim.pass().await;
+        sim.s().yields = true;
+        let over = std::cell::Cell::new(false);
+        let shot = async {
+            sim.ctl.run_test_shot(ROOM, 1, 30).await.unwrap();
+            over.set(true);
+        };
+        let by_hand = async {
+            while !sim.s().is_on(&valve(1)) {
+                tokio::task::yield_now().await;
+            }
+            while sim.s().is_on(PUMP) {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..n {
+                tokio::task::yield_now().await;
+            }
+            beside += usize::from(!over.get());
+            let on = serde_json::from_value(serde_json::json!({"co2_injecting": true})).unwrap();
+            sim.ctl.apply_climate_command(ROOM, &on).await.unwrap();
+        };
+        tokio::join!(shot, by_hand);
+        assert!(sim.s().is_on(GAS));
+        let at = closes_at(&sim);
+        assert!(at.is_some_and(|t| t > sim.now()), "after {n}: {at:?}");
+    }
+    assert!(beside > 5, "{beside}");
+}

@@ -152,7 +152,9 @@ impl State {
             self.put(now, FULL, v);
         }
         if self.dev.contains_key(LEVEL) && !self.dead(LEVEL) {
-            let v = format!("{:.1}", self.tank_pct);
+            // In litres it is a tank of 200.
+            let litres = self.dev[LEVEL].unit.as_deref() == Some("L");
+            let v = format!("{:.1}", self.tank_pct * if litres { 2.0 } else { 1.0 });
             self.put(now, LEVEL, &v);
         }
         if self.dev.contains_key(WATTS) && !self.dead(WATTS) {

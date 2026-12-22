@@ -1,6 +1,6 @@
 //! What a pass reads. A reading that failed is None: nothing keeps yesterday's number in its place.
 use crate::Io;
-use crate::manifold::level_from_distance;
+use crate::manifold::{level_from_distance, level_from_sensor};
 use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{
     EC_FUSION, FusionRules, ProbeMethod, ProbeQuality, Quantity, ReadingFault, SENSOR_MAX_AGE_S,
@@ -117,16 +117,7 @@ pub async fn feed_and_tank(io: Io<'_>, room: &mut Room) {
     if mapped(&room.hardware.tank_level_entity) {
         let level = read(b, &room.hardware.tank_level_entity)
             .await
-            .and_then(|st| {
-                let v = st.as_f64()?;
-                match st.unit_of_measurement.as_deref().map(str::trim) {
-                    Some("L" | "l") if room.env.tank_capacity_l > 0.0 => {
-                        Some(v / room.env.tank_capacity_l * 100.0)
-                    }
-                    Some("L" | "l") => None,
-                    _ => Some(v),
-                }
-            });
+            .and_then(|st| level_from_sensor(&st, room.env.tank_capacity_l));
         levels.push(level.filter(|p| (-10.0..=130.0).contains(p)));
     }
     if mapped(&room.hardware.ultrasonic_tank_entity) {

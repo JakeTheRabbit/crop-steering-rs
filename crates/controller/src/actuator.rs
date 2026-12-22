@@ -887,12 +887,7 @@ pub async fn execute_shot(
     if !closed {
         latch(io, room, &format!("{} shot", zone.name), &left).await;
     }
-    if litres > 0.0 && mapped(&room.hardware.sump_power_entity) {
-        let at = ended.timestamp_millis() as f64 / 1000.0;
-        let _ = io
-            .store
-            .update_room(&room.id, |r| runoff::add_shot(&mut r.runoff, at, litres));
-    }
+    fed_the_sump(io, room, ended, litres);
 
     if shot.leaked {
         let ctx = manifold::Ctx {
@@ -1383,7 +1378,7 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
     if let Some((from, to)) = ran {
         let secs = ((to - from).num_milliseconds() as f64 / 1000.0).max(0.0);
         let settled = left.is_empty() && unsure.is_empty();
-        count_interrupted(io, &mut rec, secs, to, settled)?;
+        count_interrupted(io, &room, &mut rec, secs, to, settled)?;
     }
     if !left.is_empty() {
         latch(io, &room, "interrupted shot", &left).await;
@@ -1434,10 +1429,22 @@ async fn reconcile_one(io: Io<'_>, gate: &Gate, rec: ActiveShotRecord) -> Result
     Ok(())
 }
 
+/// Keep a shot's water for the sump's account, where there is one.
+fn fed_the_sump(io: Io<'_>, room: &Room, ended: DateTime<Utc>, litres: f64) {
+    if litres > 0.0 && mapped(&room.hardware.sump_power_entity) {
+        let at = ended.timestamp_millis() as f64 / 1000.0;
+        let add = |r: &mut Room| runoff::add_shot(&mut r.runoff, at, litres);
+        if let Err(e) = io.store.update_room(&room.id, add) {
+            error!(room = %room.id, error = %e, "a shot is missing from the sump's account");
+        }
+    }
+}
+
 /// Count the water of a shot whose end nobody saw, up to `ended`, and show it among the shots. `settled`:
 /// nothing of it is on any more.
 fn count_interrupted(
     io: Io<'_>,
+    room: &Room,
     rec: &mut ActiveShotRecord,
     secs: f64,
     ended: DateTime<Utc>,
@@ -1473,6 +1480,7 @@ fn count_interrupted(
                 },
             );
         })?;
+        fed_the_sump(io, room, ended, litres);
     } else {
         io.store.record_active_shot(rec)?;
     }

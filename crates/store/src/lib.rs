@@ -146,6 +146,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// The same for every clone of one store, and for no other that is open.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.conn).addr()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()

@@ -24,6 +24,7 @@ pub(crate) use run::boot_id;
 pub use run::request_stop;
 use run::{BLIND_S, CONFIRM_S, Plan, Run};
 pub use tank::level_from_distance;
+pub(crate) use tank::level_from_sensor;
 
 /// The mapped leak sensor reads wet.
 pub const LEAK_CODE: &str = "CS-321";

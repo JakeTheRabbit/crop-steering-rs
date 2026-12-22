@@ -449,6 +449,29 @@ async fn a_day_the_sump_was_watched_from_the_middle_gives_no_balance() {
 }
 
 #[tokio::test]
+async fn the_sump_is_told_of_the_water_of_an_interrupted_shot_once() {
+    for case in ["ended", "killed", "killed and stuck", "stuck"] {
+        let mut sim = Sim::new(1);
+        sump_room(&sim);
+        sim.until(t(1, 8, 0)).await;
+        if case.contains("stuck") {
+            sim.s().faults.insert(valve(1), Fault::WontClose);
+        }
+        if case.contains("killed") {
+            assert!(sim.killed_at(t(1, 8, 2), sim.pass()).await);
+            sim.restart();
+        }
+        sim.until(t(1, 8, 9)).await;
+        sim.s().faults.clear();
+        sim.until(t(1, 8, 15)).await;
+        let told: f64 = sim.room().runoff.shots.iter().map(|s| s[1]).sum();
+        let counted = sim.counted(1);
+        assert!(counted > 0.0);
+        assert!((told - counted).abs() < 0.05, "{case}: {told} of {counted}");
+    }
+}
+
+#[tokio::test]
 async fn sump_runs_are_counted_once_and_its_faults_are_told() {
     let sim = Sim::new(1);
     sump_room(&sim);

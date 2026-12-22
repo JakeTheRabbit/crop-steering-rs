@@ -1,6 +1,7 @@
 //! What the batch tank reads: its level, and whether it is full.
 use super::Ctx;
 use crop_steering_engine::{Quantity, UnitStatus, to_canonical};
+use crop_steering_ha::EntityState;
 use crop_steering_store::models::Room;
 
 /// Never pump or dose out of a tank at or below this, whatever the room's minimum says.
@@ -34,6 +35,20 @@ pub fn level_from_distance(mm: f64, full_mm: f64, empty_mm: f64) -> Option<f64> 
     PLAUSIBLE_PCT.contains(&pct).then_some(pct)
 }
 
+/// What the level sensor says, in percent: it reads percent, or litres of a tank whose size is set.
+pub(crate) fn level_from_sensor(st: &EntityState, capacity_l: f64) -> Option<f64> {
+    let value = st.as_f64()?;
+    let unit = st.unit_of_measurement.as_deref().map_or("", str::trim);
+    if matches!(unit, "" | "%") {
+        return Some(value);
+    }
+    let read = to_canonical(Quantity::Volume, value, Some(unit));
+    let ml = read
+        .value
+        .filter(|_| read.status == UnitStatus::Recognised && capacity_l > 0.0)?;
+    Some(ml / 1000.0 / capacity_l * 100.0)
+}
+
 /// The tank level read now, never the room's remembered one. Every mapped sensor must answer.
 pub(super) async fn level(ctx: Ctx<'_>, room: &Room) -> Level {
     if ctx.backend.is_demo() {
@@ -55,9 +70,8 @@ pub(super) async fn level(ctx: Ctx<'_>, room: &Room) -> Level {
     }
     if let Some(e) = &room.hardware.tank_level_entity {
         let pct = match ctx.backend.read_entity(e).await {
-            Ok(Some(st)) if percent_unit(st.unit_of_measurement.as_deref()) => {
-                st.as_f64().filter(|p| PLAUSIBLE_PCT.contains(p))
-            }
+            Ok(Some(st)) => level_from_sensor(&st, room.env.tank_capacity_l)
+                .filter(|p| PLAUSIBLE_PCT.contains(p)),
             _ => None,
         };
         match pct {
@@ -72,10 +86,6 @@ pub(super) async fn level(ctx: Ctx<'_>, room: &Room) -> Level {
         (Some(low), Some(high)) => Level::Pct { low, high },
         _ => Level::NotMapped,
     }
-}
-
-fn percent_unit(unit: Option<&str>) -> bool {
-    unit.is_none_or(|u| matches!(u.trim(), "" | "%"))
 }
 
 /// Whether the tank reads full. Either sensor saying full is enough; every mapped one must answer.
