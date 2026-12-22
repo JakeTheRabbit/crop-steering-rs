@@ -1,5 +1,6 @@
 //! What a pass reads. A reading that failed is None: nothing keeps yesterday's number in its place.
 use crate::Io;
+use crate::manifold::level_from_distance;
 use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{
     EC_FUSION, FusionRules, ProbeMethod, ProbeQuality, Quantity, ReadingFault, SENSOR_MAX_AGE_S,
@@ -111,8 +112,10 @@ pub async fn feed_and_tank(io: Io<'_>, room: &mut Room) {
         room.runtime.feed_ph_good_at = Some(now);
     }
 
-    let pct = if mapped(&room.hardware.tank_level_entity) {
-        read(b, &room.hardware.tank_level_entity)
+    // Every mapped sensor must answer, and the lowest one counts.
+    let mut levels = Vec::new();
+    if mapped(&room.hardware.tank_level_entity) {
+        let level = read(b, &room.hardware.tank_level_entity)
             .await
             .and_then(|st| {
                 let v = st.as_f64()?;
@@ -123,25 +126,24 @@ pub async fn feed_and_tank(io: Io<'_>, room: &mut Room) {
                     Some("L" | "l") => None,
                     _ => Some(v),
                 }
-            })
-    } else if mapped(&room.hardware.ultrasonic_tank_entity) {
-        let (full, empty) = (
-            room.manifold.ultrasonic_full_mm,
-            room.manifold.ultrasonic_empty_mm,
-        );
-        number(
+            });
+        levels.push(level.filter(|p| (-10.0..=130.0).contains(p)));
+    }
+    if mapped(&room.hardware.ultrasonic_tank_entity) {
+        let mm = number(
             b,
             &room.hardware.ultrasonic_tank_entity,
             Quantity::Distance,
             (0.0, 20_000.0),
         )
-        .await
-        .filter(|_| empty > full)
-        .map(|mm| (empty - mm) / (empty - full) * 100.0)
-    } else {
-        None
-    };
-    room.env.tank_level_pct = pct.filter(|p| (-10.0..=130.0).contains(p));
+        .await;
+        let m = &room.manifold;
+        levels.push(
+            mm.and_then(|mm| level_from_distance(mm, m.ultrasonic_full_mm, m.ultrasonic_empty_mm)),
+        );
+    }
+    let all: Option<Vec<f64>> = levels.into_iter().collect();
+    room.env.tank_level_pct = all.and_then(|l| l.into_iter().reduce(f64::min));
     room.env.tank_litres = room
         .env
         .tank_level_pct

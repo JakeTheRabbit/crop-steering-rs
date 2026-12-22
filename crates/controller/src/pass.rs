@@ -84,6 +84,38 @@ impl Owed {
             s.at.format("%Y%m%dT%H%M")
         )
     }
+
+    fn of(program: &TimerProgram, room: &Room, slot: PlannedIntent) -> Owed {
+        let late = slot.at + TIMER_OWED;
+        let expires = window_end(program, room, slot.at).map_or(late, |end| late.min(end));
+        Owed { slot, expires }
+    }
+
+    /// Bring the slot up to date with its program, which people change. -> why it is not given any more.
+    fn over(
+        &mut self,
+        store: &crop_steering_store::Store,
+        room: &Room,
+        now: DateTime<Utc>,
+    ) -> Result<Option<&'static str>> {
+        let at = self.slot.at;
+        let hours = (room.lights_on_hour, room.lights_off_hour);
+        let programs = store.list_timers(&room.id)?;
+        let still = programs
+            .iter()
+            .find(|p| p.id == self.slot.program_id)
+            .zip(room.tz().ok())
+            .and_then(|(p, tz)| {
+                let slots = project_intents(p, hours, tz, at, at + Duration::microseconds(1));
+                let mine = |s: &PlannedIntent| s.zone_id == self.slot.zone_id;
+                Some(Owed::of(p, room, slots.ok()?.into_iter().find(mine)?))
+            });
+        let Some(still) = still else {
+            return Ok(Some("its timer was changed or switched off meanwhile"));
+        };
+        *self = still;
+        Ok((now >= self.expires).then_some("its timer slot was not given in time"))
+    }
 }
 
 /// What one zone's pass came to.
@@ -1286,9 +1318,7 @@ fn timers(
                 }
             };
             for slot in slots.into_iter().filter(|s| on_timer(s.zone_id)) {
-                let late = slot.at + TIMER_OWED;
-                let expires = window_end(&program, room, slot.at).map_or(late, |end| late.min(end));
-                let owed = Owed { slot, expires };
+                let owed = Owed::of(&program, room, slot);
                 // A clock set back must not give the same slot twice.
                 let newer = mem
                     .owed
@@ -1300,13 +1330,14 @@ fn timers(
             }
         }
     }
-    mem.owed.retain(|id, o| {
-        let keep = now < o.expires;
-        if !keep {
-            warn!(room = %room.id, zone = id, at = %o.slot.at, "a timer slot was not given in time");
+    for (id, mut owed) in std::mem::take(&mut mem.owed) {
+        match owed.over(io.store, room, now)? {
+            Some(why) => {
+                warn!(room = %room.id, zone = id, at = %owed.slot.at, "a slot is not given: {why}")
+            }
+            None => _ = mem.owed.insert(id, owed),
         }
-        keep
-    });
+    }
     for z in zones
         .iter()
         .filter(|z| z.irrigation_mode == IrrigationMode::Timer)
@@ -1593,6 +1624,11 @@ async fn shoot_one(
     if held.is_none() && zone.live.phase != d.phase {
         held = Some("its phase was changed meanwhile".into());
     }
+    if held.is_none()
+        && let Some(owed) = &mut d.timer
+    {
+        held = (owed.over(io.store, &room, io.clock.now())?).map(String::from);
+    }
     let asked = d.timer.as_ref().map(|t| t.slot.duration_s);
     let sized = safety::size_shot(
         &room,
@@ -1693,6 +1729,12 @@ fn would_shoot(
         let Some(zone) = zones.iter().find(|z| z.id == id) else {
             continue;
         };
+        if let Some(owed) = d.timer.as_ref().filter(|o| at >= o.expires) {
+            io.store.mark_timer_fired(&owed.key())?;
+            d.blocked_by = Some("its timer slot was not given in time".into());
+            rows.push(d.row(room, zone, at, "held"));
+            continue;
+        }
         let asked = d.timer.as_ref().map(|t| t.slot.duration_s);
         let sized = match safety::size_shot(
             room,

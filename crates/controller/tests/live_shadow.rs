@@ -424,6 +424,31 @@ fn run_sump(sim: &Sim, at: chrono::DateTime<chrono::Utc>, min: i64) {
 }
 
 #[tokio::test]
+async fn a_day_the_sump_was_watched_from_the_middle_gives_no_balance() {
+    let sim = Sim::starting(1, t(1, 12, 0));
+    sim.store
+        .set_control_mode(ROOM, ControlMode::Live, "test")
+        .unwrap();
+    sump_room(&sim);
+    sim.until(t(1, 13, 0)).await;
+    let day = sim.room().runoff.day.unwrap();
+    assert_eq!(day.substrate_l, None, "noon is not lights-on: {day:?}");
+    sim.until(t(3, 7, 0)).await;
+    let book = sim.room().runoff;
+    let whole: Vec<bool> = (book.days.iter())
+        .map(|d| d.delta_substrate_l.is_some())
+        .collect();
+    assert_eq!(whole, [false, true], "{:?}", book.days);
+    // Away over lights-on: neither the day before nor the day after was measured at its edge.
+    sim.until(t(4, 5, 0)).await;
+    sim.clock.set(t(4, 9, 0));
+    sim.until(t(4, 10, 0)).await;
+    let book = sim.room().runoff;
+    assert_eq!(book.days.last().unwrap().delta_substrate_l, None);
+    assert_eq!(book.day.unwrap().substrate_l, None);
+}
+
+#[tokio::test]
 async fn sump_runs_are_counted_once_and_its_faults_are_told() {
     let sim = Sim::new(1);
     sump_room(&sim);

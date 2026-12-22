@@ -946,6 +946,142 @@ fn every_hour(sim: &Sim) {
     sim.store.upsert_timer(&program).unwrap();
 }
 
+/// Two zones on one program whose 10:00 slot is five minutes each, one after the other.
+async fn two_on_a_timer(window: crop_steering_engine::TimerWindow) -> Sim {
+    on_a_timer(Sim::new(2), window).await
+}
+
+async fn on_a_timer(sim: Sim, window: crop_steering_engine::TimerWindow) -> Sim {
+    every_hour(&sim);
+    sim.store
+        .update_zone(ROOM, 2, |z| z.irrigation_mode = IrrigationMode::Timer)
+        .unwrap();
+    let mut program = sim.store.list_timers(ROOM).unwrap().remove(0);
+    (program.zones, program.duration_s) = (vec![1, 2], 300.0);
+    program.window = window;
+    sim.store.upsert_timer(&program).unwrap();
+    sim.until(t(1, 9, 59)).await;
+    sim
+}
+
+fn from_ten(sim: &Sim) -> Vec<u32> {
+    let shots = sim.shots().into_iter();
+    shots
+        .filter(|s| s.at >= t(1, 10, 0))
+        .map(|s| s.zone_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_timer_switched_off_or_changed_meanwhile_gives_no_more() {
+    type Change = fn(&mut crop_steering_engine::TimerProgram);
+    let cases: [(&str, Option<Change>, usize); 5] = [
+        ("left alone", Some(|_| ()), 2),
+        ("switched off", Some(|p| p.active = false), 1),
+        ("deleted", None, 1),
+        ("zone taken out", Some(|p| p.zones = vec![1]), 1),
+        ("moved", Some(|p| p.interval_min = Some(45.0)), 1),
+    ];
+    for (what, change, given) in cases {
+        let sim = two_on_a_timer(crop_steering_engine::TimerWindow::LightsOn).await;
+        // While the first zone is watered.
+        sim.s().at(t(1, 10, 3), move |_, store| {
+            let mut p = store.list_timers(ROOM).unwrap().remove(0);
+            match change {
+                Some(change) => {
+                    change(&mut p);
+                    store.upsert_timer(&p).unwrap();
+                }
+                None => _ = store.delete_timer(&p.id).unwrap(),
+            }
+        });
+        sim.until(t(1, 10, 14)).await;
+        assert_eq!(from_ten(&sim).len(), given, "{what}");
+        sim.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn a_timer_slot_is_not_given_once_its_window_has_closed() {
+    for (to, given) in [("10:30", 2), ("10:04", 1)] {
+        let window = crop_steering_engine::TimerWindow::Custom {
+            from: "06:00".into(),
+            to: to.into(),
+        };
+        let sim = two_on_a_timer(window.clone()).await;
+        sim.until(t(1, 10, 20)).await;
+        assert_eq!(from_ten(&sim).len(), given, "a window to {to}");
+
+        let shadow = on_a_timer(Sim::shadow(2), window).await;
+        shadow.until(t(1, 10, 20)).await;
+        let would = [1, 2].into_iter().flat_map(|zone| shadow.rows(zone));
+        let would = would.filter(|r| r.at >= t(1, 10, 0) && r.outcome == "would_fire");
+        assert_eq!(would.count(), given, "in shadow, a window to {to}");
+    }
+}
+
+#[tokio::test]
+async fn a_slot_that_waits_for_the_pump_ends_with_its_timer() {
+    for off in [false, true] {
+        let sim = two_on_a_timer(crop_steering_engine::TimerWindow::LightsOn).await;
+        sim.store
+            .update_zone(ROOM, 2, |z| z.irrigation_mode = IrrigationMode::Steering)
+            .unwrap();
+        if off {
+            sim.s().at(t(1, 10, 2), |_, store| {
+                let mut p = store.list_timers(ROOM).unwrap().remove(0);
+                p.active = false;
+                store.upsert_timer(&p).unwrap();
+            });
+        }
+        // A test shot holds the pump past the slot.
+        let (shot, ()) = tokio::join!(sim.ctl.run_test_shot(ROOM, 2, 60), sim.until(t(1, 10, 5)));
+        shot.unwrap();
+        assert!(from_ten(&sim).len() == 1, "only the test shot so far");
+        sim.until(t(1, 10, 14)).await;
+        let timed = sim.shots().into_iter();
+        let timed = timed.filter(|s| s.at >= t(1, 10, 0) && s.kind == "timer");
+        assert_eq!(timed.count(), usize::from(!off), "switched off: {off}");
+        let refused = sim
+            .rows(1)
+            .into_iter()
+            .any(|r| r.kind == "timer" && r.at > t(1, 10, 3));
+        assert_eq!(refused, !off, "nothing is asked for once it is off");
+    }
+}
+
+#[tokio::test]
+async fn both_tank_sensors_must_answer_and_the_lower_one_counts() {
+    const DEPTH: &str = "sensor.demo_tank_mm";
+    for (what, depth, level, allowed) in [
+        ("both full", "300", "80", true),
+        ("distance reads empty", "1950", "80", false),
+        ("distance is dead", "unavailable", "80", false),
+        ("level reads empty", "300", "1", false),
+        ("level is dead", "300", "unavailable", false),
+    ] {
+        let sim = ready(1).await;
+        sim.store
+            .update_room(ROOM, |r| {
+                r.hardware.ultrasonic_tank_entity = Some(DEPTH.into());
+                (
+                    r.manifold.ultrasonic_full_mm,
+                    r.manifold.ultrasonic_empty_mm,
+                ) = (200.0, 2000.0);
+            })
+            .unwrap();
+        {
+            let mut s = sim.s();
+            s.put(DEPTH, depth);
+            s.unit(DEPTH, "mm");
+            s.put(TANK, level);
+        }
+        let shot = sim.ctl.run_test_shot(ROOM, 1, 30).await;
+        assert_eq!(shot.is_ok(), allowed, "{what}: {shot:?}");
+        assert_eq!(sim.given(1) > 0.0, allowed, "{what}");
+    }
+}
+
 #[tokio::test]
 async fn a_slot_the_clock_passes_twice_is_given_once() {
     for restart in [false, true] {

@@ -14,6 +14,9 @@ const RUNOFF_CHECK_S: f64 = 600.0;
 /// The first read of a room goes back this far; each one after overlaps the last by ten minutes.
 const FIRST_READ: Duration = Duration::hours(48);
 const OVERLAP_S: f64 = 600.0;
+/// The balance is looked at every ten minutes, or once the shots of a pass are done: later than this the
+/// substrate no longer holds what it held at lights-on.
+const DAY_EDGE: Duration = Duration::minutes(30);
 const FIT_EVERY: Duration = Duration::minutes(30);
 
 #[derive(Default)]
@@ -255,7 +258,12 @@ async fn balance(
     for unit in &units {
         ran.push(unit_runs(io, unit, since).await);
     }
-    let water = substrate_water(zones);
+    // The water at lights-on, which ends one day's balance and begins the next. Read long after, it is
+    // another time's: that day then has none.
+    let water = (start..=start + DAY_EDGE)
+        .contains(&now)
+        .then(|| substrate_water(zones))
+        .flatten();
     let mut closed = None;
     let saved = io.store.update_room(&room.id, |r| {
         let book = &mut r.runoff;

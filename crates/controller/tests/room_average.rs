@@ -224,6 +224,8 @@ async fn the_sump_balance_counts_the_water_each_zone_really_holds() {
         sim.store
             .update_room(ROOM, |r| {
                 r.hardware.sump_power_entity = Some(SUMP.into());
+                // The day began just now: its water is only known then.
+                r.lights_on_hour = 11.75;
                 r.runoff = Default::default();
             })
             .unwrap();
