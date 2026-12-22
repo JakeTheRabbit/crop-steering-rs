@@ -11,8 +11,6 @@ use crop_steering_store::Store;
 use crop_steering_store::models::Room;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tracing::{error, warn};
 
@@ -42,17 +40,10 @@ struct Armed {
     until: Option<DateTime<Utc>>,
 }
 
-type Turns = HashMap<(usize, String), Arc<tokio::sync::Mutex<()>>>;
-static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
-
 /// One at a time looks at a room's helper and writes it: a helper emptied for what has ended must not
 /// be one just filled for what begins.
 async fn turn(io: Io<'_>, room_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let turn = crate::gate::lock(&TURNS)
-        .entry((io.store.id(), room_id.into()))
-        .or_default()
-        .clone();
-    turn.lock_owned().await
+    crate::gate::alone(io.store, key(room_id)).await
 }
 
 fn key(room_id: &str) -> String {

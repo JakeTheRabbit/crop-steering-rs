@@ -1028,6 +1028,12 @@ impl Control<'_> {
 
     /// Open the CO2 valve: written down first, and shut again unless it reads open.
     async fn open_co2(&mut self, room: &Room, valve: &str, by_hand: bool) -> Result<bool> {
+        let turn = co2_turn(self.ctx, &self.room_id).await;
+        // Closed since this step looked, by a person or a limit: that is the later word.
+        let rest = load(self.ctx, &self.room_id)?.co2_rest_until;
+        if !by_hand && rest != self.rt.co2_rest_until {
+            return Ok(false);
+        }
         self.rt.co2 = Some(co2_open(valve, self.now, by_hand));
         save(self.ctx, &self.room_id, &mut self.rt)?;
         watchdog::arm_gas(self.ctx.io(), room, valve).await;
@@ -1037,6 +1043,7 @@ impl Control<'_> {
         ) {
             return Ok(true);
         }
+        drop(turn);
         self.close_co2("it did not read open").await?;
         Ok(false)
     }
@@ -1526,8 +1533,18 @@ fn co2_must_close(open: &Co2Open, room: &Room, now: DateTime<Utc>) -> Option<&'s
     }
 }
 
+/// The CO2 valve of a room is opened or shut by one at a time, from the record to the read-back: an ON
+/// still under way must not come after an OFF that has already taken its record away.
+async fn co2_turn(ctx: Ctx<'_>, room_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    crate::gate::alone(ctx.store, format!("co2:{room_id}")).await
+}
+
 /// Shut the CO2 valve and prove it. The record stays until it reads shut, and a person is told.
 async fn close_co2(ctx: Ctx<'_>, room_id: &str, rt: &mut Runtime, why: &str) -> Result<()> {
+    if rt.co2.is_none() {
+        return Ok(());
+    }
+    let _turn = co2_turn(ctx, room_id).await;
     let now = ctx.clock.now();
     let Some(open) = rt.co2.as_mut() else {
         return Ok(());

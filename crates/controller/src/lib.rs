@@ -17,6 +17,8 @@ mod sump;
 mod turns;
 mod watchdog;
 
+pub use sensing::calibrated;
+
 use actuator::Stopping;
 use anyhow::{Context, Result, bail};
 use crop_steering_ha::HardwareBackend;

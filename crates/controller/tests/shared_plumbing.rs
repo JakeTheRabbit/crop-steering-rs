@@ -424,6 +424,36 @@ async fn a_stop_all_next_door_ends_the_shot_it_takes_the_pump_from() {
 }
 
 #[tokio::test]
+async fn a_leak_next_door_ends_the_shot_it_takes_the_pump_from() {
+    let sim = Sim::new(1);
+    next_door(&sim);
+    // This controller runs both rooms.
+    (sim.store.set_control_mode(NEXT, ControlMode::Live, "test")).unwrap();
+    (sim.store.update_room(NEXT, |r| r.watering_enabled = false)).unwrap();
+    (sim.store
+        .update_room(ROOM, |r| r.hardware.sump_power_entity = Some(SUMP.into())))
+    .unwrap();
+    let at = first_valve().await + Duration::seconds(23);
+    let leak = async {
+        sim.wait(at).await;
+        sim.ctl.set_sump_leak(NEXT, true).await.unwrap();
+        assert!(!sim.s().is_on(PUMP) && !sim.s().is_on(MAIN));
+    };
+    tokio::join!(sim.until(at + Duration::minutes(2)), leak);
+    assert_eq!(sim.s().on_now(), Vec::<String>::new());
+    let shot = sim.shots().remove(0);
+    assert!(
+        shot.reason.contains("a leak in Next door"),
+        "{}",
+        shot.reason
+    );
+    assert!(shot.commanded_l < sim.given(1) + 5.0 * sim.zone(1).flow_lps());
+    sim.assert_counted();
+    let told: f64 = sim.room().runoff.shots.iter().map(|s| s[1]).sum();
+    assert!((told - shot.commanded_l).abs() < 0.05, "{told}");
+}
+
+#[tokio::test]
 async fn a_pump_the_other_controller_takes_up_the_second_it_is_let_go_stays_on() {
     let shot = async |from: Option<DateTime<Utc>>| {
         let sim = Sim::new(1);

@@ -11,7 +11,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use crop_steering_controller::mapping::Refused;
-use crop_steering_controller::{Controller, ai, climate, safety};
+use crop_steering_controller::{Controller, ai, calibrated, climate, manifold, safety};
 use crop_steering_engine::{
     Quantity, SteeringMode, SubstrateProfile, TimerProgram, TwinSampleInput, ZoneHealthRadar,
     ZoneParams, analyze_dryback, analyze_zone_radar, compute_two_point_calibration,
@@ -2948,6 +2948,15 @@ async fn sensor_history(
                 Some(q) => raw.and_then(|v| to_canonical(q, v, unit.as_deref()).value),
                 None => raw,
             };
+            // On the scale the room is run by.
+            let value = value.and_then(|v| match q.sensor.as_str() {
+                "feed_ec_entity" => Some(calibrated(v, &room.feed_ec_cal)),
+                "feed_ph_entity" => Some(calibrated(v, &room.feed_ph_cal)),
+                "tank_level_entity" => {
+                    manifold::level_from_sensor(v, unit.as_deref(), room.env.tank_capacity_l)
+                }
+                _ => Some(v),
+            });
             (value.is_none() || i % step == 0)
                 .then(|| json!({ "ts": at.timestamp_millis(), "value": value }))
         })

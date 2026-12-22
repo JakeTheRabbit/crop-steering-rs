@@ -745,6 +745,36 @@ async fn a_normal_stop_closes_what_is_on_and_the_next_start_waters_again() {
 }
 
 #[tokio::test]
+async fn a_feed_or_tank_graph_is_on_the_scale_the_room_is_run_by() {
+    let (ha, rig) = live().await;
+    let cal = json!({ "low_reference": 0.0, "low_measured": 0.0, "high_reference": 0.0, "high_measured": 0.0,
+        "slope": 1.1, "offset": 0.1, "valid": true, "note": "" });
+    rig.store
+        .update_room("room-a", |r| {
+            r.hardware.feed_ec_entity = Some("sensor.demo_a".into());
+            r.hardware.feed_ph_entity = Some("sensor.demo_b".into());
+            r.hardware.tank_level_entity = Some("sensor.demo_c".into());
+            r.feed_ec_cal = serde_json::from_value(cal.clone()).unwrap();
+            r.feed_ph_cal = serde_json::from_value(cal.clone()).unwrap();
+            r.env.tank_capacity_l = 200.0;
+        })
+        .unwrap();
+    for (sensor, entity, unit, raw, shown) in [
+        ("feed_ec_entity", "sensor.demo_a", "µS/cm", "2000", 2.3),
+        ("feed_ph_entity", "sensor.demo_b", "pH", "5.0", 5.6),
+        ("tank_level_entity", "sensor.demo_c", "L", "50", 25.0),
+    ] {
+        ha.set_with(entity, raw, json!({ "unit_of_measurement": unit }));
+        let at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        ha.with(|i| i.history.insert(entity.into(), vec![(at, raw.into())]));
+        let url = format!("/api/rooms/room-a/history?sensor={sensor}&hours=1");
+        let (_, body) = rig.ok("GET", &url, Value::Null).await;
+        let v = body["points"][0]["value"].as_f64().unwrap();
+        assert!((v - shown).abs() < 0.01, "{sensor}: {v}");
+    }
+}
+
+#[tokio::test]
 async fn a_graph_gets_what_was_recorded_and_a_gap_where_nothing_was() {
     let (ha, rig) = live().await;
     rig.store

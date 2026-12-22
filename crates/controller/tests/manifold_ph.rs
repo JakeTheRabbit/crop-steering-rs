@@ -310,6 +310,33 @@ fn a_batch_that_could_not_correct_its_ph_stays_locked() {
 }
 
 #[test]
+fn only_water_that_went_in_unlocks_the_ph() {
+    for (what, skip, level) in [
+        ("full tank dose", true, 100.0),
+        ("a refill of a full tank", false, 100.0),
+        ("a refill", false, 12.0),
+    ] {
+        let r = batch_moved("5.6", "2.8", 0.0);
+        let filled = r.get().manifold_state.tank_last_filled;
+        assert!(ledger(&r).ph.latch.is_some() && filled.is_some());
+        r.advance(3600);
+        r.hw.set_unit(EC, "0.4", "mS/cm");
+        r.hw.set(PH, "6.0");
+        r.hw.lock().tank_pct = level;
+        seq(&r, "batch_refill", skip).unwrap();
+        let watered = level < 100.0;
+        let now = r.get().manifold_state.tank_last_filled;
+        assert_eq!(now != filled, watered, "{what}");
+        r.edit(|x| x.manifold.ph_watch_enabled = true);
+        r.hw.set(PH, "5.6");
+        let before = r.hw.count("press button.demo_core_start");
+        minutes(&r, 8);
+        let gave = r.hw.count("press button.demo_core_start") - before;
+        assert_eq!(gave > 0, watered, "{what}");
+    }
+}
+
+#[test]
 fn a_ph_that_went_to_the_other_side_meanwhile_gets_no_dose() {
     let r = watched();
     r.hw.set(PH, "6.8");

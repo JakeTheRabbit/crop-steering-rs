@@ -23,8 +23,7 @@ mod tank;
 pub(crate) use run::boot_id;
 pub use run::request_stop;
 use run::{BLIND_S, CONFIRM_S, Plan, Run};
-pub use tank::level_from_distance;
-pub(crate) use tank::level_from_sensor;
+pub use tank::{level_from_distance, level_from_sensor};
 
 /// The mapped leak sensor reads wet.
 pub const LEAK_CODE: &str = "CS-321";
@@ -671,10 +670,6 @@ async fn batch(ctx: Ctx<'_>, room_id: &str, skip_fill: bool) -> Result<Room> {
         run.wait(f64::from(postmix)).await?;
         run.steps
             .push(format!("Mixed {postmix} s after the last dose"));
-        // Before the correction: a lock it ends in is this tank's, and holds until the next one.
-        let now = ctx.clock.now();
-        ctx.store
-            .update_room(room_id, |r| r.manifold_state.tank_last_filled = Some(now))?;
         ph::after_batch(&mut run).await?;
         run.stop_pump().await
     }
@@ -744,6 +739,7 @@ async fn fill(run: &mut Run<'_>) -> Result<()> {
             r.env.tank_litres = Some((0.98 * r.env.tank_capacity_l * 10.0).round() / 10.0);
             r.env.ultrasonic_mm = Some(r.manifold.ultrasonic_full_mm + 15.0);
             r.manifold_state.tank_full_sensor = true;
+            r.manifold_state.tank_last_filled = Some(ctx.clock.now());
         })?;
         run.steps.push("Tank filled (demo)".into());
         return Ok(());
@@ -1470,6 +1466,8 @@ pub(crate) async fn trip_leak(ctx: Ctx<'_>, room_id: &str) -> Result<Room> {
             .to_string()
     } else {
         let list = run::manifold_entities(ctx, &room)?;
+        let words = format!("a leak in {} switched its water off", room.name);
+        actuator::end_shots(ctx.store, room_id, &list, &words)?;
         let mut rec = run::manual_record(ctx, &room, "Sump leak stop", list.clone());
         rec.kind = "leak".into();
         ctx.store.record_active_sequence(&rec)?;

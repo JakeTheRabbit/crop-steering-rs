@@ -75,7 +75,8 @@ async fn live_number(
     (range.0..=range.1).contains(&v).then_some(v)
 }
 
-fn calibrated(v: f64, cal: &Option<TwoPointCalibration>) -> f64 {
+/// A feed reading as the room's calibration corrects it.
+pub fn calibrated(v: f64, cal: &Option<TwoPointCalibration>) -> f64 {
     match cal {
         Some(c) if c.valid => ((v * c.slope + c.offset) * 100.0).round() / 100.0,
         _ => v,
@@ -117,7 +118,10 @@ pub async fn feed_and_tank(io: Io<'_>, room: &mut Room) {
     if mapped(&room.hardware.tank_level_entity) {
         let level = read(b, &room.hardware.tank_level_entity)
             .await
-            .and_then(|st| level_from_sensor(&st, room.env.tank_capacity_l));
+            .and_then(|st| {
+                let unit = st.unit_of_measurement.as_deref();
+                level_from_sensor(st.as_f64()?, unit, room.env.tank_capacity_l)
+            });
         levels.push(level.filter(|p| (-10.0..=130.0).contains(p)));
     }
     if mapped(&room.hardware.ultrasonic_tank_entity) {

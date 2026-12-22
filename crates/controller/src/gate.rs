@@ -16,6 +16,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+type OneAtATime = HashMap<(usize, String), Arc<tokio::sync::Mutex<()>>>;
+static ONE_AT_A_TIME: LazyLock<Mutex<OneAtATime>> = LazyLock::new(Mutex::default);
+
+/// Wait until nobody else does `what` with this store, and keep it until the guard is dropped.
+pub(crate) async fn alone(store: &Store, what: String) -> tokio::sync::OwnedMutexGuard<()> {
+    let one = lock(&ONE_AT_A_TIME)
+        .entry((store.id(), what))
+        .or_default()
+        .clone();
+    one.lock_owned().await
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

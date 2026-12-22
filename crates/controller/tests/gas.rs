@@ -344,3 +344,35 @@ async fn gas_opened_by_hand_as_a_shot_ends_keeps_its_watchdog() {
     }
     assert!(beside > 5, "{beside}");
 }
+
+#[tokio::test]
+async fn gas_shut_by_hand_while_it_opens_is_shut_or_on_record() {
+    let hand = |on: bool| serde_json::from_value(serde_json::json!({"co2_injecting": on})).unwrap();
+    let mut shut = 0;
+    for n in 0..60 {
+        let sim = gassed(1);
+        with_helper(&sim);
+        (sim.store.update_room(ROOM, |r| r.climate.enabled = false)).unwrap();
+        sim.pass().await;
+        sim.s().yields = true;
+        let (on, off) = (hand(true), hand(false));
+        let open = sim.ctl.apply_climate_command(ROOM, &on);
+        let close = async {
+            for _ in 0..n {
+                tokio::task::yield_now().await;
+            }
+            sim.ctl.apply_climate_command(ROOM, &off).await
+        };
+        let _ = tokio::join!(open, close);
+        if sim.s().is_on(GAS) {
+            let kept: Value = (sim.store.get_runtime_state(&format!("climate:{ROOM}")))
+                .unwrap()
+                .unwrap();
+            assert!(kept["co2"].is_object(), "after {n}: open, unrecorded");
+            assert!(closes_at(&sim).is_some(), "after {n}: no watchdog");
+        } else {
+            shut += 1;
+        }
+    }
+    assert!(shut > 5, "{shut}");
+}

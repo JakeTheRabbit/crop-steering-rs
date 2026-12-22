@@ -1624,6 +1624,19 @@ pub async fn stop_all_room(
     stop_room(io, room_id, Stopping::All).await
 }
 
+/// Before a room and its plumbing are switched off: end its shots, and those of another room that lose
+/// their water with it, so none is counted that did not flow.
+pub(crate) fn end_shots(store: &Store, room_id: &str, off: &[String], why: &str) -> Result<()> {
+    for s in store.list_active_shots()? {
+        if (s.room_id == room_id || devices(&s).iter().any(|e| off.contains(e)))
+            && let Some(said) = lock(&LIVE).get_mut(&s.id)
+        {
+            said.get_or_insert_with(|| why.into());
+        }
+    }
+    Ok(())
+}
+
 /// What a stop of a room closes.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Stopping {
@@ -1689,14 +1702,7 @@ pub(crate) async fn stop_room(io: Io<'_>, room_id: &str, what: Stopping) -> Resu
             }
         }
     }
-    // A shot of another room on this plumbing loses its water now: end it, so none is counted.
-    for s in &shots {
-        if (s.room_id == room_id || devices(s).iter().any(|e| all.contains(e)))
-            && let Some(why) = lock(&LIVE).get_mut(&s.id)
-        {
-            why.get_or_insert_with(|| words.into());
-        }
-    }
+    end_shots(store, room_id, &all, words)?;
     if what != Stopping::All
         && let Some(other) = plumbing::other_valve(io, &room).await
     {

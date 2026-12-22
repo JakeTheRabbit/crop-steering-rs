@@ -1,7 +1,6 @@
 //! What the batch tank reads: its level, and whether it is full.
 use super::Ctx;
 use crop_steering_engine::{Quantity, UnitStatus, to_canonical};
-use crop_steering_ha::EntityState;
 use crop_steering_store::models::Room;
 
 /// Never pump or dose out of a tank at or below this, whatever the room's minimum says.
@@ -36,9 +35,8 @@ pub fn level_from_distance(mm: f64, full_mm: f64, empty_mm: f64) -> Option<f64> 
 }
 
 /// What the level sensor says, in percent: it reads percent, or litres of a tank whose size is set.
-pub(crate) fn level_from_sensor(st: &EntityState, capacity_l: f64) -> Option<f64> {
-    let value = st.as_f64()?;
-    let unit = st.unit_of_measurement.as_deref().map_or("", str::trim);
+pub fn level_from_sensor(value: f64, unit: Option<&str>, capacity_l: f64) -> Option<f64> {
+    let unit = unit.map_or("", str::trim);
     if matches!(unit, "" | "%") {
         return Some(value);
     }
@@ -70,7 +68,15 @@ pub(super) async fn level(ctx: Ctx<'_>, room: &Room) -> Level {
     }
     if let Some(e) = &room.hardware.tank_level_entity {
         let pct = match ctx.backend.read_entity(e).await {
-            Ok(Some(st)) => level_from_sensor(&st, room.env.tank_capacity_l)
+            Ok(Some(st)) => st
+                .as_f64()
+                .and_then(|v| {
+                    level_from_sensor(
+                        v,
+                        st.unit_of_measurement.as_deref(),
+                        room.env.tank_capacity_l,
+                    )
+                })
                 .filter(|p| PLAUSIBLE_PCT.contains(p)),
             _ => None,
         };
