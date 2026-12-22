@@ -400,6 +400,15 @@ async fn a_dosing_pump_is_added_edited_calibrated_and_removed_without_moving_any
     assert_eq!(status, StatusCode::OK, "{answer}");
     let p = list().remove(0);
     assert_eq!((p.id.as_str(), p.setup.max_ml), (id.as_str(), Some(150.0)));
+    // Both ways a pH correction can go have a pump to be given to.
+    for role in ["ph_up", "ph_down"] {
+        let mut edit = with("recipe_role", json!(role));
+        edit["calibrated_ml_per_s"] = json!(1.5);
+        edit["calibrated_at"] = json!(p.setup.calibrated_at);
+        let (status, answer) = rig.ok("PUT", &one, edit).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {answer}");
+        assert_eq!(list()[0].recipe_role.as_deref(), Some(role));
+    }
     assert_eq!(p.calibrated_ml_per_s, 1.5);
     let said: Vec<String> = (rig.store.list_changes(10).unwrap().into_iter())
         .map(|c| c.summary)

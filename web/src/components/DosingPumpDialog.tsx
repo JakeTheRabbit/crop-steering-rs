@@ -46,7 +46,7 @@ type NumberKey =
   | "stock_remaining_l"
   | "stock_capacity_l";
 
-const ROLES = ["balance", "core", "bloom", "grow", "fade", "cleanse", "ph_up"];
+const ROLES = ["balance", "core", "bloom", "grow", "fade", "cleanse", "ph_up", "ph_down"];
 
 const text = (v: string | number | null | undefined) => (v == null ? "" : String(v));
 
@@ -258,7 +258,7 @@ export function DosingPumpDialog({
               <option value="">None</option>
               {ROLES.map((r) => (
                 <option key={r} value={r}>
-                  {r === "ph_up" ? "pH up" : r[0].toUpperCase() + r.slice(1)}
+                  {r.startsWith("ph_") ? `pH ${r.slice(3)}` : r[0].toUpperCase() + r.slice(1)}
                 </option>
               ))}
             </select>

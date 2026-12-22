@@ -349,6 +349,8 @@ fn demo_dose(ctx: Ctx, room_id: &str, pump: &DosingPump, ml: f64) -> Result<()> 
     ctx.store.update_room(room_id, |r| {
         if role == "balance" || role == "ph_up" || pump.product.to_lowercase().contains("balance") {
             r.env.feed_ph = r.env.feed_ph.map(|ph| round((ph + 0.08).min(6.4)));
+        } else if role == "ph_down" {
+            r.env.feed_ph = r.env.feed_ph.map(|ph| round((ph - 0.08).max(5.0)));
         } else {
             r.env.feed_ec = r
                 .env

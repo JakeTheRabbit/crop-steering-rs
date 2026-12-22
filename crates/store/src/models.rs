@@ -1362,7 +1362,7 @@ pub struct DosingPump {
     pub power_entity: Option<String>,
     #[serde(default)]
     pub prime_active: bool,
-    /// Optional recipe role: "balance" | "core" | "bloom" | "grow" | "fade" | "cleanse" | "ph_up"
+    /// Optional recipe role: "balance" | "core" | "bloom" | "grow" | "fade" | "cleanse" | "ph_up" | "ph_down"
     #[serde(default)]
     pub recipe_role: Option<String>,
     /// Default batch dose volume (mL) for this pump during a full tank refill batch.

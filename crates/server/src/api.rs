@@ -1093,8 +1093,8 @@ struct PumpBody {
     stock_capacity_l: f64,
 }
 
-const PUMP_ROLES: [&str; 7] = [
-    "balance", "core", "bloom", "grow", "fade", "cleanse", "ph_up",
+const PUMP_ROLES: [&str; 8] = [
+    "balance", "core", "bloom", "grow", "fade", "cleanse", "ph_up", "ph_down",
 ];
 
 /// The pump a person described. The controller checks it against the rest of the plumbing and dates it.
