@@ -21,6 +21,13 @@ fn age_s(stamp: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
     Some((now - at.with_timezone(&Utc)).num_milliseconds() as f64 / 1000.0)
 }
 
+/// When it last reported, the same value or a new one.
+fn reported(st: &EntityState) -> Option<&str> {
+    (st.last_reported.as_deref())
+        .or(st.last_updated.as_deref())
+        .or(st.last_changed.as_deref())
+}
+
 pub(crate) fn changed_at(state: &EntityState) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(state.last_changed.as_deref()?)
         .ok()
@@ -50,8 +57,8 @@ async fn number(
     (range.0..=range.1).contains(&v).then_some(v)
 }
 
-/// A feed probe's number, or None once Home Assistant has had no new one for 20 minutes: a probe that
-/// stopped must not hold the gate open with its last value.
+/// A feed probe's number, or None once it has reported nothing for 20 minutes: a probe that stopped must
+/// not hold the gate open with its last value, and one that keeps sending the same value has not stopped.
 async fn live_number(
     io: Io<'_>,
     entity: &Option<String>,
@@ -59,10 +66,7 @@ async fn live_number(
     range: (f64, f64),
 ) -> Option<f64> {
     let st = read(io.backend, entity).await?;
-    let age = age_s(
-        st.last_updated.as_deref().or(st.last_changed.as_deref()),
-        io.clock.now(),
-    )?;
+    let age = age_s(reported(&st), io.clock.now())?;
     if !(-60.0..=SENSOR_MAX_AGE_S).contains(&age) {
         return None;
     }
@@ -254,12 +258,7 @@ async fn quantity(
         readings.push(TimedReading {
             entity_id: p.entity_id.clone(),
             value: p.last_value,
-            reported_age_s: stamp(|s| {
-                s.last_reported
-                    .as_deref()
-                    .or(s.last_updated.as_deref())
-                    .or(s.last_changed.as_deref())
-            }),
+            reported_age_s: stamp(reported),
             changed_age_s: stamp(|s| s.last_changed.as_deref()),
             ..Default::default()
         });

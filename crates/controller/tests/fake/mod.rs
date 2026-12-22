@@ -338,7 +338,7 @@ impl HardwareBackend for Fake {
             unit_of_measurement: d.unit.clone(),
             friendly_name: None,
             last_changed: Some(d.changed.to_rfc3339()),
-            last_updated: Some(d.reported.unwrap_or(now).to_rfc3339()),
+            last_updated: Some(d.changed.to_rfc3339()),
             last_reported: Some(d.reported.unwrap_or(now).to_rfc3339()),
         }))
     }

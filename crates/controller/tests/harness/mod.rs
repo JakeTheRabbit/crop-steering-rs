@@ -402,7 +402,7 @@ impl HardwareBackend for World {
                 unit_of_measurement: d.unit.map(Into::into),
                 friendly_name: None,
                 last_changed: Some(changed.to_rfc3339()),
-                last_updated: Some(d.reported.unwrap_or(now).to_rfc3339()),
+                last_updated: Some(changed.to_rfc3339()),
                 last_reported: Some(d.reported.unwrap_or(now).to_rfc3339()),
             }))
     }
