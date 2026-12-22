@@ -9,9 +9,10 @@ use crop_steering_engine::{
 };
 use crop_steering_store::Store;
 use crop_steering_store::models::{
-    AiDecision, AiPowers, AlertRule, ClimateControlConfig, DosingPump, GrowPlan, GrowPlanStage,
-    GrowRun, HardwareMapping, IrrigationMode, ManifoldConfig, ManifoldState, Room, RoomEnvironment,
-    RoomType, SequenceLogEntry, ShotEvent, SpotCheckRecord, Zone, ZoneLiveState, ZoneProbeMapping,
+    AiDecision, AiPowers, AlertRule, ClimateControlConfig, ControlMode, DosingPump, GrowPlan,
+    GrowPlanStage, GrowRun, HardwareMapping, IrrigationMode, ManifoldConfig, ManifoldState, Room,
+    RoomEnvironment, RoomType, SequenceLogEntry, ShotEvent, SpotCheckRecord, Zone, ZoneLiveState,
+    ZoneProbeMapping,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,55 +34,255 @@ impl DemoSimulator {
     pub fn new() -> Self {
         let mut states = HashMap::new();
         for (id, st, unit, name) in [
-            ("switch.f1_irrigation_pump", "off", None, "Flower 1 Main Pump"),
-            ("switch.f1_mainline_valve", "off", None, "Flower 1 Main Line Valve"),
-            ("switch.f1_waste_valve", "off", None, "Flower 1 Tank Waste Valve"),
-            ("switch.f1_zone_1_valve", "off", None, "Flower 1 Zone 1 Solenoid"),
-            ("switch.f1_zone_2_valve", "off", None, "Flower 1 Zone 2 Solenoid"),
-            ("switch.f1_zone_3_valve", "off", None, "Flower 1 Zone 3 Solenoid"),
-            ("switch.f1_zone_4_valve", "off", None, "Flower 1 Zone 4 Solenoid"),
-            ("sensor.f1_feed_ec", "2.65", Some("mS/cm"), "Flower 1 Feed Tank EC"),
-            ("sensor.f1_feed_ph", "5.88", Some("pH"), "Flower 1 Feed Tank pH"),
-            ("sensor.f1_tank_level", "76.0", Some("%"), "Flower 1 Feed Tank Level"),
-            ("sensor.f1_flow_meter", "1420.5", Some("L"), "Flower 1 Totalizer Flow Meter"),
-            ("sensor.f1_air_temp", "25.6", Some("°C"), "Flower 1 Air Temp"),
-            ("sensor.f1_leaf_temp", "24.2", Some("°C"), "Flower 1 IR Leaf Temp"),
-            ("sensor.f1_root_temp", "21.6", Some("°C"), "Flower 1 Root Zone Temp"),
-            ("sensor.f1_humidity", "60.5", Some("%"), "Flower 1 RH"),
-            ("sensor.f1_vpd", "1.29", Some("kPa"), "Flower 1 Air VPD"),
-            ("sensor.f1_leaf_vpd", "1.03", Some("kPa"), "Flower 1 Leaf VPD"),
-            ("sensor.f1_co2", "1340", Some("ppm"), "Flower 1 CO2 Sensor"),
-            ("sensor.f1_ppfd", "1040", Some("µmol/m²/s"), "Flower 1 Canopy PPFD"),
-            ("sensor.f1_dli", "44.9", Some("mol/m²/d"), "Flower 1 Daily Light Integral"),
-            ("sensor.f1_air_velocity", "0.58", Some("m/s"), "Flower 1 Canopy Air Velocity"),
-            ("climate.f1_mini_split_ac", "cool", None, "Flower 1 Mini-Split AC"),
-            ("humidifier.f1_dehu_primary", "on", None, "Flower 1 Quest Dehumidifier 1"),
-            ("switch.f1_dehu_secondary", "off", None, "Flower 1 Quest Dehumidifier 2"),
-            ("switch.f1_humidifier", "off", None, "Flower 1 Ultrasonic Humidifier"),
-            ("switch.f1_co2_solenoid", "off", None, "Flower 1 CO2 Regulator Solenoid"),
-            ("fan.f1_exhaust_vent", "15", Some("%"), "Flower 1 Exhaust Vent Fan"),
-            ("fan.f1_intake_vent", "12", Some("%"), "Flower 1 Filtered Intake Fan"),
-            ("fan.f1_canopy_circ", "65", Some("%"), "Flower 1 Canopy Circulation Fans"),
-            ("light.f1_canopy", "on", None, "Flower 1 Canopy LED Dimmer"),
-            ("input_text.f1_active_shot", "", None, "Flower 1 Dead-Man Watchdog Helper"),
-            ("switch.v1_irrigation_pump", "off", None, "Veg 1 Main Pump"),
-            ("switch.v1_zone_1_valve", "off", None, "Veg 1 Zone 1 Solenoid"),
-            ("switch.v1_zone_2_valve", "off", None, "Veg 1 Zone 2 Solenoid"),
-            ("sensor.v1_feed_ec", "2.10", Some("mS/cm"), "Veg 1 Feed Tank EC"),
-            ("sensor.v1_feed_ph", "5.95", Some("pH"), "Veg 1 Feed Tank pH"),
-            ("sensor.v1_tank_level", "84.0", Some("%"), "Veg 1 Feed Tank Level"),
-            ("sensor.v1_air_temp", "26.4", Some("°C"), "Veg 1 Air Temp"),
-            ("sensor.v1_leaf_temp", "25.1", Some("°C"), "Veg 1 IR Leaf Temp"),
-            ("sensor.v1_root_temp", "22.1", Some("°C"), "Veg 1 Root Zone Temp"),
-            ("sensor.v1_humidity", "68.0", Some("%"), "Veg 1 RH"),
-            ("sensor.v1_co2", "920", Some("ppm"), "Veg 1 CO2 Sensor"),
-            ("sensor.v1_ppfd", "520", Some("µmol/m²/s"), "Veg 1 Canopy PPFD"),
-            ("sensor.v1_air_velocity", "0.42", Some("m/s"), "Veg 1 Canopy Air Velocity"),
-            ("climate.v1_ac", "cool", None, "Veg 1 Room AC"),
-            ("humidifier.v1_dehu", "off", None, "Veg 1 Dehumidifier"),
-            ("switch.v1_humidifier", "on", None, "Veg 1 Humidifier"),
-            ("fan.v1_exhaust", "20", Some("%"), "Veg 1 Exhaust Vent"),
-            ("light.v1_canopy", "on", None, "Veg 1 Canopy Lights"),
+            ("switch.demo_pump", "off", None, "Flower A Main Pump"),
+            (
+                "switch.demo_main_line",
+                "off",
+                None,
+                "Flower A Main Line Valve",
+            ),
+            (
+                "switch.demo_waste_valve",
+                "off",
+                None,
+                "Flower A Tank Waste Valve",
+            ),
+            (
+                "switch.demo_zone_1_valve",
+                "off",
+                None,
+                "Flower A Zone 1 Solenoid",
+            ),
+            (
+                "switch.demo_zone_2_valve",
+                "off",
+                None,
+                "Flower A Zone 2 Solenoid",
+            ),
+            (
+                "switch.demo_zone_3_valve",
+                "off",
+                None,
+                "Flower A Zone 3 Solenoid",
+            ),
+            (
+                "switch.demo_zone_4_valve",
+                "off",
+                None,
+                "Flower A Zone 4 Solenoid",
+            ),
+            (
+                "sensor.demo_feed_ec",
+                "2.65",
+                Some("mS/cm"),
+                "Flower A Feed Tank EC",
+            ),
+            (
+                "sensor.demo_feed_ph",
+                "5.88",
+                Some("pH"),
+                "Flower A Feed Tank pH",
+            ),
+            (
+                "sensor.demo_tank_level",
+                "76.0",
+                Some("%"),
+                "Flower A Feed Tank Level",
+            ),
+            (
+                "sensor.demo_flow_meter",
+                "1420.5",
+                Some("L"),
+                "Flower A Totalizer Flow Meter",
+            ),
+            (
+                "sensor.demo_air_temp",
+                "25.6",
+                Some("°C"),
+                "Flower A Air Temp",
+            ),
+            (
+                "sensor.demo_leaf_temp",
+                "24.2",
+                Some("°C"),
+                "Flower A IR Leaf Temp",
+            ),
+            (
+                "sensor.demo_root_temp",
+                "21.6",
+                Some("°C"),
+                "Flower A Root Zone Temp",
+            ),
+            ("sensor.demo_humidity", "60.5", Some("%"), "Flower A RH"),
+            ("sensor.demo_vpd", "1.29", Some("kPa"), "Flower A Air VPD"),
+            (
+                "sensor.demo_leaf_vpd",
+                "1.03",
+                Some("kPa"),
+                "Flower A Leaf VPD",
+            ),
+            (
+                "sensor.demo_co2",
+                "1340",
+                Some("ppm"),
+                "Flower A CO2 Sensor",
+            ),
+            (
+                "sensor.demo_ppfd",
+                "1040",
+                Some("µmol/m²/s"),
+                "Flower A Canopy PPFD",
+            ),
+            (
+                "sensor.demo_dli",
+                "44.9",
+                Some("mol/m²/d"),
+                "Flower A Daily Light Integral",
+            ),
+            (
+                "sensor.demo_air_velocity",
+                "0.58",
+                Some("m/s"),
+                "Flower A Canopy Air Velocity",
+            ),
+            ("climate.demo_ac", "cool", None, "Flower A Mini-Split AC"),
+            (
+                "humidifier.demo_dehumidifier_1",
+                "on",
+                None,
+                "Flower A Dehumidifier 1",
+            ),
+            (
+                "switch.demo_dehumidifier_2",
+                "off",
+                None,
+                "Flower A Dehumidifier 2",
+            ),
+            (
+                "switch.demo_humidifier",
+                "off",
+                None,
+                "Flower A Ultrasonic Humidifier",
+            ),
+            (
+                "switch.demo_co2_solenoid",
+                "off",
+                None,
+                "Flower A CO2 Regulator Solenoid",
+            ),
+            (
+                "fan.demo_exhaust_vent",
+                "15",
+                Some("%"),
+                "Flower A Exhaust Vent Fan",
+            ),
+            (
+                "fan.demo_intake_vent",
+                "12",
+                Some("%"),
+                "Flower A Filtered Intake Fan",
+            ),
+            (
+                "fan.demo_canopy_circ",
+                "65",
+                Some("%"),
+                "Flower A Canopy Circulation Fans",
+            ),
+            (
+                "light.demo_canopy",
+                "on",
+                None,
+                "Flower A Canopy LED Dimmer",
+            ),
+            (
+                "input_text.demo_active_shot",
+                "",
+                None,
+                "Flower A Dead-Man Watchdog Helper",
+            ),
+            ("switch.demo_veg_pump", "off", None, "Veg A Main Pump"),
+            (
+                "switch.demo_veg_zone_1_valve",
+                "off",
+                None,
+                "Veg A Zone 1 Solenoid",
+            ),
+            (
+                "switch.demo_veg_zone_2_valve",
+                "off",
+                None,
+                "Veg A Zone 2 Solenoid",
+            ),
+            (
+                "sensor.demo_veg_feed_ec",
+                "2.10",
+                Some("mS/cm"),
+                "Veg A Feed Tank EC",
+            ),
+            (
+                "sensor.demo_veg_feed_ph",
+                "5.95",
+                Some("pH"),
+                "Veg A Feed Tank pH",
+            ),
+            (
+                "sensor.demo_veg_tank_level",
+                "84.0",
+                Some("%"),
+                "Veg A Feed Tank Level",
+            ),
+            (
+                "sensor.demo_veg_air_temp",
+                "26.4",
+                Some("°C"),
+                "Veg A Air Temp",
+            ),
+            (
+                "sensor.demo_veg_leaf_temp",
+                "25.1",
+                Some("°C"),
+                "Veg A IR Leaf Temp",
+            ),
+            (
+                "sensor.demo_veg_root_temp",
+                "22.1",
+                Some("°C"),
+                "Veg A Root Zone Temp",
+            ),
+            ("sensor.demo_veg_humidity", "68.0", Some("%"), "Veg A RH"),
+            (
+                "sensor.demo_veg_co2",
+                "920",
+                Some("ppm"),
+                "Veg A CO2 Sensor",
+            ),
+            (
+                "sensor.demo_veg_ppfd",
+                "520",
+                Some("µmol/m²/s"),
+                "Veg A Canopy PPFD",
+            ),
+            (
+                "sensor.demo_veg_air_velocity",
+                "0.42",
+                Some("m/s"),
+                "Veg A Canopy Air Velocity",
+            ),
+            ("climate.demo_veg_ac", "cool", None, "Veg A Room AC"),
+            (
+                "humidifier.demo_veg_dehumidifier",
+                "off",
+                None,
+                "Veg A Dehumidifier",
+            ),
+            ("switch.demo_veg_humidifier", "on", None, "Veg A Humidifier"),
+            (
+                "fan.demo_veg_exhaust",
+                "20",
+                Some("%"),
+                "Veg A Exhaust Vent",
+            ),
+            ("light.demo_veg_canopy", "on", None, "Veg A Canopy Lights"),
         ] {
             states.insert(
                 id.to_string(),
@@ -91,6 +292,7 @@ impl DemoSimulator {
                     unit_of_measurement: unit.map(String::from),
                     friendly_name: Some(name.to_string()),
                     last_changed: Some(Utc::now().to_rfc3339()),
+                    ..Default::default()
                 },
             );
         }
@@ -101,13 +303,15 @@ impl DemoSimulator {
 
     pub fn set_entity_value(&self, entity_id: &str, value: impl Into<String>, unit: Option<&str>) {
         let mut map = self.states.lock().unwrap();
-        let entry = map.entry(entity_id.to_string()).or_insert_with(|| EntityState {
-            entity_id: entity_id.to_string(),
-            state: String::new(),
-            unit_of_measurement: unit.map(String::from),
-            friendly_name: Some(entity_id.to_string()),
-            last_changed: None,
-        });
+        let entry = map
+            .entry(entity_id.to_string())
+            .or_insert_with(|| EntityState {
+                entity_id: entity_id.to_string(),
+                state: String::new(),
+                unit_of_measurement: unit.map(String::from),
+                friendly_name: Some(entity_id.to_string()),
+                ..Default::default()
+            });
         entry.state = value.into();
         entry.last_changed = Some(Utc::now().to_rfc3339());
     }
@@ -121,7 +325,10 @@ impl HardwareBackend for DemoSimulator {
 
     async fn read_entity(&self, entity_id: &str) -> Result<Option<EntityState>> {
         let map = self.states.lock().unwrap();
-        Ok(map.get(entity_id).cloned())
+        Ok(map.get(entity_id).cloned().map(|mut state| {
+            state.last_reported = Some(Utc::now().to_rfc3339());
+            state
+        }))
     }
 
     async fn set_switch_with_readback(&self, entity_id: &str, turn_on: bool) -> Result<bool> {
@@ -177,7 +384,11 @@ impl HardwareBackend for DemoSimulator {
     ) -> Result<()> {
         self.set_entity_value(
             entity_id,
-            if on && brightness_pct > 0 { "on" } else { "off" },
+            if on && brightness_pct > 0 {
+                "on"
+            } else {
+                "off"
+            },
             None,
         );
         Ok(())
@@ -233,17 +444,32 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
     }
 
     let now = Utc::now();
-    let flower_day_key =
-        crop_steering_engine::compute_photoperiod(now, 0, 6.0, 18.0, Some(true), Some(true), None)
-            .grow_day_key;
-    let veg_day_key =
-        crop_steering_engine::compute_photoperiod(now, 0, 4.0, 22.0, Some(true), Some(true), None)
-            .grow_day_key;
+    let demo_tz = "Etc/GMT".parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let flower_day_key = crop_steering_engine::compute_photoperiod(
+        now,
+        demo_tz,
+        6.0,
+        18.0,
+        Some(true),
+        Some(true),
+        None,
+    )
+    .grow_day_key;
+    let veg_day_key = crop_steering_engine::compute_photoperiod(
+        now,
+        demo_tz,
+        4.0,
+        22.0,
+        Some(true),
+        Some(true),
+        None,
+    )
+    .grow_day_key;
 
-    // ---- Room 1: Flower Room 1 (Rockwool, Week 5 Bulk, 4 Zones) ----
+    // ---- Room 1: Flower A (Rockwool, Week 5 Bulk, 4 Zones) ----
     let flower = Room {
         id: "flower-1".into(),
-        name: "Flower Room 1".into(),
+        name: "Flower A".into(),
         room_type: RoomType::Flower,
         active: true,
         watering_enabled: true,
@@ -270,7 +496,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         max_concurrent_zones: 1,
         max_flow_lph: Some(240.0),
         setpoint_max_step_per_day: 1.0,
-        notify_targets: vec!["notify.mobile_app_head_grower".into()],
+        notify_targets: vec!["notify.mobile_app_demo_phone".into()],
         feed_ph_cal: None,
         feed_ec_cal: None,
         ai_powers: AiPowers::default(),
@@ -301,10 +527,13 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 outcome: "ok".into(),
                 steps: vec![
                     "Isolated mainline + 4 table solenoids OFF".into(),
-                    "RO Fill Valve ON → Tank Full sensor confirmed (11m 20s) → Fill Valve OFF".into(),
-                    "Recirc (Relay 1-1) + Manifold Intake (Relay 2-4) ON (readback confirmed)".into(),
+                    "RO Fill Valve ON → Tank Full sensor confirmed (11m 20s) → Fill Valve OFF"
+                        .into(),
+                    "Recirc (Relay 1-1) + Manifold Intake (Relay 2-4) ON (readback confirmed)"
+                        .into(),
                     "Pump Power + Master ON → 286 W confirmed (>100 W min)".into(),
-                    "Dosed Balance (180 mL) → Core (480 mL) → Bloom (800 mL) → Cleanse (100 mL)".into(),
+                    "Dosed Balance (180 mL) → Core (480 mL) → Bloom (800 mL) → Cleanse (100 mL)"
+                        .into(),
                     "Post-mix 5 min → pH 5.88 / EC 2.65 mS/cm verified".into(),
                     "Pump OFF → Recirc & Manifold Intake OFF".into(),
                 ],
@@ -312,51 +541,52 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             ..Default::default()
         },
         hardware: HardwareMapping {
-            pump_entity: Some("switch.f1_irrigation_pump_master_switch".into()),
-            pump_power_switch_entity: Some("switch.pump_power_switch".into()),
-            pump_power_sensor_entity: Some("sensor.pump_power_switch_power".into()),
-            main_line_entity: Some("switch.espoe_irrigation_relay_1_2".into()),
-            recirc_valve_entity: Some("switch.espoe_irrigation_relay_1_1".into()),
-            manifold_intake_entity: Some("switch.espoe_irrigation_relay_2_4".into()),
-            fill_valve_entity: Some("switch.espoe_irrigation_relay_1_4".into()),
-            full_sensor_entity: Some("sensor.tank_sensor_tank_status".into()),
-            flush_valve_entity: Some("switch.espoe_irrigation_relay_2_2".into()),
-            waste_valve_entity: Some("switch.f1_waste_valve".into()),
-            feed_ec_entity: Some("sensor.f1_feed_ec".into()),
-            feed_ph_entity: Some("sensor.f1_feed_ph".into()),
-            feed_water_temp_entity: Some("sensor.aquapro_water_temp".into()),
-            tank_level_entity: Some("sensor.f1_tank_level".into()),
-            ultrasonic_tank_entity: Some("sensor.200l_ultransonic".into()),
-            flow_meter_entity: Some("sensor.f1_flow_meter".into()),
-            leak_sensor_entity: Some("binary_sensor.f1_sump_pump_leak_water_leak".into()),
-            lights_entity: Some("light.f1_canopy".into()),
-            air_temp_entity: Some("sensor.f1_air_temp".into()),
-            humidity_entity: Some("sensor.f1_humidity".into()),
+            pump_entity: Some("switch.demo_pump".into()),
+            pump_power_switch_entity: Some("switch.demo_pump_power".into()),
+            pump_power_sensor_entity: Some("sensor.demo_pump_watts".into()),
+            main_line_entity: Some("switch.demo_main_line".into()),
+            recirc_valve_entity: Some("switch.demo_recirc_valve".into()),
+            manifold_intake_entity: Some("switch.demo_manifold_intake".into()),
+            fill_valve_entity: Some("switch.demo_fill_valve".into()),
+            full_sensor_entity: Some("sensor.demo_tank_status".into()),
+            flush_valve_entity: Some("switch.demo_flush_valve".into()),
+            waste_valve_entity: Some("switch.demo_waste_valve".into()),
+            feed_ec_entity: Some("sensor.demo_feed_ec".into()),
+            feed_ph_entity: Some("sensor.demo_feed_ph".into()),
+            feed_water_temp_entity: Some("sensor.demo_water_temp".into()),
+            tank_level_entity: Some("sensor.demo_tank_level".into()),
+            ultrasonic_tank_entity: Some("sensor.demo_tank_distance".into()),
+            flow_meter_entity: Some("sensor.demo_flow_meter".into()),
+            leak_sensor_entity: Some("binary_sensor.demo_leak".into()),
+            lights_entity: Some("light.demo_canopy".into()),
+            air_temp_entity: Some("sensor.demo_air_temp".into()),
+            humidity_entity: Some("sensor.demo_humidity".into()),
             external_hold_entities: vec![],
-            watchdog_helper_entity: Some("input_text.f1_active_shot".into()),
-            keep_on_entities: vec!["switch.f1_exhuast_backup_sonoff".into()],
-            zigbee_bridge_entity: Some("binary_sensor.zigbee2mqtt_running".into()),
-            leaf_temp_entity: Some("sensor.f1_leaf_temp".into()),
-            root_temp_entity: Some("sensor.f1_root_temp".into()),
-            co2_entity: Some("sensor.f1_co2".into()),
-            co2_secondary_entity: Some("sensor.f1_scd410_back_left_co2".into()),
-            ppfd_entity: Some("sensor.f1_ppfd".into()),
-            dli_entity: Some("sensor.f1_dli".into()),
-            air_velocity_entity: Some("sensor.f1_air_velocity".into()),
-            vpd_entity: Some("sensor.f1_vpd".into()),
-            leaf_vpd_entity: Some("sensor.f1_leaf_vpd".into()),
+            watchdog_helper_entity: Some("input_text.demo_active_shot".into()),
+            keep_on_entities: vec!["switch.demo_exhaust_backup".into()],
+            zigbee_bridge_entity: Some("binary_sensor.demo_zigbee_bridge".into()),
+            leaf_temp_entity: Some("sensor.demo_leaf_temp".into()),
+            root_temp_entity: Some("sensor.demo_root_temp".into()),
+            co2_entity: Some("sensor.demo_co2".into()),
+            co2_secondary_entity: Some("sensor.demo_co2_second".into()),
+            ppfd_entity: Some("sensor.demo_ppfd".into()),
+            dli_entity: Some("sensor.demo_dli".into()),
+            air_velocity_entity: Some("sensor.demo_air_velocity".into()),
+            vpd_entity: Some("sensor.demo_vpd".into()),
+            leaf_vpd_entity: Some("sensor.demo_leaf_vpd".into()),
             dew_point_entity: None,
-            ac_climate_entity: Some("climate.f1_mini_split_ac".into()),
+            ac_climate_entity: Some("climate.demo_ac".into()),
             heater_entity: None,
-            dehumidifier_1_entity: Some("humidifier.f1_dehu_primary".into()),
-            dehumidifier_2_entity: Some("switch.f1_dehu_secondary".into()),
-            humidifier_entity: Some("switch.f1_humidifier".into()),
-            co2_valve_entity: Some("switch.f1_co2_solenoid".into()),
-            ceiling_vent_entity: Some("switch.f1_ceiling_vents_control".into()),
-            exhaust_fan_entity: Some("fan.f1_exhaust_vent".into()),
-            intake_fan_entity: Some("fan.f1_intake_vent".into()),
-            circ_fan_entity: Some("fan.f1_canopy_circ".into()),
-            light_dimmer_entity: Some("light.f1_canopy".into()),
+            dehumidifier_1_entity: Some("humidifier.demo_dehumidifier_1".into()),
+            dehumidifier_2_entity: Some("switch.demo_dehumidifier_2".into()),
+            humidifier_entity: Some("switch.demo_humidifier".into()),
+            co2_valve_entity: Some("switch.demo_co2_solenoid".into()),
+            ceiling_vent_entity: Some("switch.demo_ceiling_vent".into()),
+            exhaust_fan_entity: Some("fan.demo_exhaust_vent".into()),
+            intake_fan_entity: Some("fan.demo_intake_vent".into()),
+            circ_fan_entity: Some("fan.demo_canopy_circ".into()),
+            light_dimmer_entity: Some("light.demo_canopy".into()),
+            ..Default::default()
         },
         env: RoomEnvironment {
             air_temp_c: Some(27.0),
@@ -396,14 +626,49 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             zigbee_bridge_online: Some(true),
         },
         last_heartbeat: now,
+        timezone: "Etc/GMT".into(),
+        // The simulator is the only equipment here, so the demo waters.
+        control_mode: ControlMode::Live,
+        options: Default::default(),
+        runtime: Default::default(),
+        runoff: Default::default(),
+        loaded: Default::default(),
     };
     store.upsert_room(&flower)?;
+    store.set_control_mode(&flower.id, ControlMode::Live, "Demo room")?;
 
     let flower_zones = [
-        (1u32, "Table A · Permanent Marker", 66.2, 4.9, Phase::P2, 7.2, 6, 18.0),
-        (2u32, "Table B · Permanent Marker", 65.1, 5.4, Phase::P2, 6.8, 5, 32.0),
+        (
+            1u32,
+            "Table A · Permanent Marker",
+            66.2,
+            4.9,
+            Phase::P2,
+            7.2,
+            6,
+            18.0,
+        ),
+        (
+            2u32,
+            "Table B · Permanent Marker",
+            65.1,
+            5.4,
+            Phase::P2,
+            6.8,
+            5,
+            32.0,
+        ),
         (3u32, "Table C · Zoap", 64.4, 6.3, Phase::P2, 5.9, 5, 48.0),
-        (4u32, "Table D · Cap Junky", 68.1, 4.5, Phase::P1, 4.1, 3, 12.0),
+        (
+            4u32,
+            "Table D · Cap Junky",
+            68.1,
+            4.5,
+            Phase::P1,
+            4.1,
+            3,
+            12.0,
+        ),
     ];
 
     for (zid, zname, vwc, ec, phase, daily_l, shots, min_since) in flower_zones {
@@ -456,11 +721,11 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             substrate_l_per_plant: 4.0,
             drippers_per_plant: 2,
             dripper_flow_lph: 1.2,
-            valve_entity: Some(format!("switch.f1_irrigation_relays_relay_{zid}")),
-            flush_valve_entity: Some(format!("switch.f1_table_{zid}_flush_valve")),
+            valve_entity: Some(format!("switch.demo_zone_{zid}_valve")),
+            flush_valve_entity: Some(format!("switch.demo_zone_{zid}_flush_valve")),
             probes: vec![
                 ZoneProbeMapping {
-                    entity_id: format!("sensor.f1_z{zid}_teros_1_vwc"),
+                    entity_id: format!("sensor.demo_zone_{zid}_probe_1_vwc"),
                     kind: "vwc".into(),
                     offset: 0.0,
                     last_value: Some(vwc + 0.3),
@@ -469,7 +734,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                     recent_values: vec![vwc + 0.6, vwc + 0.4, vwc + 0.3],
                 },
                 ZoneProbeMapping {
-                    entity_id: format!("sensor.f1_z{zid}_teros_2_vwc"),
+                    entity_id: format!("sensor.demo_zone_{zid}_probe_2_vwc"),
                     kind: "vwc".into(),
                     offset: 0.0,
                     last_value: Some(vwc - 0.3),
@@ -478,7 +743,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                     recent_values: vec![vwc, vwc - 0.1, vwc - 0.3],
                 },
                 ZoneProbeMapping {
-                    entity_id: format!("sensor.f1_z{zid}_teros_1_ec"),
+                    entity_id: format!("sensor.demo_zone_{zid}_probe_1_ec"),
                     kind: "ec".into(),
                     offset: 0.0,
                     last_value: Some(ec),
@@ -542,7 +807,9 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 ec_pid_prev_error: 0.0,
                 ec_offset: 0.0,
                 last_suggestion: Some(suggestion),
+                ..ZoneLiveState::demo()
             },
+            loaded: Default::default(),
         };
         store.upsert_zone(&zone)?;
 
@@ -551,7 +818,12 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             let hour_offset = (72 - i) as f64 / 3.0;
             let (hist_phase, hist_lights, base_vwc, base_ec) = if hour_offset < 9.0 {
                 let drop = hour_offset * 1.9;
-                (Phase::P3, false, (70.0 - drop).max(52.0), ec + 0.5 - hour_offset * 0.04)
+                (
+                    Phase::P3,
+                    false,
+                    (70.0 - drop).max(52.0),
+                    ec + 0.5 - hour_offset * 0.04,
+                )
             } else if hour_offset < 11.0 {
                 let drop = (hour_offset - 9.0) * 1.2;
                 (Phase::P0, true, 52.5 - drop, ec + 0.3)
@@ -560,7 +832,12 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 (Phase::P1, true, 50.5 + prog * 20.0, ec + 0.4 - prog * 0.5)
             } else {
                 let saw = ((hour_offset * 1.7 + zid as f64).sin()) * 2.3;
-                (Phase::P2, true, (vwc + saw).clamp(58.0, 71.0), ec + saw * -0.08)
+                (
+                    Phase::P2,
+                    true,
+                    (vwc + saw).clamp(58.0, 71.0),
+                    ec + saw * -0.08,
+                )
             };
             store.append_telemetry(
                 &flower.id,
@@ -653,12 +930,66 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
     })?;
 
     for (pid, pname, prod, role, rem, cap, rate, batch_ml) in [
-        ("dose-f1-bal", "Pump 7 · Balance", "Athena Balance (pH Up)", "balance", 17.8, 20.0, 45.0, 180.0),
-        ("dose-f1-core", "Pump 3 · Core", "Athena Pro Core", "core", 14.5, 20.0, 120.0, 480.0),
-        ("dose-f1-bloom", "Pump 2 · Bloom", "Athena Pro Bloom", "bloom", 11.2, 20.0, 200.0, 800.0),
-        ("dose-f1-fade", "Pump 4 · Fade", "Athena Fade (Ripen)", "fade", 18.6, 20.0, 160.0, 640.0),
-        ("dose-f1-grow", "Pump 5 · Grow", "Athena Pro Grow", "grow", 15.2, 20.0, 120.0, 480.0),
-        ("dose-f1-cln", "Pump 6 · Cleanse", "Athena Cleanse", "cleanse", 16.0, 20.0, 25.0, 100.0),
+        (
+            "demo-dose-bal",
+            "Pump 7 · Balance",
+            "Athena Balance (pH Up)",
+            "balance",
+            17.8,
+            20.0,
+            45.0,
+            180.0,
+        ),
+        (
+            "demo-dose-core",
+            "Pump 3 · Core",
+            "Athena Pro Core",
+            "core",
+            14.5,
+            20.0,
+            120.0,
+            480.0,
+        ),
+        (
+            "demo-dose-bloom",
+            "Pump 2 · Bloom",
+            "Athena Pro Bloom",
+            "bloom",
+            11.2,
+            20.0,
+            200.0,
+            800.0,
+        ),
+        (
+            "demo-dose-fade",
+            "Pump 4 · Fade",
+            "Athena Fade (Ripen)",
+            "fade",
+            18.6,
+            20.0,
+            160.0,
+            640.0,
+        ),
+        (
+            "demo-dose-grow",
+            "Pump 5 · Grow",
+            "Athena Pro Grow",
+            "grow",
+            15.2,
+            20.0,
+            120.0,
+            480.0,
+        ),
+        (
+            "demo-dose-cln",
+            "Pump 6 · Cleanse",
+            "Athena Cleanse",
+            "cleanse",
+            16.0,
+            20.0,
+            25.0,
+            100.0,
+        ),
     ] {
         store.upsert_dosing_pump(&DosingPump {
             id: pid.into(),
@@ -676,6 +1007,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             stock_capacity_l: cap,
             target_ml_per_100l: rate,
             last_dose_at: Some(now - Duration::hours(5)),
+            setup: Default::default(),
         })?;
     }
 
@@ -685,7 +1017,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             let t = now - Duration::minutes((71 - i) * 20);
             let hour_offset = i as f64 / 3.0;
             let (g_vwc, g_ec) = if hour_offset < 9.0 {
-                ((70.2 - hour_offset * 1.95).max(52.4), 5.15 - hour_offset * 0.03)
+                (
+                    (70.2 - hour_offset * 1.95).max(52.4),
+                    5.15 - hour_offset * 0.03,
+                )
             } else if hour_offset < 11.0 {
                 (52.4 - (hour_offset - 9.0) * 1.1, 5.2)
             } else if hour_offset < 14.0 {
@@ -741,7 +1076,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
 
     // Seed manual handheld runoff spot-checks for Floor Mode & Radar drift verification
     store.record_spot_check(&SpotCheckRecord {
-        id: "spot-f1-z1".into(),
+        id: "spot-z1".into(),
         room_id: flower.id.clone(),
         zone_id: 1,
         zone_name: "Table A · Permanent Marker".into(),
@@ -751,10 +1086,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         runoff_pct: Some(11.5),
         inline_ec_at_time: Some(4.90),
         drift_ec: Some(0.05),
-        note: "Clean runoff, Teros probe matches Bluelab pen within 0.05 mS.".into(),
+        note: "Clean runoff, probe matches handheld meter within 0.05 mS.".into(),
     })?;
     store.record_spot_check(&SpotCheckRecord {
-        id: "spot-f1-z3".into(),
+        id: "spot-z3".into(),
         room_id: flower.id.clone(),
         zone_id: 3,
         zone_name: "Table C · Zoap".into(),
@@ -767,10 +1102,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         note: "Handheld reads 0.90 mS lower than inline probe — check pin seating on slab.".into(),
     })?;
 
-    // ---- Room 2: Veg Room 1 (Coco, 2 Zones) ----
+    // ---- Room 2: Veg A (Coco, 2 Zones) ----
     let veg = Room {
         id: "veg-1".into(),
-        name: "Veg Room 1".into(),
+        name: "Veg A".into(),
         room_type: RoomType::Veg,
         active: true,
         watering_enabled: true,
@@ -821,23 +1156,23 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         },
         manifold_state: ManifoldState::default(),
         hardware: HardwareMapping {
-            pump_entity: Some("switch.v1_irrigation_pump".into()),
-            feed_ec_entity: Some("sensor.v1_feed_ec".into()),
-            feed_ph_entity: Some("sensor.v1_feed_ph".into()),
-            tank_level_entity: Some("sensor.v1_tank_level".into()),
-            lights_entity: Some("light.v1_canopy".into()),
-            air_temp_entity: Some("sensor.v1_air_temp".into()),
-            humidity_entity: Some("sensor.v1_humidity".into()),
-            leaf_temp_entity: Some("sensor.v1_leaf_temp".into()),
-            root_temp_entity: Some("sensor.v1_root_temp".into()),
-            co2_entity: Some("sensor.v1_co2".into()),
-            ppfd_entity: Some("sensor.v1_ppfd".into()),
-            air_velocity_entity: Some("sensor.v1_air_velocity".into()),
-            ac_climate_entity: Some("climate.v1_ac".into()),
-            dehumidifier_1_entity: Some("humidifier.v1_dehu".into()),
-            humidifier_entity: Some("switch.v1_humidifier".into()),
-            exhaust_fan_entity: Some("fan.v1_exhaust".into()),
-            light_dimmer_entity: Some("light.v1_canopy".into()),
+            pump_entity: Some("switch.demo_veg_pump".into()),
+            feed_ec_entity: Some("sensor.demo_veg_feed_ec".into()),
+            feed_ph_entity: Some("sensor.demo_veg_feed_ph".into()),
+            tank_level_entity: Some("sensor.demo_veg_tank_level".into()),
+            lights_entity: Some("light.demo_veg_canopy".into()),
+            air_temp_entity: Some("sensor.demo_veg_air_temp".into()),
+            humidity_entity: Some("sensor.demo_veg_humidity".into()),
+            leaf_temp_entity: Some("sensor.demo_veg_leaf_temp".into()),
+            root_temp_entity: Some("sensor.demo_veg_root_temp".into()),
+            co2_entity: Some("sensor.demo_veg_co2".into()),
+            ppfd_entity: Some("sensor.demo_veg_ppfd".into()),
+            air_velocity_entity: Some("sensor.demo_veg_air_velocity".into()),
+            ac_climate_entity: Some("climate.demo_veg_ac".into()),
+            dehumidifier_1_entity: Some("humidifier.demo_veg_dehumidifier".into()),
+            humidifier_entity: Some("switch.demo_veg_humidifier".into()),
+            exhaust_fan_entity: Some("fan.demo_veg_exhaust".into()),
+            light_dimmer_entity: Some("light.demo_veg_canopy".into()),
             ..Default::default()
         },
         env: RoomEnvironment {
@@ -871,15 +1206,35 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             light_dimmer_pct: 65,
             feed_water_temp_c: Some(21.2),
             mold_risk_pct: Some(crop_steering_engine::compute_mold_risk_index(26.4, 68.0)),
-            ..Default::default()
+            ..RoomEnvironment::demo()
         },
         last_heartbeat: now,
+        timezone: "Etc/GMT".into(),
+        // The simulator is the only equipment here, so the demo waters.
+        control_mode: ControlMode::Live,
+        options: Default::default(),
+        runtime: Default::default(),
+        runoff: Default::default(),
+        loaded: Default::default(),
     };
     store.upsert_room(&veg)?;
+    store.set_control_mode(&veg.id, ControlMode::Live, "Demo room")?;
 
     for (zid, zname, vwc, ec, mode) in [
-        (1u32, "Bench 1 · Mothers", 57.5, 3.1, IrrigationMode::Steering),
-        (2u32, "Bench 2 · Clones & Teen", 59.2, 2.8, IrrigationMode::Timer),
+        (
+            1u32,
+            "Bench 1 · Mothers",
+            57.5,
+            3.1,
+            IrrigationMode::Steering,
+        ),
+        (
+            2u32,
+            "Bench 2 · Clones & Teen",
+            59.2,
+            2.8,
+            IrrigationMode::Timer,
+        ),
     ] {
         let params = SubstrateProfile::Coco.default_params();
         let snap = ZoneSnapshot {
@@ -913,10 +1268,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             substrate_l_per_plant: 7.5,
             drippers_per_plant: 2,
             dripper_flow_lph: 1.2,
-            valve_entity: Some(format!("switch.v1_zone_{zid}_valve")),
+            valve_entity: Some(format!("switch.demo_veg_zone_{zid}_valve")),
             flush_valve_entity: None,
             probes: vec![ZoneProbeMapping {
-                entity_id: format!("sensor.v1_z{zid}_vwc"),
+                entity_id: format!("sensor.demo_veg_zone_{zid}_vwc"),
                 kind: "vwc".into(),
                 offset: 0.0,
                 last_value: Some(vwc),
@@ -963,8 +1318,9 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
                 next_shot_l: 4.5,
                 next_shot_s: 180,
                 valve_open: false,
-                ..Default::default()
+                ..ZoneLiveState::demo()
             },
+            loaded: Default::default(),
         };
         store.upsert_zone(&zone)?;
 
@@ -999,10 +1355,10 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         start_at: None,
     })?;
 
-    // ---- Room 3: Drying & Curing Vault (DryCure Room Mode — 60/60 climate & Mold Risk, no irrigation) ----
-    let dry_vault = Room {
-        id: "dry-vault-1".into(),
-        name: "Drying Vault".into(),
+    // ---- Room 3: Dry Room (DryCure — 60/60 climate & Mold Risk, no irrigation) ----
+    let dry_room = Room {
+        id: "dry-1".into(),
+        name: "Dry Room".into(),
         room_type: RoomType::DryCure,
         active: true,
         watering_enabled: false,
@@ -1029,7 +1385,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         max_concurrent_zones: 0,
         max_flow_lph: None,
         setpoint_max_step_per_day: 1.0,
-        notify_targets: vec!["notify.mobile_app_head_grower".into()],
+        notify_targets: vec!["notify.mobile_app_demo_phone".into()],
         feed_ph_cal: None,
         feed_ec_cal: None,
         ai_powers: AiPowers::default(),
@@ -1052,12 +1408,12 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         manifold: ManifoldConfig::default(),
         manifold_state: ManifoldState::default(),
         hardware: HardwareMapping {
-            air_temp_entity: Some("sensor.drying_vault_scd41_enviii_atom_temperature_env_iii".into()),
-            humidity_entity: Some("sensor.drying_vault_scd41_enviii_atom_humidity_env_iii".into()),
-            co2_entity: Some("sensor.drying_vault_scd41_co2".into()),
-            ac_climate_entity: Some("climate.dryingroom_vault_ac".into()),
-            dehumidifier_1_entity: Some("humidifier.drying_vault_dehu".into()),
-            circ_fan_entity: Some("fan.drying_vault_circ".into()),
+            air_temp_entity: Some("sensor.demo_dry_air_temp".into()),
+            humidity_entity: Some("sensor.demo_dry_humidity".into()),
+            co2_entity: Some("sensor.demo_dry_co2".into()),
+            ac_climate_entity: Some("climate.demo_dry_ac".into()),
+            dehumidifier_1_entity: Some("humidifier.demo_dry_dehumidifier".into()),
+            circ_fan_entity: Some("fan.demo_dry_circ_fan".into()),
             ..Default::default()
         },
         env: RoomEnvironment {
@@ -1098,8 +1454,16 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
             zigbee_bridge_online: Some(true),
         },
         last_heartbeat: now,
+        timezone: "Etc/GMT".into(),
+        // The simulator is the only equipment here, so the demo waters.
+        control_mode: ControlMode::Live,
+        options: Default::default(),
+        runtime: Default::default(),
+        runoff: Default::default(),
+        loaded: Default::default(),
     };
-    store.upsert_room(&dry_vault)?;
+    store.upsert_room(&dry_room)?;
+    store.set_control_mode(&dry_room.id, ControlMode::Live, "Demo room")?;
 
     // Sample Custom Alert Rules
     store.upsert_alert_rule(&AlertRule {
@@ -1111,7 +1475,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         threshold: 6.5,
         severity: AlertSeverity::Warning,
         cooldown_min: 30,
-        notify_target: Some("notify.mobile_app_head_grower".into()),
+        notify_target: Some("notify.mobile_app_demo_phone".into()),
         last_fired_at: None,
     })?;
     store.upsert_alert_rule(&AlertRule {
@@ -1123,7 +1487,7 @@ pub fn seed_demo_data(store: &Store) -> Result<()> {
         threshold: 25.0,
         severity: AlertSeverity::Critical,
         cooldown_min: 15,
-        notify_target: Some("notify.mobile_app_head_grower".into()),
+        notify_target: Some("notify.mobile_app_demo_phone".into()),
         last_fired_at: None,
     })?;
 
