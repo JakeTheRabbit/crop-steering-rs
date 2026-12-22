@@ -192,6 +192,11 @@ export function ZoneDetailPage({
                 ? `Peak ${zone.live.peak_vwc.toFixed(1)}% · DB ${zone.live.dryback_pct.toFixed(1)}%`
                 : "No peak read yet"}
             </p>
+            {zone.live.room_avg && (
+              <p className="text-xs text-muted-foreground tabular-nums">
+                Room average. Own probe: {zone.live.own_vwc?.toFixed(1) ?? "no reading"}
+              </p>
+            )}
           </CardContent>
         </Card>
         <Card

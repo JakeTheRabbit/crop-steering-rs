@@ -741,6 +741,8 @@ pub struct RoomOptions {
     pub idle_hours: f64,
     /// CS-211: hours a zone's shots may be held before it is told. 0: never.
     pub held_alert_hours: f64,
+    /// Every zone decides on the mean reading of the enabled zones, each with its own settings.
+    pub steer_on_room_average: bool,
 }
 
 impl Default for RoomOptions {
@@ -761,6 +763,7 @@ impl Default for RoomOptions {
             pump_deadhead_w: 20.0,
             idle_hours: 3.0,
             held_alert_hours: 0.0,
+            steer_on_room_average: false,
         }
     }
 }
@@ -783,6 +786,11 @@ pub struct SumpStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoomRuntime {
+    /// The grow-day whose lights-on this controller saw. Without it the day's ramp and water are not known.
+    pub day_seen_from_start: Option<String>,
+    /// What the Python room this one was imported from does and this controller does not: a person
+    /// accepts it before the room goes live.
+    pub unported: Vec<String>,
     /// When the feed EC / pH last read inside its band: what the grace window counts from.
     pub feed_ec_good_at: Option<DateTime<Utc>>,
     pub feed_ph_good_at: Option<DateTime<Utc>>,
@@ -835,12 +843,32 @@ pub struct PendingGain {
     pub ramp: bool,
 }
 
+impl ZoneLiveState {
+    /// The zone's own moisture and EC, whatever steers it: for what watches the zone itself.
+    pub fn own_reading(&self) -> (Option<f64>, Option<f64>) {
+        if self.room_avg {
+            (self.own_vwc, self.own_ec)
+        } else {
+            (self.vwc, self.ec)
+        }
+    }
+}
+
 /// Default: a zone nothing is known about, waiting in P3 for the next lights-on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoneLiveState {
     pub phase: Phase,
+    /// What the zone is steered on: its own probes, or the room's average while `room_avg` is set.
     pub vwc: Option<f64>,
     pub ec: Option<f64>,
+    /// The peak and the window below were built on the room's average.
+    #[serde(default)]
+    pub room_avg: bool,
+    /// The zone's own probes, kept apart while the room's average steers it.
+    #[serde(default)]
+    pub own_vwc: Option<f64>,
+    #[serde(default)]
+    pub own_ec: Option<f64>,
     pub ec_settled: Option<f64>,
     pub root_temp_c: Option<f64>,
     pub peak_vwc: f64,
@@ -959,6 +987,9 @@ impl Default for ZoneLiveState {
             phase: Phase::P3,
             vwc: None,
             ec: None,
+            room_avg: false,
+            own_vwc: None,
+            own_ec: None,
             ec_settled: None,
             root_temp_c: None,
             peak_vwc: 0.0,

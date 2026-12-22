@@ -127,9 +127,14 @@ export const api = {
 
   setControlMode: (
     roomId: string,
-    body: { mode: ControlMode; confirm?: string; other_controller_is_off?: boolean },
+    body: {
+      mode: ControlMode;
+      confirm?: string;
+      other_controller_is_off?: boolean;
+      accept_missing?: boolean;
+    },
   ) =>
-    req<{ room: Room }>(`/api/rooms/${roomId}/control-mode`, noServer, {
+    req<{ room: Room; day_not_read?: string[] }>(`/api/rooms/${roomId}/control-mode`, noServer, {
       method: "POST",
       body: JSON.stringify(body),
     }),

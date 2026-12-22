@@ -266,6 +266,49 @@ async fn the_kill_switch_is_the_one_the_running_controller_obeys() {
 }
 
 #[tokio::test]
+async fn what_waters_in_another_way_there_is_named_and_kept_on_the_room() {
+    let ha = python_room().await;
+    let p = "crop_steering_demo_room_";
+    ha.set(&format!("switch.{p}auto_setpoints"), "on");
+    ha.set(&format!("switch.{p}steer_on_room_average"), "on");
+    let recipe = |ec: Value| {
+        ha.set_with(
+            &format!("sensor.{p}dosing_config"),
+            "ok",
+            json!({ "feed": { "ec": ec } }),
+        )
+    };
+    recipe(json!(2.4));
+    let read = async || import::plan(&states(&ha).await, "Etc/UTC", None, None).unwrap();
+    // With a feed EC probe the recipe's EC is never used.
+    let plan = read().await;
+    assert_eq!(plan.unported.len(), 1, "{:?}", plan.unported);
+    assert!(plan.unported[0].contains("automatic setpoints"));
+    assert!(plan.missing.is_empty());
+    assert!(plan.room.options.steer_on_room_average);
+
+    let desc = format!("sensor.{p}engine_config");
+    ha.with(|h| {
+        let row = h.states.get_mut(&desc).unwrap();
+        row["attributes"]["feed_ec_sensor"] = Value::Null;
+    });
+    let plan = read().await;
+    assert_eq!(plan.unported.len(), 2, "{:?}", plan.unported);
+    assert!(plan.unported[1].contains("2.4"));
+    assert!(plan.to_string().contains("MISSING HERE"), "{plan}");
+    let store = Store::open_in_memory().unwrap();
+    import::write(&store, &plan, false, false).unwrap();
+    let saved = store.get_room("demo_room").unwrap().unwrap();
+    assert_eq!(saved.runtime.unported, plan.unported);
+
+    ha.set(&format!("switch.{p}auto_setpoints"), "off");
+    ha.set(&format!("switch.{p}steer_on_room_average"), "off");
+    recipe(Value::Null);
+    let plan = read().await;
+    assert!(plan.unported.is_empty() && !plan.room.options.steer_on_room_average);
+}
+
+#[tokio::test]
 async fn a_setting_that_cannot_be_read_now_stops_the_import() {
     let ha = python_room().await;
     ha.set(

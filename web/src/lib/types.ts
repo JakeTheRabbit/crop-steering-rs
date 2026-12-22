@@ -378,6 +378,8 @@ export interface SumpStatus {
 export interface RoomRuntime {
   last_pass_at: string | null;
   control_note: string;
+  /** The grow-day this controller saw begin: a room goes live only on such a day. */
+  day_seen_from_start?: string | null;
   sump: SumpStatus;
 }
 
@@ -529,6 +531,10 @@ export interface ZoneProbeMapping {
 
 export interface ZoneLiveState {
   phase: Phase;
+  /** The room's average steers the zone, and `own_vwc` and `own_ec` are its own probes. */
+  room_avg?: boolean;
+  own_vwc?: number | null;
+  own_ec?: number | null;
   vwc: number | null;
   ec: number | null;
   ec_settled: number | null;

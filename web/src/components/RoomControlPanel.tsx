@@ -6,7 +6,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { ControlMode, DecisionRecord, ErrorCodeInfo, Room, Zone } from "@/lib/types";
 import { fmtTime } from "@/lib/utils";
 
@@ -150,23 +150,32 @@ function ModeDialog({
 }) {
   const [name, setName] = React.useState("");
   const [otherOff, setOtherOff] = React.useState(false);
+  const [mustAccept, setMustAccept] = React.useState(false);
+  const [accepted, setAccepted] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [refusal, setRefusal] = React.useState<string | null>(null);
   const otherSwitch = room.hardware.other_controller_switch_entity;
   const ready =
-    next === "shadow" || (name.trim() === room.name.trim() && (Boolean(otherSwitch) || otherOff));
+    next === "shadow" ||
+    (name.trim() === room.name.trim() &&
+      (Boolean(otherSwitch) || otherOff) &&
+      (!mustAccept || accepted));
 
   async function confirm() {
     setBusy(true);
     setRefusal(null);
     try {
-      await api.setControlMode(room.id, {
+      const done = await api.setControlMode(room.id, {
         mode: next,
         confirm: name,
         other_controller_is_off: otherOff,
+        accept_missing: accepted,
       });
-      onDone(next === "live" ? `${room.name} is LIVE` : `${room.name} is back in shadow`);
+      const unread = done.day_not_read ?? [];
+      const own = unread.length > 0 ? `. Today's water was not readable for ${unread.join(", ")}` : "";
+      onDone(next === "live" ? `${room.name} is LIVE${own}` : `${room.name} is back in shadow`);
     } catch (e) {
+      if (e instanceof ApiError && e.code === "unported") setMustAccept(true);
       setRefusal(e instanceof Error ? e.message : "The change was refused");
     } finally {
       setBusy(false);
@@ -203,7 +212,8 @@ function ModeDialog({
           <>
             <p className="text-xs text-muted-foreground">
               Two controllers on one pump can flood a room. Switch the other controller off for this
-              room first.
+              room, and for every room on the same pump, first. The room must have been in shadow
+              since its last lights-on: then its day goes on, and does not start again.
             </p>
             {otherSwitch ? (
               <p className="text-xs text-muted-foreground">
@@ -234,6 +244,12 @@ function ModeDialog({
           <p className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
             {refusal}
           </p>
+        )}
+        {mustAccept && (
+          <label className="flex items-center justify-between gap-3 rounded-lg border p-2.5 text-xs">
+            <span>Go live without it</span>
+            <Switch checked={accepted} onCheckedChange={setAccepted} aria-label="Go live without it" />
+          </label>
         )}
       </div>
     </Dialog>

@@ -1,10 +1,12 @@
 //! Builds a room from what the Python system shows in Home Assistant. Read only on that side; the
 //! room it makes is in shadow with watering off.
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use crop_steering_controller::ZoneToday;
 use crop_steering_controller::mapping::still_open;
 use crop_steering_engine::{
-    P2Mode, SteeringMode, SubstrateProfile, TwoPointCalibration, ZoneParams, validate_params,
+    P2Mode, SteeringMode, SubstrateProfile, TwoPointCalibration, ZoneParams, compute_photoperiod,
+    grow_day_lights_on, validate_params,
 };
 use crop_steering_ha::client::valid_entity_id;
 use crop_steering_store::Store;
@@ -107,6 +109,9 @@ pub struct Plan {
     /// Not there to import, or contradictory. Nothing stands in for it: the room is not saved without
     /// a person's word, and then only switched off.
     pub missing: Vec<String>,
+    /// In use there and not done here, so the room would be watered in another way. It is saved, and a
+    /// person accepts each before it goes live.
+    pub unported: Vec<String>,
     /// Differences and settings a person should check.
     pub notes: Vec<String>,
     /// What each mapped entity is called and reads now, for the printout.
@@ -133,6 +138,19 @@ fn unusable(state: &str) -> bool {
 }
 
 impl<'a> Source<'a> {
+    fn new(states: &'a [Value], desc: &Value) -> Self {
+        Self {
+            states: states
+                .iter()
+                .filter_map(|row| Some((row.get("entity_id")?.as_str()?, row)))
+                .collect(),
+            prefix: text(desc, "prefix").unwrap_or_default(),
+            unreadable: RefCell::default(),
+            fallbacks: RefCell::default(),
+            plan: HashMap::new(),
+        }
+    }
+
     fn state(&self, id: &str) -> Option<&'a str> {
         self.states.get(id)?.get("state")?.as_str()
     }
@@ -281,6 +299,90 @@ pub(crate) fn descriptors(states: &[Value]) -> Vec<(String, String, &Value)> {
     found
 }
 
+/// What the Python system has in use for this room that changes its watering and is not done here.
+fn unported(src: &Source, desc: &Value, feed_ec_probe: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if src.on(&src.id("switch", "auto_setpoints"), false) {
+        out.push("automatic setpoints: there, each zone's targets follow its own readings from day to day. Here they stay as they were imported until a person changes them".into());
+    }
+    let recipe = src.attributes(&src.id("sensor", "dosing_config"));
+    let number = |v: &Value| match v {
+        Value::String(s) => s.trim().parse().ok(),
+        v => v.as_f64(),
+    };
+    let declared = recipe
+        .get("feed")
+        .and_then(|f| f.get("ec"))
+        .and_then(number)
+        .filter(|v| (0.1..=10.0).contains(v));
+    let kept = desc.get("legacy_feed_ec_fallback").and_then(number);
+    if let (false, Some(ec)) = (feed_ec_probe, declared.or(kept)) {
+        out.push(format!("the feed EC of the recipe ({ec} mS/cm): there, it stands in for the feed EC probe this room does not have. Here a feed that is not measured is not known, so no shot flushes salt and none waits for a high EC"));
+    }
+    out
+}
+
+/// The day the Python controller has run in a room so far, and what it does that is not done here.
+#[derive(Debug, Default)]
+pub struct PythonToday {
+    pub zones: Vec<ZoneToday>,
+    /// Zones whose day could not be read.
+    pub unread: Vec<String>,
+    pub unported: Vec<String>,
+}
+
+/// None: Home Assistant shows no Python room of this name.
+pub fn python_today(
+    states: &[Value],
+    room: &Room,
+    zones: &[Zone],
+    now: DateTime<Utc>,
+) -> Option<PythonToday> {
+    let (_, _, desc) = (descriptors(states).into_iter()).find(|(slug, _, _)| *slug == room.id)?;
+    let src = Source::new(states, desc);
+    let mut out = PythonToday {
+        unported: unported(&src, desc, room.hardware.feed_ec_entity.is_some()),
+        ..Default::default()
+    };
+    let began = room.tz().ok().and_then(|tz| {
+        let (on, off) = (room.lights_on_hour, room.lights_off_hour);
+        let key = compute_photoperiod(now, tz, on, off, None, None, None).grow_day_key;
+        grow_day_lights_on(key.parse().ok()?, tz, on)
+    });
+    let time = |s: &str| Some(DateTime::parse_from_rfc3339(s).ok()?.with_timezone(&Utc));
+    for z in zones {
+        // Written since the lights came on, or it is another day's.
+        let row = |key: &str| {
+            let row = src
+                .states
+                .get(src.id("sensor", &format!("zone_{}_{key}", z.id)).as_str())?;
+            let at = ["last_reported", "last_updated"]
+                .into_iter()
+                .find_map(|k| time(row.get(k)?.as_str()?))?;
+            (at >= began?).then_some(*row)
+        };
+        let state = |key: &str| row(key)?.get("state")?.as_str();
+        let number = |key: &str| state(key)?.parse::<f64>().ok().filter(|v| *v >= 0.0);
+        let day = || {
+            Some(ZoneToday {
+                zone_id: z.id,
+                phase: serde_json::from_value(state("phase")?.into()).ok()?,
+                litres: number("daily_water_app").filter(|v| v.is_finite())?,
+                shots: number("irrigation_count_app").filter(|v| *v < 10_000.0)? as u32,
+                peak_vwc: row("dryback_app")
+                    .and_then(|r| r.get("attributes")?.get("peak_vwc")?.as_f64())
+                    .filter(|v| (0.0..=100.0).contains(v)),
+                last_shot_at: state("last_irrigation_app").and_then(time),
+            })
+        };
+        match day() {
+            Some(d) => out.zones.push(d),
+            None => out.unread.push(z.name.clone()),
+        }
+    }
+    Some(out)
+}
+
 /// `options`: the Python add-on's own options, which Home Assistant does not show.
 pub fn plan(
     states: &[Value],
@@ -315,16 +417,7 @@ pub fn plan(
 
     let mut missing = Vec::new();
     let mut notes = Vec::new();
-    let mut src = Source {
-        states: states
-            .iter()
-            .filter_map(|row| Some((row.get("entity_id")?.as_str()?, row)))
-            .collect(),
-        prefix: text(desc, "prefix").unwrap_or_default(),
-        unreadable: RefCell::default(),
-        fallbacks: RefCell::default(),
-        plan: HashMap::new(),
-    };
+    let mut src = Source::new(states, desc);
 
     let strategy = src.id("sensor", "strategy_plan");
     let attrs = src.attributes(&strategy);
@@ -552,6 +645,10 @@ pub fn plan(
         .room("runoff_attribution_min")
         .unwrap_or(o.runoff_attribution_min);
     o.pump_deadhead_w = src.room("pump_deadhead_watts").unwrap_or(o.pump_deadhead_w);
+    o.steer_on_room_average = src.on(&src.id("switch", "steer_on_room_average"), false);
+    if o.steer_on_room_average {
+        notes.push("the room is steered on its average there, and here too: every zone decides on the mean of the enabled zones".into());
+    }
     o.free_drain = src.choice("drainage") == Some("free_drain");
     o.max_run_latch = src.on(&src.id("switch", "max_run_latch"), false);
     o.rescue_ignores_dead_feed = src.on(&src.id("switch", "rescue_past_dead_feed_probe"), false);
@@ -842,6 +939,8 @@ pub fn plan(
             notes.push("the zones steer in different modes: each zone has its own targets, but the room shows the first zone's mode".into());
         }
     }
+    let unported = unported(&src, desc, room.hardware.feed_ec_entity.is_some());
+    room.runtime.unported.clone_from(&unported);
     let fallbacks = src.fallbacks.borrow();
     if !fallbacks.is_empty() {
         notes.push(format!(
@@ -855,6 +954,7 @@ pub fn plan(
         zones,
         unreadable: src.unreadable.into_inner(),
         missing,
+        unported,
         notes,
         seen,
         lights_known,
@@ -1014,6 +1114,11 @@ impl std::fmt::Display for Plan {
             f,
             "MISSING (not guessed; the room is not saved without it):",
             &mut self.missing.iter(),
+        )?;
+        list(
+            f,
+            "MISSING HERE (in use there; the room goes live only once a person accepts it):",
+            &mut self.unported.iter(),
         )?;
         list(f, "CHECK:", &mut self.notes.iter())
     }

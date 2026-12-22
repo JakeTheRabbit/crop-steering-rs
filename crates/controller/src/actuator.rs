@@ -816,7 +816,7 @@ pub async fn execute_shot(
             _ => {}
         }
         if open_s.is_some() {
-            let before = z.live.vwc;
+            let before = z.live.own_reading().0;
             state::count_water(
                 z,
                 &Water {

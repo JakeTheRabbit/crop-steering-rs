@@ -663,7 +663,7 @@ fn check_rule(rule: &AlertRule, room: &Room, zones: &[Zone]) -> Option<(Option<u
         }
         "vwc_low" => {
             for z in zones {
-                if let Some(v) = z.live.vwc
+                if let Some(v) = z.live.own_reading().0
                     && v <= rule.threshold
                 {
                     return Some((
@@ -679,7 +679,7 @@ fn check_rule(rule: &AlertRule, room: &Room, zones: &[Zone]) -> Option<(Option<u
         }
         "ec_high" => {
             for z in zones {
-                if let Some(e) = z.live.ec
+                if let Some(e) = z.live.own_reading().1
                     && e >= rule.threshold
                 {
                     return Some((

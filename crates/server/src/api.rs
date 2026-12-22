@@ -1,7 +1,7 @@
 //! The dashboard's API. Every write changes only the fields it owns, on the row as it is now, and
 //! nothing here moves a room's equipment unless that room is live.
 use crate::auth::{self, Auth};
-use crate::import::{blank_room, blank_zone};
+use crate::import::{PythonToday, blank_room, blank_zone, python_today};
 use crate::valid::{self, bad, number, whole, words};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -733,6 +733,9 @@ struct ControlModeBody {
     /// Said by a person where no switch shows it: nothing else waters this room now.
     #[serde(default)]
     other_controller_is_off: bool,
+    /// Said by a person: what the Python system did for this room and this one does not may go.
+    #[serde(default)]
+    accept_missing: bool,
 }
 
 async fn set_control_mode(
@@ -744,12 +747,35 @@ async fn set_control_mode(
     if body.mode == before.control_mode {
         return Ok(Json(json!({ "room": before })));
     }
+    let mut python = PythonToday::default();
     if body.mode == ControlMode::Live {
         ready_to_go_live(&st, &before, &body).await?;
+        python = python_day(&st, &before).await?;
+        if !python.unported.is_empty() && !body.accept_missing {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "The Python system does this for {} and this one does not. Accept it to go live: {}",
+                        before.name,
+                        python.unported.join("; ")
+                    ),
+                    "code": "unported",
+                    "missing": python.unported,
+                })),
+            ));
+        }
     }
     let (ctl, id, name) = (st.controller.clone(), room_id.clone(), before.name.clone());
     let mode = body.mode;
-    let room = to_the_end(async move { ctl.set_control_mode(&id, mode, &name).await }).await?;
+    let today = python.zones;
+    let room = to_the_end(async move {
+        match mode {
+            ControlMode::Live => ctl.take_over(&id, &name, &today).await,
+            ControlMode::Shadow => ctl.set_control_mode(&id, mode, &name).await,
+        }
+    })
+    .await?;
     let word = match body.mode {
         ControlMode::Live => "LIVE",
         ControlMode::Shadow => "shadow",
@@ -763,7 +789,42 @@ async fn set_control_mode(
         &before.control_mode,
         &room.control_mode,
     )?;
-    Ok(Json(json!({ "room": room })))
+    if !python.unported.is_empty() {
+        let words = format!("Accepted for {}: {}", room.name, python.unported.join("; "));
+        st.log_change(
+            &room_id,
+            None,
+            "operator",
+            "control_mode",
+            words,
+            &python.unported,
+            &Vec::new(),
+        )?;
+        st.edit_room(&room_id, |r| r.runtime.unported.clear())?;
+    }
+    // Their day here is the one this controller imagined.
+    Ok(Json(
+        json!({ "room": st.room(&room_id)?, "day_not_read": python.unread }),
+    ))
+}
+
+/// What the Python system did in this room today, as Home Assistant shows it now. Without its room there,
+/// what the import found stands.
+async fn python_day(st: &AppState, room: &Room) -> Result<PythonToday, Denied> {
+    let found = match &st.client {
+        Some(ha) => {
+            let states = ha.all_states_raw().await;
+            let states = states
+                .map_err(|_| err_resp(StatusCode::CONFLICT, "Home Assistant is not answering"))?;
+            let zones = st.controller.store.list_zones(&room.id).map_err(internal)?;
+            python_today(&states, room, &zones, Utc::now())
+        }
+        None => None,
+    };
+    Ok(found.unwrap_or_else(|| PythonToday {
+        unported: room.runtime.unported.clone(),
+        ..Default::default()
+    }))
 }
 
 /// Two controllers on one pump is the accident to prevent, so everything here must be known.
@@ -2940,8 +3001,9 @@ async fn import_python(
         crate::import::write(&st.controller.store, &plan, body.replace, body.incomplete)
             .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
     }
+    let missing: Vec<_> = plan.missing.iter().chain(&plan.unported).collect();
     Ok(Json(
-        json!({ "room_id": plan.room.id, "saved": body.write, "report": plan.to_string(), "missing": plan.missing }),
+        json!({ "room_id": plan.room.id, "saved": body.write, "report": plan.to_string(), "missing": missing }),
     ))
 }
 

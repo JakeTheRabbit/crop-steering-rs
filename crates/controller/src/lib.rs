@@ -26,6 +26,7 @@ use crop_steering_store::models::{ControlMode, Room, ShotEvent, Zone};
 use gate::{Gate, OtherController, lock};
 use pass::Memory;
 use serde::{Deserialize, Serialize};
+pub use state::ZoneToday;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -213,6 +214,27 @@ impl Controller {
         mode: ControlMode,
         confirm_name: &str,
     ) -> Result<Room> {
+        self.change_mode(room_id, mode, confirm_name, &[]).await
+    }
+
+    /// Take a room live in the middle of the day another controller began, going on where that one is.
+    pub async fn take_over(
+        &self,
+        room_id: &str,
+        confirm_name: &str,
+        today: &[ZoneToday],
+    ) -> Result<Room> {
+        self.change_mode(room_id, ControlMode::Live, confirm_name, today)
+            .await
+    }
+
+    async fn change_mode(
+        &self,
+        room_id: &str,
+        mode: ControlMode,
+        confirm_name: &str,
+        today: &[ZoneToday],
+    ) -> Result<Room> {
         let room = self.room(room_id)?;
         let valves = |zones: Vec<Zone>| -> Vec<_> {
             (zones.into_iter())
@@ -256,7 +278,19 @@ impl Controller {
             if let Some(why) = plumbing::in_use(io, &path).await? {
                 bail!("{why}: wait until everything on this plumbing reads off");
             }
+            if !pass::day_is_known(&room, self.clock.now())? {
+                bail!(
+                    "this controller did not see today's lights-on in {}, so it would start the day again: a second \
+                     ramp and a second day's water. Leave the room in shadow until its lights have come on once",
+                    room.name
+                );
+            }
         }
+        // No pass is reading the room while its day is taken over.
+        let _sense = match mode {
+            ControlMode::Live => Some(self.shared.sense.lock().await),
+            ControlMode::Shadow => None,
+        };
         let note = match mode {
             ControlMode::Live => "Made live by a person",
             ControlMode::Shadow => "Put in shadow by a person",
@@ -272,6 +306,11 @@ impl Controller {
                 }
                 if let Some(why) = mapping::fault(&self.store, &room)? {
                     bail!("{why}");
+                }
+                let now = self.clock.now();
+                for t in today {
+                    self.store
+                        .update_zone(room_id, t.zone_id, |z| state::take_over(z, t, now))?;
                 }
             }
             self.store.set_control_mode(room_id, mode, note)?;

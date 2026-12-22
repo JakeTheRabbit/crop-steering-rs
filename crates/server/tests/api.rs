@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use crop_steering_controller::Controller;
+use crop_steering_engine::{Phase, compute_photoperiod};
 use crop_steering_ha::client::HomeAssistantClient;
 use crop_steering_server::api::{AppState, app};
 use crop_steering_server::auth::Auth;
@@ -107,6 +108,16 @@ fn room(store: &Store) {
     let mut zone = blank_zone("room-a", 1, "Zone 1", Default::default());
     zone.valve_entity = Some("switch.demo_valve_1".into());
     store.upsert_zone(&zone).unwrap();
+}
+
+/// As after a lights-on in shadow: the room may go live.
+fn day_seen(store: &Store) {
+    let r = store.get_room("room-a").unwrap().unwrap();
+    let (tz, on, off) = (r.tz().unwrap(), r.lights_on_hour, r.lights_off_hour);
+    let day = compute_photoperiod(chrono::Utc::now(), tz, on, off, None, None, None).grow_day_key;
+    store
+        .update_room("room-a", |r| r.runtime.day_seen_from_start = Some(day))
+        .unwrap();
 }
 
 async fn live() -> (FakeHa, Rig) {
@@ -440,6 +451,11 @@ async fn a_room_goes_live_only_by_name_and_with_the_other_controller_off() {
     );
     assert_eq!(mode(&rig.store), ControlMode::Shadow);
     ha.set("switch.demo_other_controller", "off");
+    // Not before it has seen a day begin.
+    let (status, body) = rig.ok("POST", path, named.clone()).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(body["error"].as_str().unwrap().contains("lights"), "{body}");
+    day_seen(&rig.store);
     let (status, body) = rig.ok("POST", path, named).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(mode(&rig.store), ControlMode::Live);
@@ -1107,6 +1123,7 @@ async fn a_mapping_never_changes_under_a_live_room_or_an_open_device() {
 async fn a_room_saved_with_one_valve_on_two_zones_loads_and_does_not_go_live() {
     let (ha, rig) = live().await;
     ha.set("switch.demo_other_controller", "off");
+    day_seen(&rig.store);
     let mut twin = blank_zone("room-a", 2, "Zone 2", Default::default());
     twin.valve_entity = Some("switch.demo_valve_1".into());
     rig.store.upsert_zone(&twin).unwrap();
@@ -1139,4 +1156,77 @@ async fn a_room_saved_with_one_valve_on_two_zones_loads_and_does_not_go_live() {
     .await;
     let (status, body) = rig.ok("POST", "/api/rooms/room-a/control-mode", go).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_room_from_the_python_system_goes_on_with_its_day_and_drops_nothing_unasked() {
+    let (ha, rig) = live().await;
+    day_seen(&rig.store);
+    ha.set("switch.demo_other_controller", "off");
+    ha.set_with(
+        "sensor.crop_steering_engine_config",
+        "ok",
+        json!({ "slug": "room-a", "room_name": "Room A", "prefix": "" }),
+    );
+    ha.set("switch.crop_steering_auto_setpoints", "on");
+    let p = "sensor.crop_steering_zone_1_";
+    ha.set(&format!("{p}phase"), "P2");
+    ha.set(&format!("{p}daily_water_app"), "42.5");
+    ha.set(&format!("{p}irrigation_count_app"), "7");
+    ha.set_with(&format!("{p}dryback_app"), "4", json!({ "peak_vwc": 63.5 }));
+    let path = "/api/rooms/room-a/control-mode";
+    let (status, body) = rig
+        .ok("POST", path, json!({ "mode": "live", "confirm": "Room A" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["missing"].as_array().unwrap().len(), 1);
+    let live = || rig.store.get_zone("room-a", 1).unwrap().unwrap().live;
+    assert_eq!((live().daily_vol_l, live().phase), (0.0, Phase::P3));
+    let accepted = json!({ "mode": "live", "confirm": "Room A", "accept_missing": true });
+    let (status, body) = rig.ok("POST", path, accepted).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            live().phase,
+            live().daily_vol_l,
+            live().shot_count_today,
+            live().peak_vwc
+        ),
+        (Phase::P2, 42.5, 7, 63.5)
+    );
+    assert_eq!(body["day_not_read"], json!([]));
+    assert!(ha.commands().is_empty(), "{:?}", ha.commands());
+}
+
+/// What the Python controller wrote before today's lights-on is another day's.
+#[tokio::test]
+async fn an_old_day_of_the_python_system_is_not_taken_for_today() {
+    let (ha, rig) = live().await;
+    day_seen(&rig.store);
+    ha.set("switch.demo_other_controller", "off");
+    ha.set_with(
+        "sensor.crop_steering_engine_config",
+        "ok",
+        json!({ "slug": "room-a", "room_name": "Room A", "prefix": "" }),
+    );
+    let p = "sensor.crop_steering_zone_1_";
+    for (key, v) in [
+        ("phase", "P2"),
+        ("daily_water_app", "42.5"),
+        ("irrigation_count_app", "7"),
+    ] {
+        let id = format!("{p}{key}");
+        ha.set(&id, v);
+        ha.with(|h| {
+            let old = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+            let row = h.states.get_mut(&id).unwrap();
+            (row["last_reported"], row["last_updated"]) = (json!(old), json!(old));
+        });
+    }
+    let go = json!({ "mode": "live", "confirm": "Room A" });
+    let (status, body) = rig.ok("POST", "/api/rooms/room-a/control-mode", go).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["day_not_read"], json!(["Zone 1"]));
+    let live = rig.store.get_zone("room-a", 1).unwrap().unwrap().live;
+    assert_eq!((live.daily_vol_l, live.phase), (0.0, Phase::P3));
 }

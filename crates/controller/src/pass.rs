@@ -34,6 +34,8 @@ const TIMER_OWED: Duration = Duration::minutes(15);
 const EC_STEP: Duration = Duration::minutes(30);
 /// A room switched back on within this long carries on where it was; later, it is a new crop.
 const ROOM_RESUME: Duration = Duration::hours(24);
+/// Lights-on seen this late is still the start of the day.
+const DAY_START_H: f64 = 0.25;
 const TELEMETRY_EVERY: Duration = Duration::minutes(5);
 /// Overshoot mode: a shot's probes are read this long after it.
 const FULLNESS_SETTLE_MIN: f64 = 10.0;
@@ -418,6 +420,14 @@ async fn sense_and_decide(
         climate::tick_room_climate(store, io.backend, clock, &mut room, now, sim_minutes).await;
     logged(room_id, "the climate loop", climate);
     roll_over(ctl, &mut room, &mut zones, &photo)?;
+    // A process that was down at lights-on finds them on later: that is not the day's start.
+    if photo.lights_just_on
+        && photo
+            .hours_since_lights_on
+            .is_some_and(|h| h <= DAY_START_H)
+    {
+        room.runtime.day_seen_from_start = Some(photo.grow_day_key.clone());
+    }
     room.prev_lights_on = Some(photo.lights_on);
 
     let uptime_min = if demo {
@@ -425,8 +435,27 @@ async fn sense_and_decide(
     } else {
         mem.watches.uptime_min(now)
     };
+    let mut readings = Vec::new();
+    for z in &mut zones {
+        let reading = if demo {
+            sensing::ZoneReading::default()
+        } else {
+            sensing::zone(io, z).await
+        };
+        if reading.blind.is_some() {
+            z.live.vwc = None;
+        }
+        readings.push(reading);
+    }
+    let average =
+        (room.options.steer_on_room_average && !demo).then(|| state::room_average(&zones));
+    let room_shot_at = average.and_then(|_| {
+        let on = zones.iter().filter(|z| z.enabled);
+        on.filter_map(|z| z.live.last_shot_at).max()
+    });
     let around = Around {
         photo: &photo,
+        room_shot_at,
         feed_ec: sensing::feed_ec_known(&room, now),
         uptime_min,
         now,
@@ -434,12 +463,7 @@ async fn sense_and_decide(
     let mut decided: BTreeMap<u32, Decided> = BTreeMap::new();
     let mut healthy: Vec<(u32, f64)> = Vec::new();
     let mut blind: Vec<(usize, sensing::ProbeTrouble)> = Vec::new();
-    for (i, z) in zones.iter_mut().enumerate() {
-        let reading = if demo {
-            sensing::ZoneReading::default()
-        } else {
-            sensing::zone(io, z).await
-        };
+    for (i, (z, mut reading)) in zones.iter_mut().zip(readings).enumerate() {
         for note in &reading.notes {
             monitors::alert(
                 io,
@@ -454,9 +478,29 @@ async fn sense_and_decide(
         if reading.notes.is_empty() {
             monitors::clear(io, &room, "CS-503", Some(z.id));
         }
+        let mut follows = None;
+        match average {
+            Some((Some(vwc), ec)) => {
+                state::steer_on(&mut z.live, Some((vwc, ec)));
+                follows = reading.blind.take();
+            }
+            // With no reading in the whole room every zone goes on without one.
+            Some((None, _)) => {
+                (z.live.own_vwc, z.live.own_ec) = (z.live.vwc.take(), z.live.ec);
+            }
+            None => state::steer_on(&mut z.live, None),
+        }
         match (z.live.vwc, reading.blind) {
             (Some(vwc), None) => {
                 let d = seen(io, mem, &room, z, vwc, &around).await;
+                if let Some(why) = &follows {
+                    let words = format!("{}: {}", z.name, why.message);
+                    let title = "The zone's own probe is out: it follows the room's average";
+                    monitors::alert(io, &room, why.code, Some(z.id), title, words).await;
+                }
+                if average.is_some() {
+                    clear_blind(io, &room, z.id, follows.map(|why| why.code));
+                }
                 // One that gets no shots asks for the same one on every pass, and its copy would too.
                 if z.enabled && !z.manual_override && z.live.start_failures == 0 {
                     healthy.push((z.id, d.p.p1_target));
@@ -541,7 +585,7 @@ async fn sense_and_decide(
     if due || sim_minutes >= 5.0 {
         mem.telemetry_at = Some(now);
         for z in &zones {
-            let (vwc, ec) = (z.live.vwc, z.live.ec);
+            let (vwc, ec) = z.live.own_reading();
             store.append_telemetry(
                 room_id,
                 z.id,
@@ -707,6 +751,18 @@ fn demo_drift(
     }
 }
 
+/// Whether this controller has run the room since the lights-on that began the current grow-day. A drying
+/// room has no lights and no day.
+pub(crate) fn day_is_known(room: &Room, now: DateTime<Utc>) -> Result<bool> {
+    let (on, off) = (room.lights_on_hour, room.lights_off_hour);
+    if room.room_type == RoomType::DryCure && usable_lights(on, off).is_none() {
+        return Ok(true);
+    }
+    let tz = room.tz().map_err(anyhow::Error::msg)?;
+    let photo = compute_photoperiod(now, tz, on, off, None, None, None);
+    Ok(room.runtime.day_seen_from_start == Some(photo.grow_day_key))
+}
+
 /// Once per grow-day, for the room: its day count and an armed plan's next stage.
 fn roll_over(
     ctl: &Controller,
@@ -786,8 +842,10 @@ async fn seen(
     if z.live.phase == Phase::P1 && vwc >= ceiling {
         z.live.p1_reached = true;
     }
-    if !io.backend.is_demo() {
-        mem.watches.backup(io, room, z, vwc).await;
+    // What watches the zone itself keeps its own probe: an average hides one dry or flooded table.
+    let own = z.live.own_reading().0;
+    if let (false, Some(own)) = (io.backend.is_demo(), own) {
+        mem.watches.backup(io, room, z, own).await;
     }
     snap.backed_up = z.live.backed_up;
     if z.live.backed_up {
@@ -803,7 +861,9 @@ async fn seen(
     {
         p.p2_threshold = p.p2_threshold.min(stall.rewater);
     }
-    monitors::judge_rescue(io, room, z, vwc, false).await;
+    if let Some(own) = own {
+        monitors::judge_rescue(io, room, z, own, false).await;
+    }
     if z.live.ec.is_none() {
         let words = format!(
             "{} has no usable EC reading. Its shots go on, on the moisture alone, and salt that builds up is not \
@@ -1547,7 +1607,7 @@ async fn shoot_one(
             .log_decisions(&[d.row(&room, &zone, io.clock.now(), "held")]);
     };
     if safety::is_rescue(&d.kind)
-        && let Some(vwc) = zone.live.vwc
+        && let Some(vwc) = zone.live.own_reading().0
     {
         // The last one, judged before this one changes the moisture.
         let mut z = zone.clone();

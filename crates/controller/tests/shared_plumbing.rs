@@ -82,6 +82,8 @@ async fn no_room_goes_live_on_plumbing_the_other_controller_may_use() {
         }
         sim.s().put(&e, "off");
     }
+    // A room goes live only on a day this controller saw begin.
+    sim.until(t(1, 6, 5)).await;
     live().await.unwrap();
     assert_eq!(commands(&sim), 0);
 }

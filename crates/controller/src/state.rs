@@ -135,9 +135,40 @@ fn settle_ec(live: &mut ZoneLiveState, settle_min: f64, now: DateTime<Utc>) -> O
     live.ec_settled.filter(|v| v.is_finite())
 }
 
+/// The room's one steering reading: the mean moisture and EC of the zones that are switched on and read,
+/// None where none does.
+pub fn room_average(zones: &[Zone]) -> (Option<f64>, Option<f64>) {
+    let mean = |of: fn(&ZoneLiveState) -> Option<f64>| {
+        let on = zones.iter().filter(|z| z.enabled);
+        let read: Vec<f64> = on.filter_map(|z| of(&z.live)).collect();
+        (!read.is_empty()).then(|| read.iter().sum::<f64>() / read.len() as f64)
+    };
+    (mean(|l| l.vwc), mean(|l| l.ec))
+}
+
+/// Steer the zone, whose own probes were just read, on the room's average, or None on its own again.
+pub fn steer_on(live: &mut ZoneLiveState, average: Option<(f64, Option<f64>)>) {
+    let was = live.room_avg;
+    live.room_avg = average.is_some();
+    (live.own_vwc, live.own_ec) = (None, None);
+    if let Some((vwc, ec)) = average {
+        (live.own_vwc, live.own_ec) = (live.vwc, live.ec);
+        (live.vwc, live.ec) = (Some(vwc), ec);
+    }
+    if was != live.room_avg {
+        // These were another reading's: they start again from this one.
+        live.peak_vwc = live.vwc.unwrap_or(0.0);
+        live.vwc_window.clear();
+        (live.p1_peak_before_shot, live.p1_settled_before_shot) = (None, None);
+        (live.gain_pending, live.fullness_pending) = (None, None);
+    }
+}
+
 /// What a pass knows about the room besides the zone itself.
 pub struct Around<'a> {
     pub photo: &'a PhotoperiodState,
+    /// The last shot of any zone, in a room steered on its average: its zones fall due together.
+    pub room_shot_at: Option<DateTime<Utc>>,
     pub feed_ec: Option<f64>,
     pub uptime_min: f64,
     pub now: DateTime<Utc>,
@@ -170,7 +201,8 @@ pub fn snapshot(zone: &mut Zone, vwc: f64, around: &Around) -> ZoneSnapshot {
         dryback_rate: live.dryback_rate,
         shot_count: live.p1_shot_count,
         phase_minutes: live.phase_minutes,
-        minutes_since_shot: live.minutes_since_shot,
+        minutes_since_shot: (around.room_shot_at)
+            .map_or(live.minutes_since_shot, |t| minutes(t, around.now)),
         daily_vol: live.daily_vol_l,
         ec_smooth: live.ec.and(live.ec_smooth),
         lights_on: photo.lights_on,
@@ -327,6 +359,35 @@ pub fn set_phase(zone: &mut Zone, new: Phase, now: DateTime<Utc>) {
     let l = &mut zone.live;
     (l.daily_vol_l, l.shot_count_today, l.last_daily_reset) = (vol, shots, reset);
     (l.ec_offset, l.last_ec_steer, l.p1_day_peak) = (offset, steer, peak);
+}
+
+/// What another controller says a zone had since its lights-on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneToday {
+    pub zone_id: u32,
+    pub phase: Phase,
+    pub litres: f64,
+    pub shots: u32,
+    pub peak_vwc: Option<f64>,
+    pub last_shot_at: Option<DateTime<Utc>>,
+}
+
+/// Go on where the other controller stopped. Its phase is the real one: the shots of this one were only
+/// imagined. Of the water, the shots and the peak the higher counts, so no litre is given twice.
+pub fn take_over(zone: &mut Zone, today: &ZoneToday, now: DateTime<Utc>) {
+    if zone.live.phase != today.phase {
+        set_phase(zone, today.phase, now);
+    }
+    let live = &mut zone.live;
+    live.daily_vol_l = live.daily_vol_l.max(today.litres);
+    live.shot_count_today = live.shot_count_today.max(today.shots);
+    live.p1_shot_count = live.p1_shot_count.max(today.shots);
+    live.peak_vwc = live.peak_vwc.max(today.peak_vwc.unwrap_or(0.0));
+    if let Some(at) = today.last_shot_at.filter(|at| *at <= now)
+        && live.last_shot_at.is_none_or(|own| at > own)
+    {
+        (live.last_shot_at, live.last_shot_is_anchor) = (Some(at), false);
+    }
 }
 
 /// The phase changes that need no probe, for a zone without one.
