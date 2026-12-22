@@ -1,8 +1,9 @@
 //! Doses, batches, fills and flushes on fake plumbing.
 mod fake;
 
-use crop_steering_controller::manifold;
+use crop_steering_controller::{actuator, manifold};
 use crop_steering_ha::clock::Clock;
+use crop_steering_store::models::ControlMode;
 use fake::*;
 
 #[test]
@@ -1298,4 +1299,62 @@ fn a_tank_that_reads_litres_is_as_good_as_one_in_percent() {
     r.hw.set_unit(LEVEL, "60", "cm");
     seq(&r, "recirculate", false).unwrap_err();
     assert_eq!(r.hw.count("on "), 0);
+}
+
+#[test]
+fn what_the_room_next_door_switches_off_ends_a_batch_that_needs_it() {
+    for how in ["leak", "stop all", "pump off by hand", "nothing"] {
+        let r = Rig::new();
+        r.hw.lock().tank_pct = 12.0;
+        r.edit(|x| x.manifold.mix_min_watts = 0.0);
+        let next = format!("{}-next", r.room);
+        let mut room = a_room(&next);
+        room.hardware.leak_sensor_entity = None;
+        r.store.upsert_room(&room).unwrap();
+        (r.store.set_control_mode(&next, ControlMode::Live, "test")).unwrap();
+        let mut done = false;
+        let batch = manifold::run_manifold_sequence(
+            &r.store,
+            &*r.hw,
+            &*r.clock,
+            &r.room,
+            "batch_refill",
+            None,
+            None,
+            false,
+        );
+        let answer = drive(batch, || {
+            if done || r.hw.count("press") < 1 {
+                return;
+            }
+            done = true;
+            let (s, hw, c) = (&r.store, &*r.hw, &*r.clock);
+            match how {
+                "leak" => {
+                    run(manifold::set_sump_leak_state(s, hw, c, &next, true)).unwrap();
+                }
+                "stop all" => {
+                    run(actuator::stop_all_room(s, hw, c, &next)).unwrap();
+                }
+                "nothing" => {}
+                _ => {
+                    let pump = "pump_master";
+                    run(manifold::toggle_solenoid(
+                        s, hw, c, &next, pump, false, None,
+                    ))
+                    .unwrap();
+                }
+            }
+        });
+        assert!(done);
+        let presses = r.hw.count("press");
+        if how == "nothing" {
+            answer.unwrap();
+            assert_eq!(presses, 3);
+            continue;
+        }
+        assert!(answer.is_err(), "{how}: it went on");
+        assert_eq!(presses, 1, "{how}: dosed on without its pump");
+        assert_eq!(r.hw.on_now(), Vec::<String>::new(), "{how}");
+    }
 }

@@ -454,6 +454,27 @@ async fn a_leak_next_door_ends_the_shot_it_takes_the_pump_from() {
 }
 
 #[tokio::test]
+async fn a_pump_switched_off_by_hand_ends_the_shot_that_uses_it() {
+    let at = first_valve().await + Duration::seconds(23);
+    for room in [ROOM, NEXT] {
+        let sim = Sim::new(1);
+        next_door(&sim);
+        (sim.store.set_control_mode(NEXT, ControlMode::Live, "test")).unwrap();
+        (sim.store.update_room(NEXT, |r| r.watering_enabled = false)).unwrap();
+        let off = async {
+            sim.wait(at).await;
+            let pump = "pump_master";
+            (sim.ctl.toggle_solenoid(room, pump, false, None).await).unwrap();
+        };
+        tokio::join!(sim.until(at + Duration::minutes(1)), off);
+        assert_eq!(sim.s().on_now(), Vec::<String>::new());
+        let shot = sim.shots().remove(0);
+        assert!(shot.reason.contains("by hand"), "{room}: {}", shot.reason);
+        assert!(shot.commanded_l < sim.given(1) + 5.0 * sim.zone(1).flow_lps());
+    }
+}
+
+#[tokio::test]
 async fn a_pump_the_other_controller_takes_up_the_second_it_is_let_go_stays_on() {
     let shot = async |from: Option<DateTime<Utc>>| {
         let sim = Sim::new(1);

@@ -1624,11 +1624,17 @@ pub async fn stop_all_room(
     stop_room(io, room_id, Stopping::All).await
 }
 
-/// Before a room and its plumbing are switched off: end its shots, and those of another room that lose
-/// their water with it, so none is counted that did not flow.
-pub(crate) fn end_shots(store: &Store, room_id: &str, off: &[String], why: &str) -> Result<()> {
+/// Before `off` is switched off: end the shots and the manifold runs of every room that use any of it,
+/// so none counts water that did not flow, or doses a tank that no longer mixes. With a room, all its shots.
+pub(crate) fn end_users(
+    store: &Store,
+    room_id: Option<&str>,
+    off: &[String],
+    why: &str,
+) -> Result<()> {
+    manifold::stop_users(store, off, why);
     for s in store.list_active_shots()? {
-        if (s.room_id == room_id || devices(&s).iter().any(|e| off.contains(e)))
+        if (room_id == Some(s.room_id.as_str()) || devices(&s).iter().any(|e| off.contains(e)))
             && let Some(said) = lock(&LIVE).get_mut(&s.id)
         {
             said.get_or_insert_with(|| why.into());
@@ -1702,7 +1708,7 @@ pub(crate) async fn stop_room(io: Io<'_>, room_id: &str, what: Stopping) -> Resu
             }
         }
     }
-    end_shots(store, room_id, &all, words)?;
+    end_users(store, Some(room_id), &all, words)?;
     if what != Stopping::All
         && let Some(other) = plumbing::other_valve(io, &room).await
     {

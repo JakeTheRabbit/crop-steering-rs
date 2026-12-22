@@ -22,6 +22,7 @@ mod tank;
 
 pub(crate) use run::boot_id;
 pub use run::request_stop;
+pub(crate) use run::stop_users;
 use run::{BLIND_S, CONFIRM_S, Plan, Run};
 pub use tank::{level_from_distance, level_from_sensor};
 
@@ -1235,6 +1236,8 @@ async fn manual_off(ctx: Ctx<'_>, room: &Room, solenoid: &str, entity: &str) -> 
         );
     }
     list.push(entity.to_string());
+    let words = format!("{} was switched off by hand", list.join(", "));
+    actuator::end_users(ctx.store, None, &list, &words)?;
     let mut rec = run::manual_record(ctx, room, &format!("{solenoid} off by hand"), list.clone());
     ctx.store.record_active_sequence(&rec)?;
     by_hand_is_over(ctx, room, &list)?;
@@ -1367,6 +1370,7 @@ pub async fn set_pump_prime(
         if backend.is_shadow() {
             return shadow_off(ctx, &list).await;
         }
+        stop_users(store, &list, "its dosing pump was switched off by hand");
         let room = load_room(ctx, room_id)?;
         let mut rec = run::manual_record(ctx, &room, "Prime off", list.clone());
         rec.kind = "prime".into();
@@ -1467,7 +1471,7 @@ pub(crate) async fn trip_leak(ctx: Ctx<'_>, room_id: &str) -> Result<Room> {
     } else {
         let list = run::manifold_entities(ctx, &room)?;
         let words = format!("a leak in {} switched its water off", room.name);
-        actuator::end_shots(ctx.store, room_id, &list, &words)?;
+        actuator::end_users(ctx.store, Some(room_id), &list, &words)?;
         let mut rec = run::manual_record(ctx, &room, "Sump leak stop", list.clone());
         rec.kind = "leak".into();
         ctx.store.record_active_sequence(&rec)?;

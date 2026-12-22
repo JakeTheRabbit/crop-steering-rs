@@ -6,6 +6,7 @@ use crate::{climate, plumbing, watchdog};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use crop_steering_engine::{AlertSeverity, Quantity, UnitStatus, to_canonical};
+use crop_steering_store::Store;
 use crop_steering_store::models::{
     ActiveSequenceRecord, HardwareMapping, Room, SequenceLogEntry, VolumeRestore, Zone,
 };
@@ -39,7 +40,10 @@ static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Mutex::defau
 static BEGIN: Mutex<()> = Mutex::new(());
 
 struct Live {
+    store: usize,
     room_id: String,
+    /// Everything it may use.
+    uses: Vec<String>,
     stop: Option<String>,
 }
 
@@ -58,6 +62,16 @@ pub(crate) fn boot_id() -> &'static str {
 pub fn request_stop(room_id: &str) {
     for run in live().values_mut().filter(|r| r.room_id == room_id) {
         run.stop.get_or_insert_with(|| "stop requested".into());
+    }
+}
+
+/// The same for the runs of any room that use something of `off`.
+pub(crate) fn stop_users(store: &Store, off: &[String], why: &str) {
+    let store = store.id();
+    for run in live().values_mut().filter(|r| r.store == store) {
+        if run.uses.iter().any(|e| off.contains(e)) {
+            run.stop.get_or_insert_with(|| why.into());
+        }
     }
 }
 
@@ -256,7 +270,9 @@ impl<'a> Run<'a> {
         live().insert(
             rec.id.clone(),
             Live {
+                store: ctx.store.id(),
                 room_id: room.id.clone(),
+                uses: rec.off.clone(),
                 stop: None,
             },
         );
@@ -334,9 +350,20 @@ impl<'a> Run<'a> {
     /// End the run now if it must end: a stop, the kill switch, a fault, a leak, its time, or a
     /// tank that is no longer being mixed.
     pub async fn check(&mut self) -> Result<()> {
-        if let Some(why) = live().get(&self.rec.id).and_then(|l| l.stop.clone()) {
-            bail!(why);
+        self.asked_to_stop()?;
+        self.look().await?;
+        // Asked while it looked: what follows can be a dose.
+        self.asked_to_stop()
+    }
+
+    fn asked_to_stop(&self) -> Result<()> {
+        match live().get(&self.rec.id).and_then(|l| l.stop.clone()) {
+            Some(why) => bail!(why),
+            None => Ok(()),
         }
+    }
+
+    async fn look(&mut self) -> Result<()> {
         if self.secs(&self.began) > self.budget_s {
             bail!("it ran past its watchdog");
         }
