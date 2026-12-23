@@ -178,7 +178,7 @@ pub trait HardwareBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<EntityState>>;
 
-    /// Send a persistent notification or target service (e.g. `notify.mobile_app_phone`).
+    /// Send a persistent notification or target service (e.g. `notify.mobile_app_phone` or `script.my_alert`).
     async fn notify(&self, target: Option<&str>, title: &str, message: &str) -> Result<()>;
 
     /// Check connectivity to the backend.

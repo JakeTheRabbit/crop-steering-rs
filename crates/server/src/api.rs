@@ -633,7 +633,9 @@ async fn patch_room(
     if let Some(targets) = &b.notify_targets
         && targets.iter().any(|t| !notify_target(t))
     {
-        return Err(bad("notify_targets: each must read like notify.my_phone"));
+        return Err(bad(
+            "notify_targets: each must read like notify.my_phone or script.my_alert",
+        ));
     }
     if let Some(o) = &b.options {
         check_options(o)?;
@@ -684,8 +686,7 @@ async fn patch_room(
 }
 
 fn notify_target(t: &str) -> bool {
-    t.strip_prefix("notify.")
-        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    t.contains('.') && crop_steering_ha::client::alert_service(t).is_some()
 }
 
 fn check_options(o: &RoomOptions) -> Result<(), Denied> {
@@ -2267,7 +2268,9 @@ async fn upsert_alert_rule(
         .as_deref()
         .is_some_and(|t| !notify_target(t))
     {
-        return Err(bad("notify_target must read like notify.my_phone"));
+        return Err(bad(
+            "notify_target must read like notify.my_phone or script.my_alert",
+        ));
     }
     if let Some(id) = &rule.room_id {
         st.room(id)?;

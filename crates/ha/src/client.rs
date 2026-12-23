@@ -137,6 +137,19 @@ pub fn valid_entity_id(entity_id: &str) -> bool {
             .is_some_and(|(domain, object)| ok(domain) && ok(object))
 }
 
+/// The service an alert target names: `notify.my_phone`, just `my_phone`, or a script that takes a
+/// title and a message. Nothing else can be called by way of an alert.
+pub fn alert_service(target: &str) -> Option<(&str, &str)> {
+    let (domain, service) = target.split_once('.').unwrap_or(("notify", target));
+    let allowed = match domain {
+        "notify" => true,
+        // These act on scripts and are none themselves.
+        "script" => !matches!(service, "turn_on" | "turn_off" | "toggle" | "reload"),
+        _ => false,
+    };
+    (allowed && valid_entity_id(&format!("{domain}.{service}"))).then_some((domain, service))
+}
+
 impl HomeAssistantClient {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
         Self::with_timing(base_url, token, Timing::default())
@@ -799,17 +812,17 @@ impl HardwareBackend for HomeAssistantClient {
     async fn notify(&self, target: Option<&str>, title: &str, message: &str) -> Result<()> {
         let mut sent = Ok(());
         if let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) {
-            let service = target.strip_prefix("notify.").unwrap_or(target);
-            sent = if valid_entity_id(&format!("notify.{service}")) {
-                self.call_service(
-                    "notify",
-                    service,
-                    json!({ "title": title, "message": message }),
-                    Retry::NotSent,
-                )
-                .await
-            } else {
-                Err(anyhow!("{target:?} is not a notify service"))
+            sent = match alert_service(target) {
+                Some((domain, service)) => {
+                    self.call_service(
+                        domain,
+                        service,
+                        json!({ "title": title, "message": message }),
+                        Retry::NotSent,
+                    )
+                    .await
+                }
+                None => Err(anyhow!("{target:?} is not a notify service or a script")),
             };
         }
         // One card per title: the same alert again replaces its card.

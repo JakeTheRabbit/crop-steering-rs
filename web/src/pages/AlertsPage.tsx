@@ -216,9 +216,9 @@ export function AlertsPage({ onRefresh, onNotify }: AlertsPageProps) {
                   </div>
                 </div>
                 <div className="space-y-1">
-                  <Label>HA Notify Service (optional)</Label>
+                  <Label>HA Notify Service or Script (optional)</Label>
                   <Input
-                    placeholder="e.g. notify.mobile_app_phone"
+                    placeholder="e.g. notify.mobile_app_phone or script.my_alert"
                     value={notifyTarget}
                     onChange={(e) => setNotifyTarget(e.target.value)}
                   />

@@ -481,11 +481,19 @@ async fn numbers_and_ids_outside_their_limits_are_refused_and_change_nothing() {
         json!({ "lights_on_hour": 30.0 }),
         json!({ "timezone": "Mars/Base" }),
         json!({ "notify_targets": ["../../services/homeassistant.restart"] }),
+        json!({ "notify_targets": ["switch.turn_on"] }),
+        json!({ "notify_targets": ["script.turn_off"] }),
         json!({ "name": "" }),
     ] {
         let (status, answer) = rig.ok("PATCH", "/api/rooms/room-a", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
     }
+    let after = serde_json::to_string(&rig.store.get_room("room-a").unwrap()).unwrap();
+    assert_eq!(after, before);
+    let targets = json!({ "notify_targets": ["notify.demo_phone", "script.demo_push"] });
+    let (status, answer) = rig.ok("PATCH", "/api/rooms/room-a", targets).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let before = serde_json::to_string(&rig.store.get_room("room-a").unwrap()).unwrap();
     let mut hw = json!(rig.store.get_room("room-a").unwrap().unwrap().hardware);
     for bad in ["switch.pump/../../config", "sensor.demo_pump", "pump"] {
         hw["pump_entity"] = json!(bad);
