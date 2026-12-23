@@ -74,7 +74,10 @@ export function FloorModePage({
   if (!bundle) return null;
   const { room, zones } = bundle;
   const env = room.env;
-  const workModeActive = !env.co2_injecting && (env.light_dimmer_pct ?? 100) <= 50;
+  /** null: not mapped, so there is nothing to read or to switch. */
+  const dimmerPct = room.hardware.light_dimmer_entity ? (env.light_dimmer_pct ?? null) : null;
+  const exhaustPct = room.hardware.exhaust_fan_entity ? (env.exhaust_fan_pct ?? null) : null;
+  const workModeActive = !env.co2_injecting && dimmerPct !== null && dimmerPct <= 50;
 
   async function runClimateAction(
     key: string,
@@ -232,7 +235,7 @@ export function FloorModePage({
 
         <button
           type="button"
-          disabled={busyKey === "co2"}
+          disabled={busyKey === "co2" || !room.hardware.co2_valve_entity}
           onClick={() =>
             runClimateAction(
               "co2",
@@ -252,15 +255,15 @@ export function FloorModePage({
             </div>
           </div>
           <Badge variant={env.co2_injecting ? "success" : "secondary"}>
-            {env.co2_injecting ? "ON" : "OFF"}
+            {!room.hardware.co2_valve_entity ? "Not mapped" : env.co2_injecting ? "ON" : "OFF"}
           </Badge>
         </button>
 
         <button
           type="button"
-          disabled={busyKey === "dim"}
+          disabled={busyKey === "dim" || dimmerPct === null}
           onClick={() => {
-            const next = (env.light_dimmer_pct ?? 85) > 50 ? 40 : 90;
+            const next = (dimmerPct ?? 0) > 50 ? 40 : 90;
             runClimateAction("dim", { light_dimmer_pct: next }, `Lights set to ${next}%`);
           }}
           className="flex items-center justify-between rounded-xl border bg-card p-3.5 hover:bg-accent/40 transition-colors cursor-pointer"
@@ -270,20 +273,20 @@ export function FloorModePage({
             <div>
               <p className="text-xs font-medium">Lights</p>
               <p className="text-sm font-semibold tabular-nums">
-                {env.light_dimmer_pct ?? 0}%
+                {dimmerPct === null ? "—" : `${dimmerPct}%`}
               </p>
             </div>
           </div>
           <Badge variant="outline">
-            {(env.light_dimmer_pct ?? 85) > 50 ? "Dim" : "Full"}
+            {dimmerPct === null ? "Not mapped" : dimmerPct > 50 ? "Dim" : "Full"}
           </Badge>
         </button>
 
         <button
           type="button"
-          disabled={busyKey === "exhaust"}
+          disabled={busyKey === "exhaust" || exhaustPct === null}
           onClick={() => {
-            const next = (env.exhaust_fan_pct ?? 0) > 20 ? 0 : 100;
+            const next = (exhaustPct ?? 0) > 20 ? 0 : 100;
             runClimateAction(
               "exhaust",
               { exhaust_fan_pct: next },
@@ -297,18 +300,18 @@ export function FloorModePage({
             <div>
               <p className="text-xs font-medium">Air Purge</p>
               <p className="text-sm font-semibold tabular-nums">
-                {env.exhaust_fan_pct ?? 0}%
+                {exhaustPct === null ? "—" : `${exhaustPct}%`}
               </p>
             </div>
           </div>
-          <Badge variant={(env.exhaust_fan_pct ?? 0) > 20 ? "info" : "secondary"}>
-            {(env.exhaust_fan_pct ?? 0) > 20 ? "PURGE" : "IDLE"}
+          <Badge variant={(exhaustPct ?? 0) > 20 ? "info" : "secondary"}>
+            {exhaustPct === null ? "Not mapped" : exhaustPct > 20 ? "PURGE" : "IDLE"}
           </Badge>
         </button>
 
         <button
           type="button"
-          disabled={busyKey === "dehu"}
+          disabled={busyKey === "dehu" || !room.hardware.dehumidifier_1_entity}
           onClick={() =>
             runClimateAction(
               "dehu",
@@ -328,7 +331,7 @@ export function FloorModePage({
             </div>
           </div>
           <Badge variant={env.dehu_1_on ? "info" : "secondary"}>
-            {env.dehu_1_on ? "ON" : "OFF"}
+            {!room.hardware.dehumidifier_1_entity ? "Not mapped" : env.dehu_1_on ? "ON" : "OFF"}
           </Badge>
         </button>
       </div>

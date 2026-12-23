@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/metric-inspector";
 import { Progress } from "@/components/ui/progress";
 import { Sheet } from "@/components/ui/sheet";
+import { RoomControlPanel } from "@/components/RoomControlPanel";
 import {
   BandTrackVisual,
   DryCureVaultCard,
@@ -151,9 +152,13 @@ export function OverviewPage({
   }
 
   async function clearFaultLatch(roomId: string) {
-    await api.clearFault(roomId);
-    onNotify("Cleared CS-301 hardware fault latch (watering remains OFF until re-enabled)");
-    onRefresh();
+    try {
+      await api.clearFault(roomId);
+      onNotify("Cleared CS-301 hardware fault latch (watering remains OFF until re-enabled)");
+      onRefresh();
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "The fault was not cleared");
+    }
   }
 
   return (
@@ -286,11 +291,20 @@ export function OverviewPage({
       {visibleBundles.map(({ room, zones }) => {
         if (room.room_type === "dry_cure") {
           return (
-            <section key={room.id}>
+            <section key={room.id} className="space-y-4">
               <DryCureVaultCard
                 room={room}
                 onOpenClimate={() => onNavigate?.("climate", room.id)}
               />
+              {!overview.demo_mode && (
+                <RoomControlPanel
+                  room={room}
+                  zones={zones}
+                  serverShadow={overview.shadow ?? false}
+                  onRefresh={onRefresh}
+                  onNotify={onNotify}
+                />
+              )}
             </section>
           );
         }
@@ -344,16 +358,16 @@ export function OverviewPage({
                         {room.grow_stage} · Day {room.grow_day}/
                         {room.grow_total_days}
                       </Badge>
-                      <Badge
-                        variant={room.env.lights_on ? "warning" : "secondary"}
-                      >
-                        {room.env.lights_on ? (
-                          <Sun className="h-3 w-3" />
-                        ) : (
-                          <Moon className="h-3 w-3" />
-                        )}
-                        {room.env.lights_on ? "Lights On" : "Lights Off"}
-                      </Badge>
+                      {(overview.demo_mode || room.runtime?.last_pass_at) && (
+                        <Badge variant={room.env.lights_on ? "warning" : "secondary"}>
+                          {room.env.lights_on ? (
+                            <Sun className="h-3 w-3" />
+                          ) : (
+                            <Moon className="h-3 w-3" />
+                          )}
+                          {room.env.lights_on ? "Lights On" : "Lights Off"}
+                        </Badge>
+                      )}
                       {!room.watering_enabled && (
                         <Badge variant="destructive">Watering Off</Badge>
                       )}
@@ -383,7 +397,7 @@ export function OverviewPage({
                         {(
                           [
                             ["slab", "Slab Fill"],
-                            ["curve", "24h Curve"],
+                            ["curve", overview.demo_mode ? "24h Curve" : "Recent Curve"],
                             ["map", "Steering Map"],
                           ] as const
                         ).map(([id, label]) => (
@@ -476,6 +490,16 @@ export function OverviewPage({
                 </div>
               </CardContent>
             </Card>
+
+            {!overview.demo_mode && (
+              <RoomControlPanel
+                room={room}
+                zones={zones}
+                serverShadow={overview.shadow ?? false}
+                onRefresh={onRefresh}
+                onNotify={onNotify}
+              />
+            )}
 
             {/* Room-level 2D Steering Map when 'map' mode is active */}
             {vizMode === "map" && zones.length > 0 && (
@@ -574,12 +598,12 @@ export function OverviewPage({
                           <span>
                             Dryback{" "}
                             <strong className="text-foreground">
-                              {zone.live.dryback_pct.toFixed(1)}%
+                              {zone.live.peak_vwc > 0 ? `${zone.live.dryback_pct.toFixed(1)}%` : "—"}
                             </strong>
                           </span>
                           <span>
                             {zone.live.shot_count_today} shots ·{" "}
-                            {fmtRelativeMin(zone.live.minutes_since_shot)}
+                            {zone.live.last_shot_at && !zone.live.last_shot_is_anchor ? fmtRelativeMin(zone.live.minutes_since_shot) : "none yet"}
                           </span>
                         </div>
                         <div className="flex items-center justify-between text-muted-foreground tabular-nums">

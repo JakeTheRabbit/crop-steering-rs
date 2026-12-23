@@ -7,7 +7,9 @@ description = "Safety-first irrigation controller runtime with ordered guards, c
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 crop-steering-engine.workspace = true
 crop-steering-ha.workspace = true
 crop-steering-store.workspace = true
@@ -17,3 +19,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

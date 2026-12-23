@@ -147,13 +147,27 @@ pub struct ClimatePidConfig {
     pub grow_day: u32,
 }
 
-fn default_low_co2_ppm() -> f64 { 600.0 }
-fn default_low_co2_dim() -> u8 { 65 }
-fn default_co2_max_run() -> f64 { 5.0 }
-fn default_accl_start() -> f64 { 50.0 }
-fn default_accl_end() -> f64 { 90.0 }
-fn default_accl_days() -> u32 { 21 }
-fn default_grow_day() -> u32 { 1 }
+fn default_low_co2_ppm() -> f64 {
+    600.0
+}
+fn default_low_co2_dim() -> u8 {
+    65
+}
+fn default_co2_max_run() -> f64 {
+    5.0
+}
+fn default_accl_start() -> f64 {
+    50.0
+}
+fn default_accl_end() -> f64 {
+    90.0
+}
+fn default_accl_days() -> u32 {
+    21
+}
+fn default_grow_day() -> u32 {
+    1
+}
 
 impl Default for ClimatePidConfig {
     fn default() -> Self {
@@ -243,7 +257,10 @@ pub fn evaluate_climate_control(
         ));
         ("heat".to_string(), sp)
     } else {
-        ("fan_only".to_string(), (targets.temp_c * 10.0).round() / 10.0)
+        (
+            "fan_only".to_string(),
+            (targets.temp_c * 10.0).round() / 10.0,
+        )
     };
 
     // 2. Dehumidifier Staging (Stage 1 + Stage 2) & Humidifier (mutually exclusive)
@@ -302,9 +319,7 @@ pub fn evaluate_climate_control(
     let intake_u8 = ((exhaust_u8 as f64) * cfg.intake_ratio.clamp(0.0, 1.0)).round() as u8;
 
     // 4. CO2 Injection with Lights-ON, Exhaust-OFF & Safety Cutoff Interlocks
-    let co2_valve_on = if !targets.lights_on {
-        false
-    } else if co2 >= cfg.max_co2_safety_ppm {
+    let co2_valve_on = if !targets.lights_on || co2 >= cfg.max_co2_safety_ppm {
         false
     } else if cfg.co2_exhaust_interlock && exhaust_u8 >= 25 {
         if co2 < targets.co2_ppm - cfg.co2_deadband_ppm {
@@ -349,7 +364,11 @@ pub fn evaluate_climate_control(
         }
     }
     let mut low_co2_dimmed = false;
-    if lights_on && cfg.low_co2_dim_enabled && targets.co2_ppm >= 800.0 && co2 < cfg.low_co2_threshold_ppm {
+    if lights_on
+        && cfg.low_co2_dim_enabled
+        && targets.co2_ppm >= 800.0
+        && co2 < cfg.low_co2_threshold_ppm
+    {
         let cap = cfg.low_co2_dim_pct.clamp(25, 95);
         if dimmer > cap {
             dimmer = cap;

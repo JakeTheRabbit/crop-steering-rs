@@ -1,19 +1,21 @@
 services:
   crop-steering:
     build: .
-    container_name: crop-steering
     restart: unless-stopped
+    init: true
+    # Long enough to close a valve that is open.
+    stop_grace_period: 60s
     ports:
       - "8080:8080"
     volumes:
       - crop_steering_data:/data
     environment:
-      CROP_STEERING_HOST: "0.0.0.0"
-      CROP_STEERING_PORT: "8080"
-      CROP_STEERING_DB: "/data/crop-steering.db"
-      # Uncomment for live Home Assistant (leave commented for built-in Demo Simulator)
-      # HA_URL: "http://homeassistant.local:8123"
-      # HA_TOKEN: "your_long_lived_access_token"
+      # Everyone on the network can reach this port. 16 characters or more.
+      CROP_STEERING_TOKEN: "${CROP_STEERING_TOKEN:?set a long random token in .env}"
+      HA_URL: "${HA_URL:-}"
+      HA_TOKEN: "${HA_TOKEN:-}"
+      # Decide and log only. Set to false once a room may be taken live.
+      CROP_STEERING_SHADOW: "${CROP_STEERING_SHADOW:-true}"
 
 volumes:
   crop_steering_data:

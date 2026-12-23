@@ -348,7 +348,7 @@ mod tests {
                 label: format!("{:02}:00", (i * 20 / 60) % 24),
                 actual_vwc: Some(64.0),
                 actual_ec: Some(5.0),
-                lights_on: i >= 24 && i < 60,
+                lights_on: (24..60).contains(&i),
             })
             .collect();
 

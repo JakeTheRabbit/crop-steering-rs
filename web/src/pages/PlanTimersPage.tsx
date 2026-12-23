@@ -295,7 +295,6 @@ export function PlanTimersPage({
             <Card>
               <CardContent className="p-8 text-center text-sm text-muted-foreground">
                 No multi-stage grow plan configured for {bundle.room.name} yet.
-                Switch to Flower Room 1 to inspect the 9-week Athena Rockwool plan.
               </CardContent>
             </Card>
           )}

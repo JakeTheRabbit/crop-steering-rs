@@ -1,6 +1,10 @@
 use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::clock::local_instant;
+use crate::pynum;
 
 #[derive(Debug, Error)]
 pub enum TimerError {
@@ -54,28 +58,37 @@ pub struct PlannedIntent {
     pub duration_s: f64,
 }
 
+/// `int(text)` as Python reads it: spaces, a sign and single underscores between digits are fine.
+fn py_int(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let clean = digits
+        .split('_')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    clean.then(|| t.replace('_', "").parse().ok()).flatten()
+}
+
 fn parse_hhmm(hhmm: &str) -> Result<f64, TimerError> {
-    let parts: Vec<&str> = hhmm.trim().split(':').collect();
-    if parts.len() != 2 {
-        return Err(TimerError::Invalid(format!(
-            "time must be HH:MM, got {hhmm:?}"
-        )));
+    let parsed = hhmm
+        .split_once(':')
+        .and_then(|(h, m)| Some((py_int(h)?, py_int(m)?)));
+    match parsed {
+        Some((h, m)) if (0..24).contains(&h) && (0..60).contains(&m) => Ok((h * 60 + m) as f64),
+        _ => Err(TimerError::Invalid(format!(
+            "time must be HH:MM, got {}",
+            pynum::repr(hhmm)
+        ))),
     }
-    let h: u32 = parts[0]
-        .parse()
-        .map_err(|_| TimerError::Invalid(format!("time must be HH:MM, got {hhmm:?}")))?;
-    let m: u32 = parts[1]
-        .parse()
-        .map_err(|_| TimerError::Invalid(format!("time must be HH:MM, got {hhmm:?}")))?;
-    if h >= 24 || m >= 60 {
-        return Err(TimerError::Invalid(format!(
-            "time must be HH:MM, got {hhmm:?}"
-        )));
-    }
-    Ok((h * 60 + m) as f64)
 }
 
 fn window_bounds(w: &TimerWindow, lights: (f64, f64)) -> Result<(f64, f64), TimerError> {
+    if matches!(w, TimerWindow::LightsOn | TimerWindow::LightsOff)
+        && !(lights.0.is_finite() && lights.1.is_finite())
+    {
+        return Err(TimerError::Invalid(
+            "the room's lights hours cannot be read".into(),
+        ));
+    }
     let (on, off) = (lights.0 * 60.0, lights.1 * 60.0);
     let (a, b) = match w {
         TimerWindow::All => return Ok((0.0, 1440.0)),
@@ -94,9 +107,14 @@ pub fn validate_program(
     if program.zones.is_empty() {
         return Err(TimerError::Invalid("pick at least one zone".into()));
     }
-    if !program.duration_s.is_finite() || program.duration_s <= 0.0 {
+    if !program.duration_s.is_finite() {
         return Err(TimerError::Invalid(
-            "duration must be greater than 0 seconds".into(),
+            "duration must be a number of seconds".into(),
+        ));
+    }
+    if program.duration_s <= 0.0 {
+        return Err(TimerError::Invalid(
+            "duration must be greater than 0".into(),
         ));
     }
     if let TimerWindow::Custom { from, to } = &program.window
@@ -110,10 +128,13 @@ pub fn validate_program(
 
     match program.kind {
         TimerKind::Recycle => {
-            let interval = program.interval_min.ok_or_else(|| {
-                TimerError::Invalid("interval must be a number of minutes".into())
-            })?;
-            if !interval.is_finite() || interval < 1.0 {
+            let interval = program
+                .interval_min
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    TimerError::Invalid("interval must be a number of minutes".into())
+                })?;
+            if interval < 1.0 {
                 return Err(TimerError::Invalid(
                     "interval must be at least 1 minute".into(),
                 ));
@@ -161,9 +182,19 @@ pub fn validate_program(
     Ok(clean)
 }
 
+/// `timedelta(minutes=m)`: whole microseconds, ties to even.
+fn minutes(m: f64) -> Duration {
+    Duration::microseconds((m.trunc() as i64) * 60_000_000)
+        + Duration::microseconds((m.fract() * 60_000_000.0).round_ties_even() as i64)
+}
+
+/// The program's slots in `[start, end)`, on the room's own wall clock: a 06:00 slot is 06:00 in
+/// `tz` on every day of the year. A time a daylight-saving change skips has no slot that day, and
+/// one it repeats has its slot at the first occurrence only.
 pub fn project_intents(
     program: &TimerProgram,
     lights: (f64, f64),
+    tz: Tz,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<PlannedIntent>, TimerError> {
@@ -222,14 +253,14 @@ pub fn project_intents(
         TimerKind::OneOff => unreachable!(),
     }
 
-    let mut day = start.date_naive() - Duration::days(1);
-    let end_day = end.date_naive();
+    let end_day = end.with_timezone(&tz).date_naive();
+    let mut day = start.with_timezone(&tz).date_naive() - Duration::days(1);
     while day <= end_day {
-        let midnight = NaiveDateTime::new(day, NaiveTime::MIN).and_utc();
-        let base = midnight + Duration::seconds((w_from * 60.0).round() as i64);
+        let base = NaiveDateTime::new(day, NaiveTime::MIN) + minutes(w_from);
         for &off in &offsets {
-            let at = base + Duration::seconds((off * 60.0).round() as i64);
-            emit(at);
+            if let Some(at) = local_instant(tz, base + minutes(off)) {
+                emit(at);
+            }
         }
         day += Duration::days(1);
     }
@@ -262,7 +293,65 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let end = start + Duration::hours(24);
-        let intents = project_intents(&prog, (6.0, 18.0), start, end).unwrap();
+        let intents = project_intents(&prog, (6.0, 18.0), Tz::UTC, start, end).unwrap();
         assert_eq!(intents.len(), 8); // 4 shots x 2 zones
+    }
+
+    fn daily(from: &str, to: &str) -> TimerProgram {
+        TimerProgram {
+            id: "t".into(),
+            room_id: "r".into(),
+            name: "daily".into(),
+            kind: TimerKind::Simple,
+            zones: vec![1],
+            duration_s: 30.0,
+            active: true,
+            window: TimerWindow::Custom {
+                from: from.into(),
+                to: to.into(),
+            },
+            sync_time: None,
+            interval_min: None,
+            frequency_per_day: Some(1),
+            start_at: None,
+        }
+    }
+
+    fn slots(p: &TimerProgram, start: &str, end: &str) -> Vec<String> {
+        let tz = chrono_tz::Pacific::Auckland;
+        project_intents(
+            p,
+            (6.0, 18.0),
+            tz,
+            start.parse().unwrap(),
+            end.parse().unwrap(),
+        )
+        .unwrap()
+        .iter()
+        .map(|i| i.at.with_timezone(&tz).format("%d %H:%M").to_string())
+        .collect()
+    }
+
+    #[test]
+    fn a_six_oclock_slot_is_six_in_the_room_on_both_sides_of_daylight_saving() {
+        let p = daily("06:00", "07:00");
+        assert_eq!(
+            slots(&p, "2026-09-25T12:00:00Z", "2026-09-28T11:00:00Z"),
+            ["26 06:00", "27 06:00", "28 06:00"]
+        );
+    }
+
+    #[test]
+    fn a_skipped_time_has_no_slot_and_a_repeated_one_has_one() {
+        // 02:30 does not exist on 27 September; it happens twice on 5 April.
+        let p = daily("02:30", "07:00");
+        assert_eq!(
+            slots(&p, "2026-09-25T12:00:00Z", "2026-09-28T11:00:00Z"),
+            ["26 02:30", "28 02:30"]
+        );
+        assert_eq!(
+            slots(&p, "2026-04-04T12:00:00Z", "2026-04-05T12:00:00Z"),
+            ["05 02:30"]
+        );
     }
 }

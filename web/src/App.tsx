@@ -29,8 +29,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { api, isStaticDemo } from "@/lib/api";
-import type { OverviewResponse } from "@/lib/types";
+import { ApiError, api, isStaticDemo, socketAddress } from "@/lib/api";
+import type { OverviewResponse, ServerStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AiControlPage } from "@/pages/AiControlPage";
 import { AlertsPage } from "@/pages/AlertsPage";
@@ -72,7 +72,9 @@ export function App() {
     [],
   );
   const [overview, setOverview] = React.useState<OverviewResponse | null>(null);
+  const [status, setStatus] = React.useState<ServerStatus | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [locked, setLocked] = React.useState<"login" | "locked" | null>(null);
   const [page, setPage] = React.useState<NavPage>(() => {
     const p = initialSearch.get("page");
     if (p === "forecast") return "twin";
@@ -158,25 +160,34 @@ export function App() {
       const data = await api.overview();
       setOverview(data);
       setError(null);
+      setLocked(null);
+      if (!data.demo_mode) setStatus(await api.status());
     } catch (e) {
+      if (e instanceof ApiError && (e.code === "login" || e.code === "locked")) {
+        setLocked(e.code);
+        setOverview(null);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Failed to connect to server");
     }
   }, []);
 
   React.useEffect(() => {
-    refresh();
+    void refresh();
     if (isStaticDemo()) return;
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/api/ws`);
-    ws.onmessage = () => {
-      refresh();
-    };
     const poll = setInterval(refresh, 15000);
-    return () => {
-      ws.close();
-      clearInterval(poll);
-    };
+    return () => clearInterval(poll);
   }, [refresh]);
+
+  const signedIn = overview !== null && !isStaticDemo();
+  React.useEffect(() => {
+    if (!signedIn) return;
+    const ws = new WebSocket(socketAddress());
+    ws.onmessage = () => {
+      void refresh();
+    };
+    return () => ws.close();
+  }, [refresh, signedIn]);
 
   const activeBundle =
     overview?.rooms.find((r) => r.room.id === selectedRoomId) ??
@@ -195,7 +206,10 @@ export function App() {
     { id: "climate", label: "Climate & Env", mobileLabel: "Climate", icon: Snowflake },
     { id: "scheduler", label: "Grow Scheduler", mobileLabel: "Scheduler", icon: CalendarRange },
     { id: "graphs", label: "Sensor Graphing", mobileLabel: "Sensor Graphs", icon: Activity },
-    { id: "analytics", label: "Grow Analytics", mobileLabel: "Run Replay", icon: Film },
+    // Its runs, photos and curves are made up, so only the demo shows them
+    ...(overview?.demo_mode
+      ? [{ id: "analytics" as const, label: "Grow Analytics", mobileLabel: "Run Replay", icon: Film }]
+      : []),
     { id: "recipes", label: "Strain Recipes", mobileLabel: "Recipes", icon: BookOpen },
     { id: "targets", label: "Targets", mobileLabel: "Targets", icon: Sliders },
     { id: "twin", label: "Forecast", mobileLabel: "Forecast", icon: TrendingUp },
@@ -311,7 +325,7 @@ export function App() {
           </div>
           <div className="leading-tight">
             <p className="text-sm font-semibold tracking-tight">Crop Steering</p>
-            <p className="text-[11px] text-muted-foreground">Rust Engine · v0.1</p>
+            <p className="text-[11px] text-muted-foreground">Rust Engine{status ? ` · v${status.version}` : ""}</p>
           </div>
         </div>
 
@@ -418,11 +432,17 @@ export function App() {
               <Badge variant="info" className="hidden sm:inline-flex">
                 Demo Simulator
               </Badge>
-            ) : (
-              <Badge variant="success" className="hidden sm:inline-flex">
-                Live Home Assistant
+            ) : status?.backend_connected === false || error ? (
+              <Badge variant="destructive" title={status?.backend_problem ?? undefined}>
+                {error ? "No Controller" : "HA Not Connected"}
               </Badge>
-            )}
+            ) : overview?.shadow ? (
+              <Badge variant="info">Shadow Only</Badge>
+            ) : status ? (
+              <Badge variant="success" className="hidden sm:inline-flex">
+                Home Assistant
+              </Badge>
+            ) : null}
             <Button
               variant="outline"
               size="sm"
@@ -504,7 +524,15 @@ export function App() {
 
         {/* Page Content (mobile-first padding + clearance for bottom nav bar) */}
         <main className="flex-1 px-3 py-4 pb-24 sm:px-4 lg:p-6 lg:pb-6 max-w-7xl w-full mx-auto">
-          {error ? (
+          {!error && overview && !overview.demo_mode && status?.backend_connected === false && (
+            <div className="mb-4 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+              <strong>Home Assistant is not connected, so nothing is watered.</strong>{" "}
+              {status.backend_problem}
+            </div>
+          )}
+          {locked ? (
+            <LoginCard state={locked} onDone={refresh} />
+          ) : error ? (
             <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 text-sm text-destructive">
               <strong>Connection error:</strong> {error}
             </div>
@@ -556,7 +584,7 @@ export function App() {
               selectedRoomId={selectedRoomId}
               onNotify={notify}
             />
-          ) : page === "analytics" ? (
+          ) : page === "analytics" && overview.demo_mode ? (
             <GrowAnalyticsPage
               overview={overview}
               selectedRoomId={selectedRoomId}
@@ -621,6 +649,10 @@ export function App() {
             />
           ) : page === "alerts" ? (
             <AlertsPage onRefresh={refresh} onNotify={notify} />
+          ) : page === "analytics" ? (
+            <p className="py-16 text-center text-sm text-muted-foreground">
+              Grow Analytics replays made-up runs, so it is only in the demo.
+            </p>
           ) : (
             <SettingsPage
               overview={overview}
@@ -889,5 +921,50 @@ export function App() {
         </p>
       </Dialog>
     </div>
+  );
+}
+
+function LoginCard({ state, onDone }: { state: "login" | "locked"; onDone: () => void }) {
+  const [token, setToken] = React.useState("");
+  const [problem, setProblem] = React.useState<string | null>(null);
+
+  if (state === "locked") {
+    return (
+      <div className="mx-auto mt-12 max-w-md rounded-xl border bg-card p-6 text-sm space-y-2">
+        <p className="font-semibold">This server is locked</p>
+        <p className="text-muted-foreground">
+          It listens on the network and has no access token. Set CROP_STEERING_TOKEN to at least 16
+          characters and restart it. The controller itself keeps running.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <form
+      className="mx-auto mt-12 max-w-md rounded-xl border bg-card p-6 text-sm space-y-3"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        try {
+          await api.login(token);
+          onDone();
+        } catch (err) {
+          setProblem(err instanceof Error ? err.message : "Sign-in failed");
+        }
+      }}
+    >
+      <p className="font-semibold">Sign in</p>
+      <Input
+        autoFocus
+        type="password"
+        autoComplete="current-password"
+        placeholder="Access token"
+        value={token}
+        onChange={(e) => setToken(e.target.value)}
+      />
+      {problem && <p className="text-xs text-destructive">{problem}</p>}
+      <Button type="submit" disabled={!token}>
+        Sign in
+      </Button>
+    </form>
   );
 }

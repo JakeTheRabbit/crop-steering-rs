@@ -65,7 +65,10 @@ pub fn compute_two_point_calibration(
 
 /// Compute dosing pump flow rate (mL/s) from a timed catch test.
 pub fn compute_pump_calibration(measured_ml: f64, run_seconds: f64) -> Option<f64> {
-    if !measured_ml.is_finite() || !run_seconds.is_finite() || measured_ml <= 0.0 || run_seconds < 2.0
+    if !measured_ml.is_finite()
+        || !run_seconds.is_finite()
+        || measured_ml <= 0.0
+        || run_seconds < 2.0
     {
         return None;
     }
@@ -177,6 +180,48 @@ pub fn suggest_setpoints(
     }
 }
 
+/// Maintenance uses the grow day's settled P1 high. Neither a P2 spike
+/// nor the configured field capacity can move the dryback reference.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Maintenance {
+    pub peak: f64,
+    pub drop_points: Option<f64>,
+    pub dryback_pct: Option<f64>,
+    pub excess_points: Option<f64>,
+    pub lift_points: Option<f64>,
+    pub rewater: Option<f64>,
+}
+
+pub fn maintenance_from_p1(
+    p1_peak: Option<f64>,
+    vwc: Option<f64>,
+    gain: Option<f64>,
+    shot_pct: Option<f64>,
+    rescue_floor: Option<f64>,
+) -> Option<Maintenance> {
+    let peak = p1_peak.filter(|v| *v > 0. && *v < 100.)?;
+    let delta = vwc.filter(|v| *v > 0. && *v < 100.).map(|v| peak - v);
+    let drop_points = delta.map(|d| d.max(0.));
+    let lift_points = gain
+        .filter(|g| g.is_finite() && *g > 0.)
+        .zip(shot_pct.filter(|s| *s > 0. && *s <= 20.))
+        .map(|(g, s)| g * s)
+        .filter(|lift| *lift > 0. && *lift < peak);
+    // Reject a band which would encroach on the rescue margin.
+    let rewater = lift_points
+        .zip(rescue_floor)
+        .filter(|(lift, floor)| *floor > 0. && peak - lift >= floor + 3.)
+        .map(|(lift, _)| peak - lift);
+    Some(Maintenance {
+        peak,
+        drop_points,
+        dryback_pct: drop_points.map(|d| d * 100. / peak),
+        excess_points: delta.map(|d| (-d).max(0.)),
+        lift_points,
+        rewater,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrybackStats {
     pub avg_overnight_dryback_pct: f64,
@@ -188,7 +233,10 @@ pub struct DrybackStats {
 }
 
 /// Summarize dryback & moisture/EC dynamics from ordered telemetry samples `(vwc, ec, lights_on)`.
-pub fn analyze_dryback(samples: &[(Option<f64>, Option<f64>, bool)], step_minutes: f64) -> DrybackStats {
+pub fn analyze_dryback(
+    samples: &[(Option<f64>, Option<f64>, bool)],
+    step_minutes: f64,
+) -> DrybackStats {
     let vwcs: Vec<f64> = samples.iter().filter_map(|(v, _, _)| *v).collect();
     let ecs: Vec<f64> = samples.iter().filter_map(|(_, e, _)| *e).collect();
     if vwcs.is_empty() {
@@ -234,7 +282,8 @@ pub fn analyze_dryback(samples: &[(Option<f64>, Option<f64>, bool)], step_minute
     let hours_per_step = (step_minutes / 60.0).max(1.0 / 60.0);
     let mut rates = Vec::new();
     for w in samples.windows(2) {
-        if w[0].2 && w[1].2
+        if w[0].2
+            && w[1].2
             && let (Some(a), Some(b)) = (w[0].0, w[1].0)
             && a > b
         {

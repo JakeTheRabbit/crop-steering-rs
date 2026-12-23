@@ -7,5 +7,11 @@ description = "Pure, zero-I/O crop steering irrigation decision engine (P0-P3)"
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+flate2 = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1,17 +1,25 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use chrono::{Duration, Utc};
 use clap::Parser;
 use crop_steering_engine::{error_code_catalog, lookup_error_code, validate_params};
 use crop_steering_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(name = "crop-steering-mcp", about = "Safe Crop Steering MCP Server (stdio JSON-RPC 2.0)")]
+#[command(
+    name = "crop-steering-mcp",
+    about = "Safe Crop Steering MCP Server (stdio JSON-RPC 2.0)"
+)]
 struct Args {
-    /// Path to the Crop Steering SQLite database
-    #[arg(long, env = "CROP_STEERING_DB", default_value = "data/crop-steering.db")]
+    /// Path to the Crop Steering SQLite database. The server makes it; this program never does
+    #[arg(
+        long,
+        env = "CROP_STEERING_DB",
+        default_value = "data/crop-steering.db"
+    )]
     db: PathBuf,
 }
 
@@ -67,6 +75,21 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "list_decisions",
+                "description": "What the controller decided for each zone and why, newest first. outcome is fired, would_fire (the room is in shadow: nothing was switched), held, failed or idle. Read-only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room_id": { "type": "string" },
+                        "zone_id": { "type": "integer" },
+                        "hours": { "type": "integer", "default": 24, "maximum": 168 },
+                        "limit": { "type": "integer", "default": 50, "maximum": 200 }
+                    },
+                    "required": ["room_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "list_alerts",
                 "description": "List active or historical CS-xxx alerts.",
                 "inputSchema": {
@@ -118,6 +141,8 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> Result<Value> {
                     "room_id": r.id,
                     "name": r.name,
                     "active": r.active,
+                    "control_mode": r.control_mode,
+                    "last_pass_at": r.runtime.last_pass_at,
                     "watering_enabled": r.watering_enabled,
                     "hardware_fault_latch": r.hardware_fault_latch,
                     "substrate": r.substrate,
@@ -142,10 +167,7 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> Result<Value> {
         }
         "list_shots" => {
             let room_id = args.get("room_id").and_then(|v| v.as_str());
-            let zone_id = args
-                .get("zone_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
+            let zone_id = zone_arg(args)?;
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -153,6 +175,28 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> Result<Value> {
                 .min(100) as usize;
             let shots = store.list_shots(room_id, zone_id, limit)?;
             Ok(json!({ "shots": shots }))
+        }
+        "list_decisions" => {
+            let room_id = args
+                .get("room_id")
+                .and_then(|v| v.as_str())
+                .context("room_id is required")?;
+            store
+                .get_room(room_id)?
+                .with_context(|| format!("room not found: {room_id}"))?;
+            let whole = |key: &str, default: u64, max: u64| {
+                args.get(key)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(default)
+                    .clamp(1, max)
+            };
+            let since = Utc::now() - Duration::hours(whole("hours", 24, 168) as i64);
+            let mut list = store.list_decisions(room_id, zone_arg(args)?, since, 50_000)?;
+            // A pass that decided nothing new says nothing.
+            list.retain(|d| d.outcome != "idle" || d.phase != d.phase_before);
+            list.reverse();
+            list.truncate(whole("limit", 50, 200) as usize);
+            Ok(json!({ "decisions": list }))
         }
         "list_alerts" => {
             let only_active = args
@@ -174,36 +218,32 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> Result<Value> {
                 .get("room_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("room_id is required"))?;
-            let zone_id = args
-                .get("zone_id")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow::anyhow!("zone_id is required"))?
-                as u32;
+            let zone_id = zone_arg(args)?.context("zone_id is required")?;
             let zone = store
                 .get_zone(room_id, zone_id)?
                 .ok_or_else(|| anyhow::anyhow!("zone {zone_id} not found in {room_id}"))?;
             let mut proposed = zone.params.clone();
-            if let Some(v) = args.get("p1_target").and_then(|v| v.as_f64()) {
-                proposed.p1_target = v;
-            }
-            if let Some(v) = args.get("p2_threshold").and_then(|v| v.as_f64()) {
-                proposed.p2_threshold = v;
-            }
-            if let Some(v) = args.get("p2_shot_size").and_then(|v| v.as_f64()) {
-                proposed.p2_shot_size = v;
-            }
-            if let Some(v) = args.get("dryback_target").and_then(|v| v.as_f64()) {
-                proposed.dryback_target = v;
-            }
-            if let Some(v) = args.get("ec_target_p2").and_then(|v| v.as_f64()) {
-                proposed.ec_target_p2 = v;
-            }
-            if let Some(v) = args.get("max_daily_volume").and_then(|v| v.as_f64()) {
-                proposed.max_daily_volume = v;
+            for (key, field) in [
+                ("p1_target", &mut proposed.p1_target),
+                ("p2_threshold", &mut proposed.p2_threshold),
+                ("p2_shot_size", &mut proposed.p2_shot_size),
+                ("dryback_target", &mut proposed.dryback_target),
+                ("ec_target_p2", &mut proposed.ec_target_p2),
+                ("max_daily_volume", &mut proposed.max_daily_volume),
+            ] {
+                match args.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(v) => {
+                        *field = v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n >= 0.0)
+                            .with_context(|| format!("{key} must be a number of 0 or more"))?;
+                    }
+                }
             }
             let validated = validate_params(&proposed);
             Ok(json!({
-                "note": "Preview only — nothing was written. Apply reviewed changes in the dashboard.",
+                "note": "Preview only: nothing was written. Apply reviewed changes in the dashboard.",
                 "current": zone.params,
                 "proposed_validated": validated.params,
                 "warnings": validated.warnings
@@ -213,9 +253,105 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> Result<Value> {
     }
 }
 
+fn zone_arg(args: &Value) -> Result<Option<u32>> {
+    match args.get("zone_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .context("zone_id must be a whole number")?,
+        )),
+    }
+}
+
+fn open(db: &Path) -> Result<Store> {
+    if !db.is_file() {
+        bail!(
+            "there is no database at {}: start the server first, or give its path with --db",
+            db.display()
+        );
+    }
+    Store::open(db)
+}
+
+fn answer(store: &Store, line: &str) -> Option<RpcResponse> {
+    let req: RpcRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(_) => {
+            return Some(RpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(json!({ "code": -32700, "message": "Parse error" })),
+            });
+        }
+    };
+    // A notification (notifications/initialized) gets no answer
+    let id = req.id?;
+
+    Some(match req.method.as_str() {
+        "initialize" => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "protocolVersion": "2024-11-05",
+                "serverInfo": { "name": "crop-steering-mcp", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "tools": {} },
+                "instructions": "Safe read-only & preview MCP server for Crop Steering. No tool operates pumps/valves or activates watering."
+            })),
+            error: None,
+        },
+        "tools/list" => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(tool_definitions()),
+            error: None,
+        },
+        "tools/call" => {
+            let tool_name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tool_args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match call_tool(store, tool_name, &tool_args) {
+                Ok(val) => RpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "content": [{ "type": "text", "text": val.to_string() }]
+                    })),
+                    error: None,
+                },
+                Err(err) => RpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": err.to_string() }]
+                    })),
+                    error: None,
+                },
+            }
+        }
+        _ => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(
+                json!({ "code": -32601, "message": format!("Method not found: {}", req.method) }),
+            ),
+        },
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    let store = Store::open(&args.db)?;
+    let store = open(&args.db)?;
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -225,75 +361,66 @@ fn main() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let req: RpcRequest = match serde_json::from_str(&line) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let Some(id) = req.id else {
-            // Notification (e.g. notifications/initialized) — no response
+        let Some(resp) = answer(&store, &line) else {
             continue;
         };
-
-        let resp = match req.method.as_str() {
-            "initialize" => RpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": { "name": "crop-steering-mcp", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": {} },
-                    "instructions": "Safe read-only & preview MCP server for Crop Steering. No tool operates pumps/valves or activates watering."
-                })),
-                error: None,
-            },
-            "tools/list" => RpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(tool_definitions()),
-                error: None,
-            },
-            "tools/call" => {
-                let tool_name = req
-                    .params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let tool_args = req
-                    .params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match call_tool(&store, tool_name, &tool_args) {
-                    Ok(val) => RpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: Some(json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val)? }]
-                        })),
-                        error: None,
-                    },
-                    Err(err) => RpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: Some(json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": err.to_string() }]
-                        })),
-                        error: None,
-                    },
-                }
-            }
-            _ => RpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: None,
-                error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", req.method) })),
-            },
-        };
-
         writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
         stdout.flush()?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(store: &Store, tool: &str, arguments: Value) -> Value {
+        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments } });
+        answer(store, &line.to_string()).unwrap().result.unwrap()
+    }
+
+    #[test]
+    fn a_missing_database_is_named_and_not_made() {
+        let path =
+            std::env::temp_dir().join(format!("crop-steering-none-{}.db", std::process::id()));
+        assert!(open(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn no_tool_writes_or_moves_anything() {
+        let tools = tool_definitions();
+        for t in tools["tools"].as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert!(
+                ["list_", "get_", "lookup_", "preview_"]
+                    .iter()
+                    .any(|p| name.starts_with(p)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_input_is_an_error_and_never_ends_the_server() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            answer(&store, "{ not json").unwrap().error.unwrap()["code"],
+            -32700
+        );
+        assert!(answer(&store, r#"{"method":"notifications/initialized"}"#).is_none());
+        for (tool, args) in [
+            ("list_shots", json!({ "zone_id": 4_294_967_297_u64 })),
+            ("list_decisions", json!({ "room_id": "nowhere" })),
+            (
+                "preview_target_changes",
+                json!({ "room_id": "nowhere", "zone_id": 1 }),
+            ),
+            ("open_valve", json!({})),
+        ] {
+            assert_eq!(ask(&store, tool, args)["isError"], true, "{tool}");
+        }
+    }
 }

@@ -1,48 +1,92 @@
 blueprint:
-  name: Crop Steering External Dead-Man Watchdog (CS-617)
+  name: Crop Steering dead-man watchdog (CS-617)
   description: >
-    Independent Home Assistant second guard for crop-steering-rs.
-    When crop-steering-rs opens a valve it writes the opened switch IDs and max
-    runtime to an input_text helper (e.g. input_text.f1_active_shot), and clears
-    it on close. If the Rust controller crashes, loses power, or drops network
-    mid-shot, Home Assistant independently waits for shot duration + 60 seconds
-    and turns OFF zone valve -> main line -> pump and raises a persistent CS-617 alert.
+    Closes the water and the CO2 when crop-steering-rs dies in the middle of a shot, a
+    dose, a mix, a fill or a CO2 injection.
+
+    Before anything goes on the controller writes how long it may last in an input_text
+    helper, and empties the helper once everything reads off. During a dose, a mix or a
+    fill it writes a short time again and again. If the helper is still full after its
+    time plus the grace time, this automation closes the zone valves, the main line, the
+    pump, the CO2 valve and any other equipment you name, tries again if one stays on, and raises a
+    CS-617 notification. It also looks at the helper when Home Assistant starts.
+
+    Make one automation from this blueprint for each room, and map the same helper
+    as the room's watchdog helper in crop-steering-rs. The helper needs a maximum
+    length of 255.
   domain: automation
+  homeassistant:
+    min_version: "2024.8.0"
   input:
     watchdog_helper:
-      name: Active Shot Watchdog Helper
-      description: The input_text helper mapped as watchdog_helper_entity in Crop Steering Settings.
+      name: Watchdog helper
+      description: The room's input_text helper, with a maximum length of 255.
       selector:
         entity:
-          domain: input_text
-    pump_switch:
-      name: Irrigation Pump Switch (optional)
-      default: ""
-      selector:
-        entity:
-          domain:
-            - switch
-            - input_boolean
-    mainline_valve:
-      name: Main-Line Valve (optional)
-      default: ""
-      selector:
-        entity:
-          domain:
-            - switch
-            - valve
-            - input_boolean
+          filter:
+            domain: input_text
     zone_valves:
-      name: Zone Valves in this Room
+      name: Zone valves of this room
       selector:
         entity:
           multiple: true
-          domain:
-            - switch
-            - valve
-            - input_boolean
+          filter:
+            domain:
+              - switch
+              - valve
+              - input_boolean
+    mainline_valve:
+      name: Main line (optional)
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain:
+              - switch
+              - valve
+              - input_boolean
+    pump_switch:
+      name: Pump (optional)
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain:
+              - switch
+              - input_boolean
+    other_equipment:
+      name: Dosing pumps and other valves (optional)
+      description: >
+        Everything else crop-steering-rs may switch on in this room: the power switches of
+        its dosing pumps, and the fill, recirculation, intake, flush and waste valves. Leave
+        it empty when the controller only waters the tables.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain:
+              - switch
+              - valve
+              - input_boolean
+    co2_valve:
+      name: CO2 valve
+      description: >
+        The room's CO2 solenoid. Leave it empty only when crop-steering-rs has no CO2 valve
+        for this room: without it here, gas that is on when the controller dies stays on.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain:
+              - switch
+              - valve
+              - input_boolean
     grace_seconds:
-      name: Grace Margin After Expected Shot End (seconds)
+      name: Grace time after the shot or run should have ended
       default: 60
       selector:
         number:
@@ -51,46 +95,89 @@ blueprint:
           unit_of_measurement: s
 
 mode: restart
-trigger:
-  - platform: state
+triggers:
+  - trigger: state
     entity_id: !input watchdog_helper
-condition:
-  - condition: template
-    value_template: "{{ trigger.to_state.state not in ['', 'unknown', 'unavailable'] }}"
+  # A delay does not survive a restart or a reload: count the shot again from here.
+  - trigger: homeassistant
+    event: start
+  - trigger: event
+    event_type: automation_reloaded
 variables:
-  payload: "{{ trigger.to_state.state | from_json({}) }}"
-  shot_seconds: "{{ (payload.get('duration_s', 300) | int) }}"
+  helper: !input watchdog_helper
   grace: !input grace_seconds
-  pump: !input pump_switch
-  mainline: !input mainline_valve
   valves: !input zone_valves
-action:
-  - delay:
-      seconds: "{{ shot_seconds + (grace | int) }}"
+  mainline: !input mainline_valve
+  pump: !input pump_switch
+  others: !input other_equipment
+  co2: !input co2_valve
+  shot_seconds: >
+    {% set shot = states(helper) | from_json(default={}) %}
+    {{ (shot.duration_s if shot is mapping and shot.duration_s is defined else 300) | int(300) }}
+  # In the order they close, each asked by the action its kind has. A pump before the
+  # recirculation or waste valve it runs into.
+  closing: >
+    {% set ns = namespace(all=[]) %}
+    {% for part in [valves, mainline, pump, others, co2] %}
+    {% set ns.all = ns.all + ([part] if part is string else part | list) %}
+    {% endfor %}
+    {{ ns.all | reject('eq', '') | list }}
+conditions:
   - condition: template
-    value_template: "{{ states(trigger.entity_id) not in ['', 'unknown', 'unavailable'] }}"
-  - service: homeassistant.turn_off
-    target:
-      entity_id: !input zone_valves
-  - if:
-      - condition: template
-        value_template: "{{ mainline | length > 0 }}"
-    then:
-      - service: homeassistant.turn_off
-        target:
-          entity_id: !input mainline_valve
-  - if:
-      - condition: template
-        value_template: "{{ pump | length > 0 }}"
-    then:
-      - service: homeassistant.turn_off
-        target:
-          entity_id: !input pump_switch
-  - service: persistent_notification.create
-    data:
-      title: "Crop Steering Dead-Man Watchdog Triggered (CS-617)"
-      message: >
-        The controller did not close an active shot within {{ shot_seconds + (grace | int) }}s.
-        Home Assistant independently closed all mapped zone valves, main line, and pump.
-        Inspect your room and clear the watchdog helper before resuming.
-      notification_id: "crop_steering_cs617"
+    value_template: "{{ states(helper) not in ['', 'unknown', 'unavailable'] }}"
+actions:
+  - delay:
+      seconds: "{{ shot_seconds + (grace | int(60)) }}"
+  - condition: template
+    value_template: "{{ states(helper) not in ['', 'unknown', 'unavailable'] }}"
+  # Side by side: an integration that crashes ends its own branch only, so a dead valve
+  # can stop neither the pumps going off nor the notification.
+  - parallel:
+      - repeat:
+          sequence:
+            - repeat:
+                for_each: "{{ closing }}"
+                sequence:
+                  - action: >-
+                      {{ 'valve.close_valve' if repeat.item.startswith('valve.')
+                         else 'homeassistant.turn_off' }}
+                    target:
+                      entity_id: "{{ repeat.item }}"
+                    continue_on_error: true
+            - delay:
+                seconds: 5
+          until:
+            - condition: template
+              value_template: >
+                {{ repeat.index >= 3
+                   or closing | reject('is_state', ['off', 'closed']) | list | length == 0 }}
+      # A dosing pump and the CO2 are stopped without waiting for the valves.
+      - sequence:
+          - delay:
+              seconds: 5
+          - repeat:
+              for_each: >
+                {{ ([pump] if pump is string else pump | list)
+                   + ([others] if others is string else others | list)
+                   + ([co2] if co2 is string else co2 | list) }}
+              sequence:
+                - action: >-
+                    {{ 'valve.close_valve' if repeat.item.startswith('valve.')
+                       else 'homeassistant.turn_off' }}
+                  target:
+                    entity_id: "{{ repeat.item }}"
+                  continue_on_error: true
+      - sequence:
+          - delay:
+              seconds: 20
+          - action: persistent_notification.create
+            data:
+              title: Crop Steering watchdog closed the room (CS-617)
+              message: >
+                {% set left = closing | reject('is_state', ['off', 'closed']) | list %}
+                The controller did not end a shot, dose, mix, fill or CO2 injection in time, so Home Assistant closed
+                the room.
+                {% if left %}NOT CONFIRMED CLOSED: {{ left | join(', ') }}. Shut the water and the gas off by hand now.
+                {% else %}Every valve and pump this automation knows reads closed.{% endif %}
+                Find out why the controller stopped before you start it again.
+              notification_id: crop_steering_cs617

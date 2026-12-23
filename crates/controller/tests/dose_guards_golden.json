@@ -1,0 +1,933 @@
+{
+ "batch/dose_refused": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.balance_power",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.bloom_power",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [
+   "CS-806"
+  ],
+  "history": [
+   "stopped: dose: Balance: refused: Balance already reads dosing"
+  ],
+  "ph": null,
+  "result": "stopped: dose: Balance: refused: Balance already reads dosing"
+ },
+ "batch/fault": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: the room has a hardware fault latched"
+ },
+ "batch/full_dead": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: the tank's full sensor can't be read"
+ },
+ "batch/hold_dead": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: input_boolean.tank_hold can't be read"
+ },
+ "batch/hold_on": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: input_boolean.tank_hold is on already: something else is dosing"
+ },
+ "batch/mix_power_no_sensor": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: the mix pump has a minimum power but no power sensor to read it"
+ },
+ "batch/ok": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    300
+   ],
+   [
+    "button",
+    "press",
+    "button.balance_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    25.0
+   ],
+   [
+    "input_number",
+    "set_value",
+    "input_number.bloom_volume",
+    150
+   ],
+   [
+    "script",
+    "turn_on",
+    "script.bloom_start",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_datetime",
+    "set_datetime",
+    "input_datetime.tank_filled",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished"
+  ],
+  "ph": null,
+  "result": "finished"
+ },
+ "batch/recipe_ml_dead": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: the recipe amount for Bloom can't be read"
+ },
+ "batch/recipe_over_max": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 5000 mL of Bloom is more than its 2000 mL"
+ },
+ "batch/recipe_skips_zero_never_reads_its_flow": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_fill",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    300
+   ],
+   [
+    "button",
+    "press",
+    "button.balance_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    25.0
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_datetime",
+    "set_datetime",
+    "input_datetime.tank_filled",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished"
+  ],
+  "ph": null,
+  "result": "finished"
+ },
+ "batch/recipe_too_long": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 300 mL of Balance would take 25.0 min at 0.2 mL/s, more than 20 min"
+ },
+ "batch/recipe_uncalibrated": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Bloom is not calibrated (flow 0)"
+ },
+ "batch/recipe_unknown_pump": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: the recipe doses nope, which is not set up"
+ },
+ "dose/already_dosing": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Balance already reads dosing"
+ },
+ "dose/amount_over": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 5000 mL is not more than 0 and at most 2000 mL"
+ },
+ "dose/amount_zero": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 0 mL is not more than 0 and at most 2000 mL"
+ },
+ "dose/by_hand": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Balance is running by hand"
+ },
+ "dose/dosing_unreadable": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Balance's dosing state (binary_sensor.balance_dosing) can't be read"
+ },
+ "dose/ml_bool": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 1 mL is not more than 0 and at most 2000 mL"
+ },
+ "dose/ml_nan": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: nan mL is not more than 0 and at most 2000 mL"
+ },
+ "dose/ml_text": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 50 mL is not more than 0 and at most 2000 mL"
+ },
+ "dose/ok": {
+  "calls": [
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    50
+   ],
+   [
+    "button",
+    "press",
+    "button.balance_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    25.0
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished"
+  ],
+  "ph": null,
+  "result": "finished"
+ },
+ "dose/too_long": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: 1500 mL of Balance would take 25.0 min at 1 mL/s, more than 20 min"
+ },
+ "dose/uncalibrated_missing": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Balance is not calibrated (flow missing)"
+ },
+ "dose/uncalibrated_zero": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": "refused: Balance is not calibrated (flow 0)"
+ },
+ "ph/daily_used": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": "2026-09-28",
+   "doses": 3,
+   "latch": null,
+   "told": {
+    "the 3 doses a day it may give are used": "2026-09-28"
+   }
+  },
+  "result": null
+ },
+ "ph/dose_under_1_ml": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": null,
+   "doses": 0,
+   "latch": null,
+   "told": {
+    "a 5 s dose of Balance is less than 1 mL": "2026-09-28"
+   }
+  },
+  "result": null
+ },
+ "ph/down": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.acid_volume",
+    50
+   ],
+   [
+    "button",
+    "press",
+    "button.acid_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.acid_volume",
+    0.0
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished: the tank is inside its band"
+  ],
+  "ph": {
+   "day": "2026-09-28",
+   "doses": 1,
+   "last_dir": "down",
+   "last_done_at": "2026-09-28T01:11:14+00:00",
+   "latch": null,
+   "told": {}
+  },
+  "result": null
+ },
+ "ph/duplicate": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/fault": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/hold_dead": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/hold_on": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/latched": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/latched_fill_unavailable": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/latched_then_filled": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    50
+   ],
+   [
+    "button",
+    "press",
+    "button.balance_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    25.0
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished: the tank is inside its band"
+  ],
+  "ph": {
+   "day": "2026-09-28",
+   "doses": 1,
+   "last_dir": "up",
+   "last_done_at": "2026-09-28T01:11:14+00:00",
+   "latch": null,
+   "told": {}
+  },
+  "result": null
+ },
+ "ph/mix_power_no_sensor": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": null,
+   "doses": 0,
+   "latch": null,
+   "told": {
+    "the mixing pump has a minimum power but no power sensor to read it": "2026-09-28"
+   }
+  },
+  "result": null
+ },
+ "ph/mixing": {
+  "calls": [],
+  "codes": [],
+  "history": [],
+  "ph": null,
+  "result": null
+ },
+ "ph/no_mix_pump": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": null,
+   "doses": 0,
+   "latch": null,
+   "told": {
+    "the batch tank has no mixing pump set up, and a dose is never made into a tank that is not mixed": "2026-09-28"
+   }
+  },
+  "result": null
+ },
+ "ph/no_role": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": null,
+   "doses": 0,
+   "latch": null,
+   "told": {
+    "no dosing pump has the pH up role (Equipment > Dosing, Dosing setup)": "2026-09-28"
+   }
+  },
+  "result": null
+ },
+ "ph/ok": {
+  "calls": [
+   [
+    "input_boolean",
+    "turn_on",
+    "input_boolean.tank_hold",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.row1",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_line",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.main_pump",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.room_b_feed",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "switch",
+    "turn_on",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    50
+   ],
+   [
+    "button",
+    "press",
+    "button.balance_start",
+    null
+   ],
+   [
+    "number",
+    "set_value",
+    "number.balance_volume",
+    25.0
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.tank_mixer",
+    null
+   ],
+   [
+    "switch",
+    "turn_off",
+    "switch.mix_valve",
+    null
+   ],
+   [
+    "input_boolean",
+    "turn_off",
+    "input_boolean.tank_hold",
+    null
+   ]
+  ],
+  "codes": [],
+  "history": [
+   "finished: the tank is inside its band"
+  ],
+  "ph": {
+   "day": "2026-09-28",
+   "doses": 1,
+   "last_dir": "up",
+   "last_done_at": "2026-09-28T01:11:14+00:00",
+   "latch": null,
+   "told": {}
+  },
+  "result": null
+ },
+ "ph/uncalibrated": {
+  "calls": [],
+  "codes": [
+   "CS-809"
+  ],
+  "history": [],
+  "ph": {
+   "day": null,
+   "doses": 0,
+   "latch": null,
+   "told": {
+    "Balance is not calibrated (flow 0)": "2026-09-28"
+   }
+  },
+  "result": null
+ }
+}

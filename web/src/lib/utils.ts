@@ -32,3 +32,17 @@ export function fmtRelativeMin(mins: number): string {
   const m = Math.round(mins % 60);
   return m > 0 ? `${h}h ${m}m ago` : `${h}h ago`;
 }
+
+/** Only what the draft changes. The rest is left as the server has it; a cleared field is null. */
+export function changedOnly<T extends object>(now: T, draft: T): Partial<T> {
+  const flat = (v: unknown) => JSON.stringify(v === "" || v === undefined ? null : v);
+  return Object.fromEntries(
+    Object.entries(draft)
+      .filter(([k, v]) => flat(v) !== flat(now[k as keyof T]))
+      .map(([k, v]) => [k, v === "" || v === undefined ? null : v]),
+  ) as Partial<T>;
+}
+
+/** The server refuses a mapping change in a live room; said before anybody types one. */
+export const LIVE_MAPPING_NOTE =
+  "This room is live, so its entities cannot be changed. Put it in shadow first.";

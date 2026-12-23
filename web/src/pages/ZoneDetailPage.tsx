@@ -50,6 +50,7 @@ export function ZoneDetailPage({
 }: ZoneDetailPageProps) {
   const [detail, setDetail] = React.useState<ZoneDetailResponse | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [testDialogOpen, setTestDialogOpen] = React.useState(false);
   const [testSeconds, setTestSeconds] = React.useState(30);
   const [firing, setFiring] = React.useState(false);
@@ -82,6 +83,9 @@ export function ZoneDetailPage({
     try {
       const res = await api.zoneDetail(roomId, zoneId, 24);
       setDetail(res);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : "This zone could not be read");
     } finally {
       setLoading(false);
     }
@@ -94,7 +98,7 @@ export function ZoneDetailPage({
   if (loading || !detail) {
     return (
       <div className="py-12 text-center text-sm text-muted-foreground">
-        Loading zone telemetry...
+        {loadError ?? "Loading zone telemetry..."}
       </div>
     );
   }
@@ -184,9 +188,15 @@ export function ZoneDetailPage({
               {zone.live.vwc?.toFixed(1) ?? "—"}%
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
-              Peak {zone.live.peak_vwc.toFixed(1)}% · DB{" "}
-              {zone.live.dryback_pct.toFixed(1)}%
+              {zone.live.peak_vwc > 0
+                ? `Peak ${zone.live.peak_vwc.toFixed(1)}% · DB ${zone.live.dryback_pct.toFixed(1)}%`
+                : "No peak read yet"}
             </p>
+            {zone.live.room_avg && (
+              <p className="text-xs text-muted-foreground tabular-nums">
+                Room average. Own probe: {zone.live.own_vwc?.toFixed(1) ?? "no reading"}
+              </p>
+            )}
           </CardContent>
         </Card>
         <Card
@@ -227,7 +237,7 @@ export function ZoneDetailPage({
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
               {zone.live.shot_count_today} shots ·{" "}
-              {fmtRelativeMin(zone.live.minutes_since_shot)}
+              {zone.live.last_shot_at && !zone.live.last_shot_is_anchor ? fmtRelativeMin(zone.live.minutes_since_shot) : "none yet"}
             </p>
           </CardContent>
         </Card>
@@ -552,7 +562,7 @@ export function ZoneDetailPage({
             open={kpiSheet === "vwc"}
             onOpenChange={(o) => !o && setKpiSheet(null)}
             title={`Moisture Steering Band · ${zone.name}`}
-            subtitle={`Phase ${zone.live.phase} · Peak ${zone.live.peak_vwc.toFixed(1)}% · Dryback ${zone.live.dryback_pct.toFixed(1)}%`}
+            subtitle={`Phase ${zone.live.phase} · Peak ${zone.live.peak_vwc > 0 ? zone.live.peak_vwc.toFixed(1) : "—"}% · Dryback ${zone.live.peak_vwc > 0 ? zone.live.dryback_pct.toFixed(1) : "—"}%`}
             liveValue={`${zone.live.vwc?.toFixed(1) ?? "—"}%`}
             tooltip="P1 ramps substrate up to P1 Target, P2 holds VWC above Re-water Threshold, and P0 waits for Dryback Target before starting morning shots."
             footer={
@@ -575,11 +585,9 @@ export function ZoneDetailPage({
             <InspectorTrendChart
               key={`vwc-${zone.id}`}
               title="Moisture (VWC) History"
-              rawPoints={telemetry
-                .filter((t) => t.vwc !== null)
-                .map((t) => ({ ts: new Date(t.at).getTime(), value: t.vwc as number }))}
+              source={{ roomId, zoneId, field: "vwc" }}
               seriesSpec={{
-                current: zone.live.vwc ?? paramDraft.p1_target,
+                current: zone.live.vwc,
                 amplitude: Math.max(4, paramDraft.dryback_target * 0.55),
                 seedOffset: zone.id + 1.1,
                 minClamp: 20,
@@ -639,11 +647,9 @@ export function ZoneDetailPage({
             <InspectorTrendChart
               key={`ec-${zone.id}`}
               title="Pore EC History (mS/cm)"
-              rawPoints={telemetry
-                .filter((t) => t.ec !== null)
-                .map((t) => ({ ts: new Date(t.at).getTime(), value: t.ec as number }))}
+              source={{ roomId, zoneId, field: "ec" }}
               seriesSpec={{
-                current: zone.live.ec ?? paramDraft.ec_target_p2,
+                current: zone.live.ec,
                 amplitude: 0.75,
                 seedOffset: zone.id + 4.2,
                 minClamp: 0.5,

@@ -8,6 +8,7 @@ description = "SQLite persistence layer for rooms, zones, shots, telemetry, plan
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 crop-steering-engine.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

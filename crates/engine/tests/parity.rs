@@ -480,7 +480,7 @@ fn timer_recycle_across_midnight_window() {
         .unwrap()
         .with_timezone(&Utc);
     let end = start + Duration::hours(8);
-    let intents = project_intents(&prog, (6.0, 18.0), start, end).unwrap();
+    let intents = project_intents(&prog, (6.0, 18.0), chrono_tz::Tz::UTC, start, end).unwrap();
     // 22:30, 00:00, 01:30 = 3 shots
     assert_eq!(intents.len(), 3);
 }

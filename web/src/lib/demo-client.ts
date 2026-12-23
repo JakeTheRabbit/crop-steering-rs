@@ -117,6 +117,7 @@ const ERROR_CODES: ErrorCodeInfo[] = [
   { code: "CS-316", category: "Pumps & valves", title: "Waste valve not closed", severity: "warning", summary: "Tank waste valve reads open; irrigation held.", action: "Close waste valve." },
   { code: "CS-317", category: "Pumps & valves", title: "Pump runs with every valve shut", severity: "warning", summary: "Pump reads ON while all zone valves are closed.", action: "Check pump relay and pressure switch." },
   { code: "CS-318", category: "Pumps & valves", title: "Less water than expected", severity: "warning", summary: "Flow meter recorded <80% of commanded litres.", action: "Check filter, pump prime, or manual shutoff valve." },
+  { code: "CS-321", category: "Pumps & valves", title: "Sump water leak", severity: "critical", summary: "The mapped leak sensor at the sump or on the floor reads wet.", action: "Find and repair the leak, dry the sensor, then clear the fault latch." },
   { code: "CS-503", category: "Zone comparisons", title: "Probe unit not accepted", severity: "warning", summary: "Probe reported ppm/ppt instead of native EC and was excluded.", action: "Switch probe to mS/cm or µS/cm." },
   { code: "CS-617", category: "Watchdog", title: "External HA watchdog closed shot", severity: "critical", summary: "Home Assistant dead-man blueprint closed valves after controller silence.", action: "Inspect controller logs and hardware before clearing." },
   { code: "CS-801", category: "Dosing", title: "Dosing pump overrun", severity: "critical", summary: "Requested dose exceeded 600s safety runtime limit.", action: "Check pump calibration and recipe volume." },
@@ -197,7 +198,7 @@ function buildInitialState(): DemoState {
 
   const flowerRoom: Room = {
     id: "flower-1",
-    name: "Flower Room 1",
+    name: "Flower A",
     room_type: "flower",
     active: true,
     watering_enabled: true,
@@ -325,51 +326,51 @@ function buildInitialState(): DemoState {
       ],
     },
     hardware: {
-      pump_entity: "switch.f1_irrigation_pump_master_switch",
-      pump_power_switch_entity: "switch.pump_power_switch",
-      pump_power_sensor_entity: "sensor.pump_power_switch_power",
-      main_line_entity: "switch.espoe_irrigation_relay_1_2",
-      recirc_valve_entity: "switch.espoe_irrigation_relay_1_1",
-      manifold_intake_entity: "switch.espoe_irrigation_relay_2_4",
-      fill_valve_entity: "switch.espoe_irrigation_relay_1_4",
-      full_sensor_entity: "sensor.tank_sensor_tank_status",
-      flush_valve_entity: "switch.espoe_irrigation_relay_2_2",
-      waste_valve_entity: "switch.f1_waste_valve",
-      feed_ec_entity: "sensor.f1_feed_ec",
-      feed_ph_entity: "sensor.f1_feed_ph",
-      feed_water_temp_entity: "sensor.aquapro_water_temp",
-      tank_level_entity: "sensor.f1_tank_level",
-      ultrasonic_tank_entity: "sensor.200l_ultransonic",
-      flow_meter_entity: "sensor.f1_flow_meter",
-      leak_sensor_entity: "binary_sensor.f1_sump_pump_leak_water_leak",
-      lights_entity: "light.f1_canopy",
-      air_temp_entity: "sensor.f1_air_temp",
-      humidity_entity: "sensor.f1_humidity",
+      pump_entity: "switch.demo_pump",
+      pump_power_switch_entity: "switch.demo_pump_power",
+      pump_power_sensor_entity: "sensor.demo_pump_watts",
+      main_line_entity: "switch.demo_main_line",
+      recirc_valve_entity: "switch.demo_recirc_valve",
+      manifold_intake_entity: "switch.demo_manifold_intake",
+      fill_valve_entity: "switch.demo_fill_valve",
+      full_sensor_entity: "sensor.demo_tank_status",
+      flush_valve_entity: "switch.demo_flush_valve",
+      waste_valve_entity: "switch.demo_waste_valve",
+      feed_ec_entity: "sensor.demo_feed_ec",
+      feed_ph_entity: "sensor.demo_feed_ph",
+      feed_water_temp_entity: "sensor.demo_water_temp",
+      tank_level_entity: "sensor.demo_tank_level",
+      ultrasonic_tank_entity: "sensor.demo_tank_distance",
+      flow_meter_entity: "sensor.demo_flow_meter",
+      leak_sensor_entity: "binary_sensor.demo_leak",
+      lights_entity: "light.demo_canopy",
+      air_temp_entity: "sensor.demo_air_temp",
+      humidity_entity: "sensor.demo_humidity",
       external_hold_entities: [],
-      watchdog_helper_entity: "input_text.f1_active_shot",
-      keep_on_entities: ["switch.f1_exhuast_backup_sonoff"],
-      zigbee_bridge_entity: "binary_sensor.zigbee2mqtt_running",
-      leaf_temp_entity: "sensor.f1_leaf_temp",
-      root_temp_entity: "sensor.f1_root_temp",
-      co2_entity: "sensor.f1_co2",
-      co2_secondary_entity: "sensor.f1_scd410_back_left_co2",
-      ppfd_entity: "sensor.f1_ppfd",
-      dli_entity: "sensor.f1_dli",
-      air_velocity_entity: "sensor.f1_air_velocity",
-      vpd_entity: "sensor.f1_vpd",
-      leaf_vpd_entity: "sensor.f1_leaf_vpd",
+      watchdog_helper_entity: "input_text.demo_active_shot",
+      keep_on_entities: ["switch.demo_exhaust_backup"],
+      zigbee_bridge_entity: "binary_sensor.demo_zigbee_bridge",
+      leaf_temp_entity: "sensor.demo_leaf_temp",
+      root_temp_entity: "sensor.demo_root_temp",
+      co2_entity: "sensor.demo_co2",
+      co2_secondary_entity: "sensor.demo_co2_second",
+      ppfd_entity: "sensor.demo_ppfd",
+      dli_entity: "sensor.demo_dli",
+      air_velocity_entity: "sensor.demo_air_velocity",
+      vpd_entity: "sensor.demo_vpd",
+      leaf_vpd_entity: "sensor.demo_leaf_vpd",
       dew_point_entity: null,
-      ac_climate_entity: "climate.f1_mini_split_ac",
+      ac_climate_entity: "climate.demo_ac",
       heater_entity: null,
-      dehumidifier_1_entity: "humidifier.f1_dehu_primary",
-      dehumidifier_2_entity: "switch.f1_dehu_secondary",
-      ceiling_vent_entity: "switch.f1_ceiling_vents_control",
-      humidifier_entity: "switch.f1_humidifier",
-      co2_valve_entity: "switch.f1_co2_solenoid",
-      exhaust_fan_entity: "fan.f1_exhaust_vent",
-      intake_fan_entity: "fan.f1_intake_vent",
-      circ_fan_entity: "fan.f1_canopy_circ",
-      light_dimmer_entity: "light.f1_canopy",
+      dehumidifier_1_entity: "humidifier.demo_dehumidifier_1",
+      dehumidifier_2_entity: "switch.demo_dehumidifier_2",
+      ceiling_vent_entity: "switch.demo_ceiling_vent",
+      humidifier_entity: "switch.demo_humidifier",
+      co2_valve_entity: "switch.demo_co2_solenoid",
+      exhaust_fan_entity: "fan.demo_exhaust_vent",
+      intake_fan_entity: "fan.demo_intake_vent",
+      circ_fan_entity: "fan.demo_canopy_circ",
+      light_dimmer_entity: "light.demo_canopy",
     },
     env: {
       air_temp_c: 27.0,
@@ -422,11 +423,11 @@ function buildInitialState(): DemoState {
       substrate_l_per_plant: 4,
       drippers_per_plant: 2,
       dripper_flow_lph: 1.2,
-      valve_entity: `switch.f1_zone_${id}_valve`,
+      valve_entity: `switch.demo_zone_${id}_valve`,
       probes: [
-        { entity_id: `sensor.f1_z${id}_teros_1_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) + 0.3, healthy: true, note: null },
-        { entity_id: `sensor.f1_z${id}_teros_2_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) - 0.3, healthy: true, note: null },
-        { entity_id: `sensor.f1_z${id}_teros_1_ec`, kind: "ec", offset: 0, last_value: ec as number, healthy: true, note: null },
+        { entity_id: `sensor.demo_zone_${id}_probe_1_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) + 0.3, healthy: true, note: null },
+        { entity_id: `sensor.demo_zone_${id}_probe_2_vwc`, kind: "vwc", offset: 0, last_value: (vwc as number) - 0.3, healthy: true, note: null },
+        { entity_id: `sensor.demo_zone_${id}_probe_1_ec`, kind: "ec", offset: 0, last_value: ec as number, healthy: true, note: null },
       ],
       params: p,
       live: {
@@ -476,7 +477,7 @@ function buildInitialState(): DemoState {
 
   const vegRoom: Room = {
     id: "veg-1",
-    name: "Veg Room 1",
+    name: "Veg A",
     active: true,
     watering_enabled: true,
     hardware_fault_latch: null,
@@ -527,27 +528,27 @@ function buildInitialState(): DemoState {
       last_decision_reasons: ["Climate holding inside veg target deadbands"],
     },
     hardware: {
-      pump_entity: "switch.v1_irrigation_pump",
+      pump_entity: "switch.demo_veg_pump",
       main_line_entity: null,
       waste_valve_entity: null,
-      feed_ec_entity: "sensor.v1_feed_ec",
-      feed_ph_entity: "sensor.v1_feed_ph",
-      tank_level_entity: "sensor.v1_tank_level",
+      feed_ec_entity: "sensor.demo_veg_feed_ec",
+      feed_ph_entity: "sensor.demo_veg_feed_ph",
+      tank_level_entity: "sensor.demo_veg_tank_level",
       flow_meter_entity: null,
-      lights_entity: "light.v1_canopy",
-      air_temp_entity: "sensor.v1_air_temp",
-      humidity_entity: "sensor.v1_humidity",
+      lights_entity: "light.demo_veg_canopy",
+      air_temp_entity: "sensor.demo_veg_air_temp",
+      humidity_entity: "sensor.demo_veg_humidity",
       external_hold_entities: [],
-      leaf_temp_entity: "sensor.v1_leaf_temp",
-      root_temp_entity: "sensor.v1_root_temp",
-      co2_entity: "sensor.v1_co2",
-      ppfd_entity: "sensor.v1_ppfd",
-      air_velocity_entity: "sensor.v1_air_velocity",
-      ac_climate_entity: "climate.v1_ac",
-      dehumidifier_1_entity: "humidifier.v1_dehu",
-      humidifier_entity: "switch.v1_humidifier",
-      exhaust_fan_entity: "fan.v1_exhaust",
-      light_dimmer_entity: "light.v1_canopy",
+      leaf_temp_entity: "sensor.demo_veg_leaf_temp",
+      root_temp_entity: "sensor.demo_veg_root_temp",
+      co2_entity: "sensor.demo_veg_co2",
+      ppfd_entity: "sensor.demo_veg_ppfd",
+      air_velocity_entity: "sensor.demo_veg_air_velocity",
+      ac_climate_entity: "climate.demo_veg_ac",
+      dehumidifier_1_entity: "humidifier.demo_veg_dehumidifier",
+      humidifier_entity: "switch.demo_veg_humidifier",
+      exhaust_fan_entity: "fan.demo_veg_exhaust",
+      light_dimmer_entity: "light.demo_veg_canopy",
     },
     env: {
       air_temp_c: 26.4,
@@ -596,8 +597,8 @@ function buildInitialState(): DemoState {
     substrate_l_per_plant: 7.5,
     drippers_per_plant: 2,
     dripper_flow_lph: 1.2,
-    valve_entity: `switch.v1_zone_${id}_valve`,
-    probes: [{ entity_id: `sensor.v1_z${id}_vwc`, kind: "vwc", offset: 0, last_value: vwc as number, healthy: true, note: null }],
+    valve_entity: `switch.demo_veg_zone_${id}_valve`,
+    probes: [{ entity_id: `sensor.demo_veg_zone_${id}_vwc`, kind: "vwc", offset: 0, last_value: vwc as number, healthy: true, note: null }],
     params: defaultParams("coco"),
     live: {
       phase: "P2",
@@ -721,12 +722,12 @@ function buildInitialState(): DemoState {
           updated_at: isoAgo(120),
         },
         dosing_pumps: [
-          { id: "dose-f1-bal", room_id: "flower-1", name: "Pump 7 · Balance", product: "Athena Balance (pH Up)", volume_entity: "number.dose_f1_bal_ml", start_entity: "button.dose_f1_bal_start", power_entity: "switch.dose_f1_bal_power", prime_active: false, recipe_role: "balance", batch_ml: 180, calibrated_ml_per_s: 2.5, stock_remaining_l: 17.8, stock_capacity_l: 20, target_ml_per_100l: 45, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-core", room_id: "flower-1", name: "Pump 3 · Core", product: "Athena Pro Core", volume_entity: "number.dose_f1_core_ml", start_entity: "button.dose_f1_core_start", power_entity: "switch.dose_f1_core_power", prime_active: false, recipe_role: "core", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 14.5, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-bloom", room_id: "flower-1", name: "Pump 2 · Bloom", product: "Athena Pro Bloom", volume_entity: "number.dose_f1_bloom_ml", start_entity: "button.dose_f1_bloom_start", power_entity: "switch.dose_f1_bloom_power", prime_active: false, recipe_role: "bloom", batch_ml: 800, calibrated_ml_per_s: 2.5, stock_remaining_l: 11.2, stock_capacity_l: 20, target_ml_per_100l: 200, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-fade", room_id: "flower-1", name: "Pump 4 · Fade", product: "Athena Fade (Ripen)", volume_entity: "number.dose_f1_fade_ml", start_entity: "button.dose_f1_fade_start", power_entity: "switch.dose_f1_fade_power", prime_active: false, recipe_role: "fade", batch_ml: 640, calibrated_ml_per_s: 2.5, stock_remaining_l: 18.6, stock_capacity_l: 20, target_ml_per_100l: 160, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-grow", room_id: "flower-1", name: "Pump 5 · Grow", product: "Athena Pro Grow", volume_entity: "number.dose_f1_grow_ml", start_entity: "button.dose_f1_grow_start", power_entity: "switch.dose_f1_grow_power", prime_active: false, recipe_role: "grow", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 15.2, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
-          { id: "dose-f1-cln", room_id: "flower-1", name: "Pump 6 · Cleanse", product: "Athena Cleanse", volume_entity: "number.dose_f1_cln_ml", start_entity: "button.dose_f1_cln_start", power_entity: "switch.dose_f1_cln_power", prime_active: false, recipe_role: "cleanse", batch_ml: 100, calibrated_ml_per_s: 2.5, stock_remaining_l: 16.0, stock_capacity_l: 20, target_ml_per_100l: 25, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-bal", room_id: "flower-1", name: "Pump 7 · Balance", product: "Athena Balance (pH Up)", volume_entity: "number.demo_dose_bal_ml", start_entity: "button.demo_dose_bal_start", power_entity: "switch.demo_dose_bal_power", prime_active: false, recipe_role: "balance", batch_ml: 180, calibrated_ml_per_s: 2.5, stock_remaining_l: 17.8, stock_capacity_l: 20, target_ml_per_100l: 45, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-core", room_id: "flower-1", name: "Pump 3 · Core", product: "Athena Pro Core", volume_entity: "number.demo_dose_core_ml", start_entity: "button.demo_dose_core_start", power_entity: "switch.demo_dose_core_power", prime_active: false, recipe_role: "core", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 14.5, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-bloom", room_id: "flower-1", name: "Pump 2 · Bloom", product: "Athena Pro Bloom", volume_entity: "number.demo_dose_bloom_ml", start_entity: "button.demo_dose_bloom_start", power_entity: "switch.demo_dose_bloom_power", prime_active: false, recipe_role: "bloom", batch_ml: 800, calibrated_ml_per_s: 2.5, stock_remaining_l: 11.2, stock_capacity_l: 20, target_ml_per_100l: 200, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-fade", room_id: "flower-1", name: "Pump 4 · Fade", product: "Athena Fade (Ripen)", volume_entity: "number.demo_dose_fade_ml", start_entity: "button.demo_dose_fade_start", power_entity: "switch.demo_dose_fade_power", prime_active: false, recipe_role: "fade", batch_ml: 640, calibrated_ml_per_s: 2.5, stock_remaining_l: 18.6, stock_capacity_l: 20, target_ml_per_100l: 160, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-grow", room_id: "flower-1", name: "Pump 5 · Grow", product: "Athena Pro Grow", volume_entity: "number.demo_dose_grow_ml", start_entity: "button.demo_dose_grow_start", power_entity: "switch.demo_dose_grow_power", prime_active: false, recipe_role: "grow", batch_ml: 480, calibrated_ml_per_s: 2.5, stock_remaining_l: 15.2, stock_capacity_l: 20, target_ml_per_100l: 120, last_dose_at: isoAgo(300) },
+          { id: "demo-dose-cln", room_id: "flower-1", name: "Pump 6 · Cleanse", product: "Athena Cleanse", volume_entity: "number.demo_dose_cln_ml", start_entity: "button.demo_dose_cln_start", power_entity: "switch.demo_dose_cln_power", prime_active: false, recipe_role: "cleanse", batch_ml: 100, calibrated_ml_per_s: 2.5, stock_remaining_l: 16.0, stock_capacity_l: 20, target_ml_per_100l: 25, last_dose_at: isoAgo(300) },
         ],
       },
       {
@@ -740,8 +741,8 @@ function buildInitialState(): DemoState {
       },
       {
         room: {
-          id: "dry-vault-1",
-          name: "Drying Vault",
+          id: "dry-1",
+          name: "Dry Room",
           room_type: "dry_cure",
           active: true,
           watering_enabled: false,
@@ -805,12 +806,12 @@ function buildInitialState(): DemoState {
             tank_level_entity: null,
             flow_meter_entity: null,
             lights_entity: null,
-            air_temp_entity: "sensor.drying_vault_scd41_enviii_atom_temperature_env_iii",
-            humidity_entity: "sensor.drying_vault_scd41_enviii_atom_humidity_env_iii",
+            air_temp_entity: "sensor.demo_dry_air_temp",
+            humidity_entity: "sensor.demo_dry_humidity",
             external_hold_entities: [],
-            ac_climate_entity: "climate.dryingroom_vault_ac",
-            dehumidifier_1_entity: "humidifier.drying_vault_dehu",
-            circ_fan_entity: "fan.drying_vault_circ",
+            ac_climate_entity: "climate.demo_dry_ac",
+            dehumidifier_1_entity: "humidifier.demo_dry_dehumidifier",
+            circ_fan_entity: "fan.demo_dry_circ_fan",
           },
           env: {
             air_temp_c: 17.8,
@@ -869,8 +870,8 @@ function buildInitialState(): DemoState {
       },
     ],
     rules: [
-      { id: "rule-high-ec", name: "High Pore EC Warning", enabled: true, room_id: "flower-1", metric: "ec_high", threshold: 6.5, severity: "warning", cooldown_min: 30, notify_target: "notify.mobile_app_head_grower", last_fired_at: null },
-      { id: "rule-tank-low", name: "Low Feed Reservoir Alert", enabled: true, room_id: null, metric: "tank_low", threshold: 25, severity: "critical", cooldown_min: 15, notify_target: "notify.mobile_app_head_grower", last_fired_at: null },
+      { id: "rule-high-ec", name: "High Pore EC Warning", enabled: true, room_id: "flower-1", metric: "ec_high", threshold: 6.5, severity: "warning", cooldown_min: 30, notify_target: "notify.mobile_app_demo_phone", last_fired_at: null },
+      { id: "rule-tank-low", name: "Low Feed Reservoir Alert", enabled: true, room_id: null, metric: "tank_low", threshold: 25, severity: "critical", cooldown_min: 15, notify_target: "notify.mobile_app_demo_phone", last_fired_at: null },
     ],
     runs: [
       {
@@ -932,7 +933,7 @@ function buildInitialState(): DemoState {
     ],
     spotChecks: [
       {
-        id: "spot-f1-z1",
+        id: "spot-z1",
         room_id: "flower-1",
         zone_id: 1,
         zone_name: "Table A · Permanent Marker",
@@ -942,10 +943,10 @@ function buildInitialState(): DemoState {
         runoff_pct: 11.5,
         inline_ec_at_time: 4.9,
         drift_ec: 0.05,
-        note: "Clean runoff, Teros probe matches Bluelab pen within 0.05 mS.",
+        note: "Clean runoff, probe matches handheld meter within 0.05 mS.",
       },
       {
-        id: "spot-f1-z3",
+        id: "spot-z3",
         room_id: "flower-1",
         zone_id: 3,
         zone_name: "Table C · Zoap",
@@ -1250,9 +1251,13 @@ export const demoApi = {
     return { room: structuredClone(room), zones_created: zones.length };
   },
 
-  async patchRoom(roomId: string, body: Partial<Room>): Promise<{ room: Room }> {
+  async patchRoom(
+    roomId: string,
+    { hardware, ...body }: Partial<Omit<Room, "hardware">> & { hardware?: Partial<HardwareMapping> },
+  ): Promise<{ room: Room }> {
     const b = findBundle(roomId);
     Object.assign(b.room, body);
+    Object.assign(b.room.hardware, hardware);
     return { room: structuredClone(b.room) };
   },
 
@@ -1503,11 +1508,11 @@ export const demoApi = {
 
   async patchRoomClimate(
     roomId: string,
-    body: { climate?: ClimateControlConfig; hardware?: HardwareMapping },
+    body: { climate?: ClimateControlConfig; hardware?: Partial<HardwareMapping> },
   ): Promise<{ room: Room }> {
     const b = findBundle(roomId);
     if (body.climate) b.room.climate = structuredClone(body.climate);
-    if (body.hardware) b.room.hardware = structuredClone(body.hardware);
+    Object.assign(b.room.hardware, structuredClone(body.hardware));
     return { room: structuredClone(b.room) };
   },
 
@@ -1553,7 +1558,7 @@ export const demoApi = {
     apply = false,
   ): Promise<{ report: HaClimateDiscoveryReport; applied: boolean; room: Room }> {
     const b = findBundle(roomId);
-    const pfx = roomId.startsWith("veg") ? "v1" : "f1";
+    const pfx = roomId.startsWith("veg") ? "demo_veg" : "demo";
     const suggested: HardwareMapping = {
       ...b.room.hardware,
       air_temp_entity: `sensor.${pfx}_air_temp`,
@@ -1566,9 +1571,9 @@ export const demoApi = {
       ppfd_entity: `sensor.${pfx}_ppfd`,
       dli_entity: `sensor.${pfx}_dli`,
       air_velocity_entity: `sensor.${pfx}_air_velocity`,
-      ac_climate_entity: `climate.${pfx}_mini_split_ac`,
-      dehumidifier_1_entity: `humidifier.${pfx}_dehu_primary`,
-      dehumidifier_2_entity: `switch.${pfx}_dehu_secondary`,
+      ac_climate_entity: `climate.${pfx}_ac`,
+      dehumidifier_1_entity: `humidifier.${pfx}_dehumidifier_1`,
+      dehumidifier_2_entity: `switch.${pfx}_dehumidifier_2`,
       humidifier_entity: `switch.${pfx}_humidifier`,
       co2_valve_entity: `switch.${pfx}_co2_solenoid`,
       exhaust_fan_entity: `fan.${pfx}_exhaust_vent`,
@@ -1587,8 +1592,8 @@ export const demoApi = {
         matched_count: 19,
         suggested,
         candidates: [
-          { entity_id: `climate.${pfx}_mini_split_ac`, state: "cool", unit_of_measurement: null, friendly_name: "Mini-Split AC", last_changed: null },
-          { entity_id: `humidifier.${pfx}_dehu_primary`, state: "on", unit_of_measurement: null, friendly_name: "Quest Dehumidifier 1", last_changed: null },
+          { entity_id: `climate.${pfx}_ac`, state: "cool", unit_of_measurement: null, friendly_name: "Mini-Split AC", last_changed: null },
+          { entity_id: `humidifier.${pfx}_dehumidifier_1`, state: "on", unit_of_measurement: null, friendly_name: "Dehumidifier 1", last_changed: null },
           { entity_id: `switch.${pfx}_co2_solenoid`, state: "on", unit_of_measurement: null, friendly_name: "CO2 Regulator Solenoid", last_changed: null },
           { entity_id: `fan.${pfx}_exhaust_vent`, state: "12", unit_of_measurement: "%", friendly_name: "Exhaust Vent Fan", last_changed: null },
           { entity_id: `light.${pfx}_canopy`, state: "on", unit_of_measurement: null, friendly_name: "Canopy LED Dimmer", last_changed: null },
@@ -1612,7 +1617,7 @@ export const demoApi = {
         ],
         recommendations: [
           "Table C · Zoap: monitor runoff EC; next P2 top-up automatically scales +50% to dilute.",
-          "Vmax plateau confidence is 86% across Flower 1 — review bounded ±1.0 pt setpoint suggestion in Quick Edit.",
+          "Vmax plateau confidence is 86% across Flower A — review bounded ±1.0 pt setpoint suggestion in Quick Edit.",
         ],
         calls_used_today: state.settings.ai_calls_today,
         daily_budget: state.settings.ai_daily_budget_calls,
@@ -1790,7 +1795,7 @@ export const demoApi = {
       ? `Table C · Zoap is running 6.3 mS/cm vs 5.0 mS/cm P2 target. With 'ec_mode' or 'nudge_setpoints' enabled in Autonomous mode, AI gently lifts shot size +0.5% and enables EC PID steering to dilute without shocking roots.`
       : q.includes("shot") || q.includes("why")
         ? `The latest shot fired on ${state.shots[0]?.zone_name ?? "Table A"} (${state.shots[0]?.phase ?? "P2"}) for ${state.shots[0]?.duration_s ?? 210}s (${state.shots[0]?.commanded_l ?? 2.24} L): ${state.shots[0]?.reason ?? "P2 top-up"}.`
-        : `${b.room.name} (${b.room.grow_stage}, Day ${b.room.grow_day}/${b.room.grow_total_days}) is tracking cleanly. Vmax plateau confidence is 86% across Flower 1 — switch off Dry Run when ready for autonomous setpoint nudges.`;
+        : `${b.room.name} (${b.room.grow_stage}, Day ${b.room.grow_day}/${b.room.grow_total_days}) is tracking cleanly. Vmax plateau confidence is 86% across Flower A — switch off Dry Run when ready for autonomous setpoint nudges.`;
 
     state.aiDecisions.unshift({
       id: `aid-why-${Date.now()}`,
@@ -2246,7 +2251,7 @@ export const demoApi = {
     st.leak_detected = leaking;
     if (leaking) {
       await this.runManifoldSequence(roomId, { action: "all_off" });
-      b.room.hardware_fault_latch = "Sump water leak detected — STOP ALL executed (CS-319)";
+      b.room.hardware_fault_latch = "Sump water leak detected — STOP ALL executed (CS-321)";
     }
     return { room: structuredClone(b.room) };
   },
@@ -2341,13 +2346,13 @@ export const demoApi = {
 
   async searchHaEntities(q: string): Promise<{ entities: HaEntity[] }> {
     const all: HaEntity[] = [
-      { entity_id: "switch.f1_irrigation_pump", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Main Pump", last_changed: null },
-      { entity_id: "switch.f1_mainline_valve", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Main Line Valve", last_changed: null },
-      { entity_id: "switch.f1_zone_1_valve", state: "off", unit_of_measurement: null, friendly_name: "Flower 1 Zone 1 Solenoid", last_changed: null },
-      { entity_id: "sensor.f1_feed_ec", state: "2.65", unit_of_measurement: "mS/cm", friendly_name: "Flower 1 Feed EC", last_changed: null },
-      { entity_id: "sensor.f1_feed_ph", state: "5.88", unit_of_measurement: "pH", friendly_name: "Flower 1 Feed pH", last_changed: null },
-      { entity_id: "sensor.f1_tank_level", state: "76.0", unit_of_measurement: "%", friendly_name: "Flower 1 Tank Level", last_changed: null },
-      { entity_id: "input_text.f1_active_shot", state: "", unit_of_measurement: null, friendly_name: "Flower 1 CS-617 Watchdog Helper", last_changed: null },
+      { entity_id: "switch.demo_pump", state: "off", unit_of_measurement: null, friendly_name: "Flower A Main Pump", last_changed: null },
+      { entity_id: "switch.demo_main_line", state: "off", unit_of_measurement: null, friendly_name: "Flower A Main Line Valve", last_changed: null },
+      { entity_id: "switch.demo_zone_1_valve", state: "off", unit_of_measurement: null, friendly_name: "Flower A Zone 1 Solenoid", last_changed: null },
+      { entity_id: "sensor.demo_feed_ec", state: "2.65", unit_of_measurement: "mS/cm", friendly_name: "Flower A Feed EC", last_changed: null },
+      { entity_id: "sensor.demo_feed_ph", state: "5.88", unit_of_measurement: "pH", friendly_name: "Flower A Feed pH", last_changed: null },
+      { entity_id: "sensor.demo_tank_level", state: "76.0", unit_of_measurement: "%", friendly_name: "Flower A Tank Level", last_changed: null },
+      { entity_id: "input_text.demo_active_shot", state: "", unit_of_measurement: null, friendly_name: "Flower A CS-617 Watchdog Helper", last_changed: null },
     ];
     const s = q.trim().toLowerCase();
     return { entities: s ? all.filter((e) => e.entity_id.includes(s) || (e.friendly_name ?? "").toLowerCase().includes(s)) : all };

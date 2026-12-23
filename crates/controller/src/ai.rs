@@ -1,10 +1,15 @@
-use anyhow::{Result, bail};
-use chrono::{Duration, Utc};
+use crate::state;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration, Utc};
 use crop_steering_engine::{
-    AlertSeverity, Phase, SteeringMode, analyze_dryback, suggest_setpoints, validate_params,
+    AlertSeverity, Phase, SteeringMode, ZoneParams, analyze_dryback, suggest_setpoints,
+    validate_params,
 };
+use crop_steering_ha::clock::{Clock, SystemClock};
 use crop_steering_store::Store;
-use crop_steering_store::models::{AiDecision, AiPowers, AppSettings, ChangeLogEntry, Room, Zone};
+use crop_steering_store::models::{
+    AiDecision, AiPowers, AppSettings, ChangeLogEntry, ControlMode, Room, Zone,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -61,8 +66,14 @@ struct JudgeProposal {
 #[derive(Debug, Clone)]
 enum ProposedAction {
     None,
-    AdvancePhase { zone_id: u32, to: Phase },
-    SetStacking { zone_id: u32, stacking: bool },
+    AdvancePhase {
+        zone_id: u32,
+        to: Phase,
+    },
+    SetStacking {
+        zone_id: u32,
+        stacking: bool,
+    },
     PatchParams {
         zone_id: u32,
         field_capacity: Option<f64>,
@@ -73,7 +84,9 @@ enum ProposedAction {
         p1_initial: Option<f64>,
         p1_incr: Option<f64>,
     },
-    ApplyPlanStage { stage_name: String },
+    ApplyPlanStage {
+        stage_name: String,
+    },
 }
 
 fn power_enabled(powers: &AiPowers, power: Option<&str>) -> bool {
@@ -93,9 +106,14 @@ fn power_enabled(powers: &AiPowers, power: Option<&str>) -> bool {
 
 /// Hard safety envelope: verifies non-negotiable physical & agronomic bounds
 /// before any AI judge verdict may mutate phase or setpoints.
-fn check_envelope(room: &Room, zones: &[Zone], proposal: &JudgeProposal) -> std::result::Result<(), String> {
+fn check_envelope(
+    room: &Room,
+    zones: &[Zone],
+    proposal: &JudgeProposal,
+    now: DateTime<Utc>,
+) -> std::result::Result<(), String> {
     if let Some(until) = room.ai_paused_until
-        && Utc::now() < until
+        && now < until
     {
         return Err(format!(
             "AI writes paused until {} after rescue rollback (CS-404)",
@@ -133,14 +151,16 @@ fn check_envelope(room: &Room, zones: &[Zone], proposal: &JudgeProposal) -> std:
                     }
                     if vwc < ceiling - 3.0 && z.live.p1_flat_shots == 0 {
                         return Err(
-                            "ramp envelope: VWC >3 pts below P1 ceiling without stall".into(),
+                            "ramp envelope: VWC >3 pts below P1 ceiling without stall".into()
                         );
                     }
                     Ok(())
                 }
                 (Phase::P2, Phase::P3) => {
                     if room.steering_mode != SteeringMode::Generative {
-                        return Err("dusk envelope: early P3 only allowed in generative mode".into());
+                        return Err(
+                            "dusk envelope: early P3 only allowed in generative mode".into()
+                        );
                     }
                     if z.live.vwc.unwrap_or(0.0) < z.params.p3_emergency_floor + 3.0 {
                         return Err("dusk envelope: VWC within 3 pts of rescue floor".into());
@@ -158,17 +178,121 @@ fn check_envelope(room: &Room, zones: &[Zone], proposal: &JudgeProposal) -> std:
             p2_shot_size,
             ..
         } => {
-            if !zones.iter().any(|z| z.id == *zone_id) {
-                return Err("zone not found".into());
+            let z = zones
+                .iter()
+                .find(|z| z.id == *zone_id)
+                .ok_or_else(|| "zone not found".to_string())?;
+            let wanted = patched(&z.params, &proposal.action);
+            let allowed = validate_params(&wanted).params;
+            if moved(&wanted, &z.params, &allowed) {
+                return Err("setpoints envelope: outside the engine's limits".into());
             }
-            if proposal.judge == "setpoints"
-                && p2_shot_size.is_some_and(|s| s < 3.0)
-            {
+            if proposal.judge == "setpoints" && p2_shot_size.is_some_and(|s| s < 3.0) {
                 return Err("setpoints envelope: P2 shot size cannot drop below 3.0%".into());
             }
             Ok(())
         }
         ProposedAction::ApplyPlanStage { .. } => Ok(()),
+    }
+}
+
+/// The settings with what a proposal wants laid over them.
+fn patched(params: &ZoneParams, action: &ProposedAction) -> ZoneParams {
+    let mut p = params.clone();
+    if let ProposedAction::PatchParams {
+        field_capacity,
+        p1_target,
+        p2_threshold,
+        dryback_target,
+        p2_shot_size,
+        p1_initial,
+        p1_incr,
+        ..
+    } = action
+    {
+        for (to, from) in [
+            (&mut p.field_capacity, field_capacity),
+            (&mut p.p1_target, p1_target),
+            (&mut p.p2_threshold, p2_threshold),
+            (&mut p.dryback_target, dryback_target),
+            (&mut p.p2_shot_size, p2_shot_size),
+            (&mut p.p1_initial, p1_initial),
+            (&mut p.p1_incr, p1_incr),
+        ] {
+            if let Some(v) = from {
+                *to = *v;
+            }
+        }
+    }
+    p
+}
+
+/// Is any setting the proposal changes not what the engine would take?
+fn moved(wanted: &ZoneParams, now: &ZoneParams, allowed: &ZoneParams) -> bool {
+    let of = |p: &ZoneParams| {
+        [
+            p.field_capacity,
+            p.p1_target,
+            p.p2_threshold,
+            p.dryback_target,
+            p.p2_shot_size,
+            p.p1_initial,
+            p.p1_incr,
+        ]
+    };
+    of(wanted)
+        .into_iter()
+        .zip(of(now))
+        .zip(of(allowed))
+        .any(|((w, n), a)| w != n && !(w.is_finite() && (w - a).abs() < 1e-9))
+}
+
+/// The settings, with yesterday's usage gone.
+fn usage(store: &Store, now: DateTime<Utc>) -> Result<AppSettings> {
+    let today = now.format("%Y-%m-%d").to_string();
+    let st = store.get_settings()?;
+    if st.ai_usage_day == today {
+        return Ok(st);
+    }
+    store.update_settings(|s| {
+        (s.ai_calls_today, s.ai_spend_today_usd) = (0, 0.0);
+        s.ai_usage_day = today;
+    })
+}
+
+/// Take one call from today's budget before it is made: calls at the same moment cannot pass it, and
+/// one that fails has still been made.
+fn take_call(store: &Store, now: DateTime<Utc>) -> Result<bool> {
+    usage(store, now)?;
+    let mut taken = false;
+    store.update_settings(|s| {
+        if s.ai_calls_today < s.ai_daily_budget_calls
+            && s.ai_spend_today_usd < s.ai_daily_budget_usd
+        {
+            s.ai_calls_today += 1;
+            taken = true;
+        }
+    })?;
+    Ok(taken)
+}
+
+fn add_spend(store: &Store, usd: f64) -> Result<AppSettings> {
+    store.update_settings(|s| {
+        s.ai_spend_today_usd = ((s.ai_spend_today_usd + usd.max(0.0)) * 10000.0).round() / 10000.0;
+    })
+}
+
+/// Why the AI may only say what it would do here: it changes nothing in a room this controller does
+/// not run.
+fn only_watching(room: &Room, settings: &AppSettings) -> Option<&'static str> {
+    if settings.ai_dry_run {
+        Some("dry run")
+    } else if room.control_mode != ControlMode::Live && !settings.demo_mode {
+        Some("the room is in shadow")
+    } else if !room.active || !room.watering_enabled {
+        Some("watering is off")
+    } else {
+        None
     }
 }
 
@@ -180,51 +304,47 @@ fn check_envelope(room: &Room, zones: &[Zone], proposal: &JudgeProposal) -> std:
 /// - hard safety envelope (`check_envelope`)
 /// - fail-closed parameter clamping (`validate_params`) + full reversible `change_log`
 pub async fn run_ai_cycle(store: &Store, room_id: &str) -> Result<AiCycleReport> {
-    let mut room = store
-        .get_room(room_id)?
-        .ok_or_else(|| anyhow::anyhow!("room {room_id} not found"))?;
-    let mut zones = store.list_zones(room_id)?;
-    let mut settings = store.get_settings()?;
+    cycle(store, &SystemClock, room_id).await
+}
 
+/// Never part of a pass: a slow provider holds up nothing but this call.
+pub async fn cycle(store: &Store, clock: &dyn Clock, room_id: &str) -> Result<AiCycleReport> {
+    let load = || -> Result<(Room, Vec<Zone>)> {
+        let room = store
+            .get_room(room_id)?
+            .with_context(|| format!("room {room_id} not found"))?;
+        Ok((room, store.list_zones(room_id)?))
+    };
+    let (room, zones) = load()?;
+    let settings = usage(store, clock.now())?;
+    let empty = |provider: &str, settings: &AppSettings| AiCycleReport {
+        room_id: room.id.clone(),
+        provider: provider.into(),
+        dry_run: settings.ai_dry_run,
+        acted_count: 0,
+        would_act_count: 0,
+        refused_count: 0,
+        decisions: vec![],
+        calls_used_today: settings.ai_calls_today,
+        spend_today_usd: settings.ai_spend_today_usd,
+    };
     if !settings.ai_enabled {
-        return Ok(AiCycleReport {
-            room_id: room.id,
-            provider: "disabled".into(),
-            dry_run: settings.ai_dry_run,
-            acted_count: 0,
-            would_act_count: 0,
-            refused_count: 0,
-            decisions: vec![],
-            calls_used_today: settings.ai_calls_today,
-            spend_today_usd: settings.ai_spend_today_usd,
-        });
+        return Ok(empty("disabled", &settings));
     }
-
-    // Check daily budget caps (CS-708)
-    if settings.ai_calls_today >= settings.ai_daily_budget_calls
-        || settings.ai_spend_today_usd >= settings.ai_daily_budget_usd
-    {
-        let _ = store.raise_alert(
-            "CS-708",
+    let alert = |code: &str, title: &str, message: String| {
+        let id = Some(room.id.clone());
+        if let Err(e) = store.raise_alert_at(
+            clock.now(),
+            code,
             AlertSeverity::Warning,
-            Some(room.id.clone()),
+            id,
             None,
-            "AI budget used",
-            "Daily AI call or USD budget exhausted; controller using deterministic rules until next grow-day.",
-        );
-        return Ok(AiCycleReport {
-            room_id: room.id,
-            provider: "budget_exhausted".into(),
-            dry_run: settings.ai_dry_run,
-            acted_count: 0,
-            would_act_count: 0,
-            refused_count: 0,
-            decisions: vec![],
-            calls_used_today: settings.ai_calls_today,
-            spend_today_usd: settings.ai_spend_today_usd,
-        });
-    }
-
+            title,
+            message,
+        ) {
+            tracing::error!(code, error = %e, "alert could not be raised");
+        }
+    };
     let api_key = store.get_ai_key()?;
     let effective_provider = match (settings.ai_provider.as_str(), api_key.as_deref()) {
         ("anthropic", Some(_)) => "anthropic",
@@ -232,112 +352,113 @@ pub async fn run_ai_cycle(store: &Store, room_id: &str) -> Result<AiCycleReport>
         _ => "deterministic",
     };
 
-    // Gather candidate proposals from all judges
     let mut proposals = build_judge_proposals(store, &room, &zones);
-
-    // If live LLM provider is configured, ask the LLM to review & refine proposals with dual-phrasing judgment
     let mut call_cost = 0.0_f64;
     if effective_provider != "deterministic"
         && let Some(key) = api_key.as_deref()
         && !proposals.is_empty()
     {
-        match refine_with_llm(&settings, effective_provider, key, &room, &zones, &mut proposals)
-            .await
+        if !take_call(store, clock.now())? {
+            alert(
+                "CS-708",
+                "AI budget used",
+                "Today's AI calls or money are used up. The rules steer alone until tomorrow."
+                    .into(),
+            );
+            return Ok(empty("budget_exhausted", &usage(store, clock.now())?));
+        }
+        match refine_with_llm(
+            &settings,
+            effective_provider,
+            key,
+            &room,
+            &zones,
+            &mut proposals,
+        )
+        .await
         {
             Ok(usd) => {
                 call_cost = usd;
-                settings.ai_calls_today += 1;
-                settings.ai_spend_today_usd =
-                    ((settings.ai_spend_today_usd + usd) * 10000.0).round() / 10000.0;
-                let _ = store.save_settings(&settings);
-                if settings.ai_spend_today_usd >= settings.ai_daily_budget_usd * 0.8
-                    || settings.ai_calls_today * 10 >= settings.ai_daily_budget_calls * 8
+                let s = add_spend(store, usd)?;
+                if s.ai_spend_today_usd >= s.ai_daily_budget_usd * 0.8
+                    || u64::from(s.ai_calls_today) * 10 >= u64::from(s.ai_daily_budget_calls) * 8
                 {
-                    let _ = store.raise_alert(
+                    alert(
                         "CS-706",
-                        AlertSeverity::Warning,
-                        Some(room.id.clone()),
-                        None,
                         "AI call budget almost used",
                         format!(
                             "AI usage at {}/{} calls (${:.3}/${:.2}).",
-                            settings.ai_calls_today,
-                            settings.ai_daily_budget_calls,
-                            settings.ai_spend_today_usd,
-                            settings.ai_daily_budget_usd
+                            s.ai_calls_today,
+                            s.ai_daily_budget_calls,
+                            s.ai_spend_today_usd,
+                            s.ai_daily_budget_usd
                         ),
                     );
                 }
             }
             Err(e) => {
-                let _ = store.raise_alert(
+                // Nobody judged these: they are written down, and none is acted on.
+                for p in &mut proposals {
+                    p.dual_agreed = false;
+                }
+                alert(
                     "CS-709",
-                    AlertSeverity::Warning,
-                    Some(room.id.clone()),
-                    None,
                     "AI assistant not available",
-                    format!("LLM provider error ({effective_provider}), fell back to deterministic judges: {e}"),
+                    format!(
+                        "The AI provider ({effective_provider}) gave an error, so nothing was changed: {e}"
+                    ),
                 );
             }
         }
-    } else if !proposals.is_empty() {
-        settings.ai_calls_today += 1;
-        let _ = store.save_settings(&settings);
     }
 
+    // The call can take long: what people and the controller changed meanwhile counts, not the old copies.
+    let settings = store.get_settings()?;
     let conf_floor = if settings.ai_strict_gate_active {
         settings.ai_strict_confidence_min
     } else {
         settings.ai_confidence_min
     };
-
     let mut decisions = Vec::new();
-    let mut acted_count = 0usize;
-    let mut would_act_count = 0usize;
-    let mut refused_count = 0usize;
+    let (mut acted_count, mut would_act_count, mut refused_count) = (0usize, 0usize, 0usize);
     let per_cost = if proposals.is_empty() {
         0.0
     } else {
         (call_cost / proposals.len() as f64 * 10000.0).round() / 10000.0
     };
-
     for prop in proposals {
-        let is_advisory = matches!(prop.action, ProposedAction::None);
-        let outcome: String;
+        let (room, zones) = load()?;
         let mut applied_change_id: Option<String> = None;
-
-        if is_advisory {
-            outcome = "advice".into();
+        let outcome: String = if matches!(prop.action, ProposedAction::None) {
+            "advice".into()
         } else if !power_enabled(&room.ai_powers, prop.power) {
-            outcome = "refused_power_off".into();
-            refused_count += 1;
-        } else if !prop.dual_agreed || prop.confidence < conf_floor {
-            outcome = "refused_low_confidence".into();
-            refused_count += 1;
-        } else if let Err(why) = check_envelope(&room, &zones, &prop) {
-            outcome = format!("refused_envelope: {why}");
-            refused_count += 1;
-        } else if settings.ai_dry_run {
-            outcome = "would_act".into();
-            would_act_count += 1;
+            "refused_power_off".into()
+        } else if !prop.dual_agreed || !prop.confidence.is_finite() || prop.confidence < conf_floor
+        {
+            "refused_low_confidence".into()
+        } else if let Err(why) = check_envelope(&room, &zones, &prop, clock.now()) {
+            format!("refused_envelope: {why}")
+        } else if !settings.ai_enabled || only_watching(&room, &settings).is_some() {
+            "would_act".into()
         } else {
-            // ACT: apply inside fail-closed bounds and record reversible ChangeLogEntry!
-            match apply_admitted_action(store, &mut room, &mut zones, &prop) {
-                Ok(chg_id) => {
-                    outcome = "acted".into();
-                    applied_change_id = chg_id;
-                    acted_count += 1;
+            match apply_admitted_action(store, clock.now(), &room, &prop) {
+                Ok(id) => {
+                    applied_change_id = id;
+                    "acted".into()
                 }
-                Err(err) => {
-                    outcome = format!("refused_envelope: {err}");
-                    refused_count += 1;
-                }
+                Err(err) => format!("refused_envelope: {err}"),
             }
+        };
+        match outcome.as_str() {
+            "acted" => acted_count += 1,
+            "would_act" => would_act_count += 1,
+            "advice" => {}
+            _ => refused_count += 1,
         }
 
         let rec = AiDecision {
             id: Uuid::new_v4().to_string(),
-            at: Utc::now(),
+            at: clock.now(),
             room_id: room.id.clone(),
             zone_id: prop.zone_id,
             zone_name: prop.zone_name,
@@ -358,15 +479,11 @@ pub async fn run_ai_cycle(store: &Store, room_id: &str) -> Result<AiCycleReport>
     }
 
     Ok(AiCycleReport {
-        room_id: room.id,
-        provider: effective_provider.into(),
-        dry_run: settings.ai_dry_run,
         acted_count,
         would_act_count,
         refused_count,
         decisions,
-        calls_used_today: settings.ai_calls_today,
-        spend_today_usd: settings.ai_spend_today_usd,
+        ..empty(effective_provider, &settings)
     })
 }
 
@@ -593,166 +710,189 @@ fn build_judge_proposals(store: &Store, room: &Room, zones: &[Zone]) -> Vec<Judg
     out
 }
 
+/// Change a zone's settings and write down how to undo it.
+fn change_params(
+    store: &Store,
+    now: DateTime<Utc>,
+    room: &Room,
+    zone_id: u32,
+    actor: &str,
+    summary: String,
+    change: impl Fn(&ZoneParams) -> ZoneParams,
+) -> Result<String> {
+    let mut texts = (String::new(), String::new());
+    store.update_zone(&room.id, zone_id, |z| {
+        let after = change(&z.params);
+        texts = (
+            serde_json::to_string(&z.params).unwrap_or_default(),
+            serde_json::to_string(&after).unwrap_or_default(),
+        );
+        z.params = after;
+    })?;
+    let id = Uuid::new_v4().to_string();
+    store.record_change(&ChangeLogEntry {
+        id: id.clone(),
+        room_id: Some(room.id.clone()),
+        zone_id: Some(zone_id),
+        actor: format!("ai:{actor}"),
+        summary,
+        entity_type: "zone_params".into(),
+        before_json: texts.0,
+        after_json: texts.1,
+        reverted: false,
+        created_at: now,
+    })?;
+    Ok(id)
+}
+
 fn apply_admitted_action(
     store: &Store,
-    room: &mut Room,
-    zones: &mut [Zone],
+    now: DateTime<Utc>,
+    room: &Room,
     prop: &JudgeProposal,
 ) -> Result<Option<String>> {
+    let zone = prop.zone_name.as_deref().unwrap_or("the zone");
     match &prop.action {
         ProposedAction::None => Ok(None),
         ProposedAction::AdvancePhase { zone_id, to } => {
-            let z = zones
-                .iter_mut()
-                .find(|z| z.id == *zone_id)
-                .ok_or_else(|| anyhow::anyhow!("zone not found"))?;
-            z.live.phase = *to;
-            z.live.phase_minutes = 0.0;
-            z.live.last_reason = format!("AI ({}) moved phase to {to}: {}", prop.judge, prop.verdict);
-            store.upsert_zone(z)?;
+            let mut done = false;
+            store.update_zone(&room.id, *zone_id, |z| {
+                // Forward one step, from the phase it is in at this moment.
+                let next = match z.live.phase {
+                    Phase::P0 => Phase::P1,
+                    Phase::P1 => Phase::P2,
+                    Phase::P2 | Phase::P3 => Phase::P3,
+                };
+                if next == *to && z.live.phase != *to {
+                    state::set_phase(z, *to, now);
+                    z.live.last_reason =
+                        format!("AI ({}) moved phase to {to}: {}", prop.judge, prop.verdict);
+                    done = true;
+                }
+            })?;
+            if !done {
+                bail!("the zone's phase changed meanwhile");
+            }
             Ok(None)
         }
         ProposedAction::SetStacking { zone_id, stacking } => {
-            let z = zones
-                .iter_mut()
-                .find(|z| z.id == *zone_id)
-                .ok_or_else(|| anyhow::anyhow!("zone not found"))?;
-            let before = serde_json::to_string(&z.params)?;
-            z.params.stacking_on = *stacking;
-            let after = serde_json::to_string(&z.params)?;
-            store.upsert_zone(z)?;
-            let chg_id = Uuid::new_v4().to_string();
-            store.record_change(&ChangeLogEntry {
-                id: chg_id.clone(),
-                room_id: Some(room.id.clone()),
-                zone_id: Some(z.id),
-                actor: format!("ai:{}", prop.judge),
-                summary: format!("AI ({}) set EC PID steering={} on {}", prop.judge, stacking, z.name),
-                entity_type: "zone_params".into(),
-                before_json: before,
-                after_json: after,
-                reverted: false,
-                created_at: Utc::now(),
-            })?;
-            Ok(Some(chg_id))
+            let summary = format!("AI ({}) set EC steering={stacking} on {zone}", prop.judge);
+            let set = |p: &ZoneParams| ZoneParams {
+                stacking_on: *stacking,
+                ..p.clone()
+            };
+            change_params(store, now, room, *zone_id, prop.judge, summary, set).map(Some)
         }
-        ProposedAction::PatchParams {
-            zone_id,
-            field_capacity,
-            p1_target,
-            p2_threshold,
-            dryback_target,
-            p2_shot_size,
-            p1_initial,
-            p1_incr,
-        } => {
-            let z = zones
-                .iter_mut()
-                .find(|z| z.id == *zone_id)
-                .ok_or_else(|| anyhow::anyhow!("zone not found"))?;
-            let before = serde_json::to_string(&z.params)?;
-            if let Some(v) = field_capacity {
-                z.params.field_capacity = *v;
-            }
-            if let Some(v) = p1_target {
-                z.params.p1_target = *v;
-            }
-            if let Some(v) = p2_threshold {
-                z.params.p2_threshold = *v;
-            }
-            if let Some(v) = dryback_target {
-                z.params.dryback_target = *v;
-            }
-            if let Some(v) = p2_shot_size {
-                z.params.p2_shot_size = *v;
-            }
-            if let Some(v) = p1_initial {
-                z.params.p1_initial = *v;
-            }
-            if let Some(v) = p1_incr {
-                z.params.p1_incr = *v;
-            }
-            // Non-negotiable fail-closed clamp
-            z.params = validate_params(&z.params).params;
-            let after = serde_json::to_string(&z.params)?;
-            store.upsert_zone(z)?;
-            let chg_id = Uuid::new_v4().to_string();
-            store.record_change(&ChangeLogEntry {
-                id: chg_id.clone(),
-                room_id: Some(room.id.clone()),
-                zone_id: Some(z.id),
-                actor: format!("ai:{}", prop.judge),
-                summary: format!("AI ({}) updated targets on {}: {}", prop.judge, z.name, prop.verdict),
-                entity_type: "zone_params".into(),
-                before_json: before,
-                after_json: after,
-                reverted: false,
-                created_at: Utc::now(),
-            })?;
-            Ok(Some(chg_id))
+        ProposedAction::PatchParams { zone_id, .. } => {
+            let summary = format!(
+                "AI ({}) updated targets on {zone}: {}",
+                prop.judge, prop.verdict
+            );
+            let set = |p: &ZoneParams| validate_params(&patched(p, &prop.action)).params;
+            change_params(store, now, room, *zone_id, prop.judge, summary, set).map(Some)
         }
         ProposedAction::ApplyPlanStage { stage_name } => {
-            if let Some(plan) = store.get_plan(&room.id)?
-                && let Some(stage) = plan.stages.iter().find(|s| &s.name == stage_name)
-            {
-                room.grow_stage = stage.name.clone();
-                room.steering_mode = stage.steering;
-                store.upsert_room(room)?;
-                for z in zones.iter_mut() {
-                    z.params.p1_target = stage.p1_target;
-                    z.params.p2_threshold = stage.p2_threshold;
-                    z.params.dryback_target = stage.dryback_target;
-                    z.params.ec_target_p2 = stage.ec_target_p2;
-                    z.params.p2_shot_size = stage.p2_shot_size;
-                    z.params = validate_params(&z.params).params;
-                    store.upsert_zone(z)?;
-                }
+            let plan = store.get_plan(&room.id)?;
+            let Some(stage) = plan
+                .as_ref()
+                .and_then(|p| p.stages.iter().find(|s| &s.name == stage_name))
+            else {
+                bail!("the plan has no stage {stage_name}");
+            };
+            store.update_room(&room.id, |r| {
+                r.grow_stage.clone_from(&stage.name);
+                r.steering_mode = stage.steering;
+            })?;
+            for z in store.list_zones(&room.id)? {
+                let summary = format!(
+                    "AI ({}) put {} on the plan's stage {stage_name}",
+                    prop.judge, z.name
+                );
+                change_params(store, now, room, z.id, prop.judge, summary, |p| {
+                    let p = ZoneParams {
+                        p1_target: stage.p1_target,
+                        p2_threshold: stage.p2_threshold,
+                        dryback_target: stage.dryback_target,
+                        ec_target_p2: stage.ec_target_p2,
+                        p2_shot_size: stage.p2_shot_size,
+                        ..p.clone()
+                    };
+                    validate_params(&p).params
+                })?;
             }
             Ok(None)
         }
     }
 }
 
-/// Automatic safety rollback when a zone requires a P3 emergency rescue shot after an AI write.
-/// Reverts the latest AI target write on that zone, pauses AI setpoint writes on the room for 24h, and raises CS-404.
-pub fn rollback_ai_on_rescue(store: &Store, room: &mut Room, zone_id: u32) -> Result<bool> {
-    let changes = store.list_changes(50)?;
-    let recent_ai = changes.into_iter().find(|c| {
-        !c.reverted
-            && c.actor.starts_with("ai:")
-            && c.room_id.as_deref() == Some(room.id.as_str())
-            && c.zone_id == Some(zone_id)
-            && Utc::now() - c.created_at < Duration::hours(24)
-    });
-    if let Some(chg) = recent_ai {
-        store.revert_change(&chg.id)?;
-        room.ai_paused_until = Some(Utc::now() + Duration::hours(24));
-        store.upsert_room(room)?;
-        let _ = store.raise_alert(
-            "CS-404",
-            AlertSeverity::Warning,
-            Some(room.id.clone()),
-            Some(zone_id),
-            "Automatic setpoints paused (AI rollback)",
-            format!(
-                "Zone {zone_id} needed an emergency rescue shot after AI change '{}'; reverted targets and paused AI writes for 24h.",
-                chg.summary
-            ),
-        );
-        return Ok(true);
+/// A zone needed a rescue within a day of an AI change: undo every such change of it, and let the AI
+/// change nothing in the room for a day (CS-404).
+pub fn rollback_ai_on_rescue(
+    store: &Store,
+    now: DateTime<Utc>,
+    room_id: &str,
+    zone_id: u32,
+) -> Result<bool> {
+    let recent: Vec<ChangeLogEntry> = store
+        .list_changes(200)?
+        .into_iter()
+        .filter(|c| {
+            !c.reverted
+                && c.actor.starts_with("ai:")
+                && c.room_id.as_deref() == Some(room_id)
+                && c.zone_id == Some(zone_id)
+                && now - c.created_at < Duration::hours(24)
+        })
+        .collect();
+    if recent.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    // Newest first, so each goes back to what was there before it.
+    let mut stay = Vec::new();
+    for change in &recent {
+        if let Err(e) = store.revert_change(&change.id) {
+            stay.push(format!("'{}' ({e:#})", change.summary));
+        }
+    }
+    let undone = if stay.is_empty() {
+        "They are undone".to_string()
+    } else {
+        format!("Not undone, change it by hand: {}", stay.join(", "))
+    };
+    store.update_room(room_id, |r| {
+        r.ai_paused_until = Some(now + Duration::hours(24))
+    })?;
+    store.raise_alert_at(
+        now,
+        "CS-404",
+        AlertSeverity::Warning,
+        Some(room_id.to_string()),
+        Some(zone_id),
+        "Automatic setpoints paused (AI rollback)",
+        format!(
+            "Zone {zone_id} needed a rescue shot after {} AI change(s), the last '{}'. {undone}, and the AI \
+             changes nothing here for 24 h.",
+            recent.len(),
+            recent[0].summary
+        ),
+    )?;
+    Ok(true)
 }
 
 /// Interactive "Ask AI (`why`)" task — telemetry-grounded Q&A with privacy scrubbing (zero entity IDs sent).
-pub async fn ask_ai(store: &Store, room_id: &str, question: &str) -> Result<AiAskAnswer> {
+pub async fn ask_ai(
+    store: &Store,
+    clock: &dyn Clock,
+    room_id: &str,
+    question: &str,
+) -> Result<AiAskAnswer> {
     let room = store
         .get_room(room_id)?
         .ok_or_else(|| anyhow::anyhow!("room {room_id} not found"))?;
     let zones = store.list_zones(room_id)?;
     let shots = store.list_shots(Some(room_id), None, 10)?;
     let alerts = store.list_alerts(true)?;
-    let mut settings = store.get_settings()?;
+    let settings = usage(store, clock.now())?;
 
     let facts: Vec<String> = zones
         .iter()
@@ -781,8 +921,7 @@ pub async fn ask_ai(store: &Store, room_id: &str, question: &str) -> Result<AiAs
 
     let (answer, cost_usd) = if effective_provider != "deterministic"
         && let Some(key) = api_key.as_deref()
-        && settings.ai_calls_today < settings.ai_daily_budget_calls
-        && settings.ai_spend_today_usd < settings.ai_daily_budget_usd
+        && take_call(store, clock.now())?
     {
         let prompt = format!(
             "You are the Crop Steering AI assistant for room '{}' ({}, Day {}/{}). Answer the grower's question clearly and concisely using ONLY these scrubbed live facts (never suggest bypassing hardware safety):\n\nZones:\n{}\n\nRecent shots: {}\nActive alerts: {}\n\nQuestion: {}",
@@ -794,7 +933,10 @@ pub async fn ask_ai(store: &Store, room_id: &str, question: &str) -> Result<AiAs
             shots
                 .iter()
                 .take(5)
-                .map(|s| format!("{} {} {:.2}L ({})", s.zone_name, s.phase, s.commanded_l, s.reason))
+                .map(|s| format!(
+                    "{} {} {:.2}L ({})",
+                    s.zone_name, s.phase, s.commanded_l, s.reason
+                ))
                 .collect::<Vec<_>>()
                 .join("; "),
             alerts
@@ -807,10 +949,7 @@ pub async fn ask_ai(store: &Store, room_id: &str, question: &str) -> Result<AiAs
         );
         match call_llm_text(&settings, effective_provider, key, &prompt).await {
             Ok((txt, usd)) => {
-                settings.ai_calls_today += 1;
-                settings.ai_spend_today_usd =
-                    ((settings.ai_spend_today_usd + usd) * 10000.0).round() / 10000.0;
-                let _ = store.save_settings(&settings);
+                add_spend(store, usd)?;
                 (txt, usd)
             }
             Err(_) => (deterministic_answer(&room, &zones, &shots, question), 0.0),
@@ -821,7 +960,7 @@ pub async fn ask_ai(store: &Store, room_id: &str, question: &str) -> Result<AiAs
 
     let _ = store.record_ai_decision(&AiDecision {
         id: Uuid::new_v4().to_string(),
-        at: Utc::now(),
+        at: clock.now(),
         room_id: room.id.clone(),
         zone_id: None,
         zone_name: None,
@@ -883,18 +1022,23 @@ fn deterministic_answer(
             room.env.feed_ec.unwrap_or(0.0)
         );
     }
-    if q.contains("shot") || q.contains("last") || q.contains("fire") || q.contains("why") {
-        if let Some(s) = shots.first() {
-            return format!(
-                "Most recent shot in {} was on {} ({}) for {}s ({:.2} L): {}. Flow meter verdict: {:?}.",
-                room.name, s.zone_name, s.phase, s.duration_s, s.commanded_l, s.reason, s.flow_verdict
-            );
-        }
+    if (q.contains("shot") || q.contains("last") || q.contains("fire") || q.contains("why"))
+        && let Some(s) = shots.first()
+    {
+        return format!(
+            "Most recent shot in {} was on {} ({}) for {}s ({:.2} L): {}. Flow meter verdict: {:?}.",
+            room.name, s.zone_name, s.phase, s.duration_s, s.commanded_l, s.reason, s.flow_verdict
+        );
     }
     if q.contains("target") || q.contains("tomorrow") || q.contains("recommend") {
         let sugs: Vec<String> = zones
             .iter()
-            .filter_map(|z| z.live.last_suggestion.as_ref().map(|s| format!("{}: {}", z.name, s.rationale)))
+            .filter_map(|z| {
+                z.live
+                    .last_suggestion
+                    .as_ref()
+                    .map(|s| format!("{}: {}", z.name, s.rationale))
+            })
             .collect();
         if !sugs.is_empty() {
             return sugs.join(" ");
@@ -912,7 +1056,13 @@ fn deterministic_answer(
         room.env.tank_level_pct.unwrap_or(0.0),
         zones
             .iter()
-            .map(|z| format!("{} [{} {:.1}% VWC / {:.1} mS]", z.name, z.live.phase, z.live.vwc.unwrap_or(0.0), z.live.ec.unwrap_or(0.0)))
+            .map(|z| format!(
+                "{} [{} {:.1}% VWC / {:.1} mS]",
+                z.name,
+                z.live.phase,
+                z.live.vwc.unwrap_or(0.0),
+                z.live.ec.unwrap_or(0.0)
+            ))
             .collect::<Vec<_>>()
             .join(" · ")
     )
@@ -959,7 +1109,10 @@ async fn refine_with_llm(
     );
 
     let (text, usd) = call_llm_text(settings, provider, api_key, &prompt).await?;
-    // Best-effort JSON extraction so any prose wrapper never crashes the control loop
+    // Only what the reply says it agrees with may act: a reply that does not parse agrees with nothing.
+    for p in proposals.iter_mut() {
+        p.dual_agreed = false;
+    }
     if let (Some(start), Some(end)) = (text.find('['), text.rfind(']'))
         && let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text[start..=end])
     {
@@ -1095,8 +1248,16 @@ pub async fn advise_room(store: &Store, room_id: &str) -> Result<AiAdvisoryRepor
             room.grow_stage,
             room.grow_day,
             room.grow_total_days,
-            if settings.ai_enabled { "ENABLED" } else { "OFF" },
-            if settings.ai_dry_run { "Dry Run" } else { "Autonomous" }
+            if settings.ai_enabled {
+                "ENABLED"
+            } else {
+                "OFF"
+            },
+            if settings.ai_dry_run {
+                "Dry Run"
+            } else {
+                "Autonomous"
+            }
         ),
         observations,
         recommendations,

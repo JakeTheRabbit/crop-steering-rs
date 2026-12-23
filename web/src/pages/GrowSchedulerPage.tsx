@@ -21,6 +21,7 @@ import {
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { buildDefaultAthenaRecipes } from "@/lib/athena-recipes";
+import { isDemoData } from "@/lib/api";
 import type { OverviewResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -93,7 +94,9 @@ const ZOOM_PX: Record<ZoomLevel, number> = {
   sixMonth: 3.2,
 };
 
-const STORAGE_KEY = "cs-grow-scheduler-batches-v1";
+/** The demo keeps its made-up batches apart from real ones. */
+const storageKey = () =>
+  isDemoData() ? "cs-grow-scheduler-demo" : "cs-grow-scheduler-batches-v2";
 const DAY_MS = 86_400_000;
 
 function addDays(iso: string, days: number): string {
@@ -133,53 +136,54 @@ function buildBatchTasks(rootStart: string, flowerDays: number): ScheduledPhase[
 }
 
 function defaultBatches(): ScheduledBatch[] {
+  if (!isDemoData()) return [];
   const today = new Date();
   const baseIso = addDays(today.toISOString().slice(0, 10), -52);
   return [
     {
-      id: "f1-c1",
-      name: "F1 · Cycle 1",
-      room: "F1",
+      id: "a-c1",
+      name: "Flower A · Cycle 1",
+      room: "Flower A",
       strain: "Permanent Marker",
       recipeId: ATHENA_RECIPES[0]?.id ?? "athena-permanent-marker",
       tasks: buildBatchTasks(baseIso, 63),
     },
     {
-      id: "f2-c1",
-      name: "F2 · Cycle 1",
-      room: "F2",
+      id: "b-c1",
+      name: "Flower B · Cycle 1",
+      room: "Flower B",
       strain: "Cap Junky",
       recipeId: ATHENA_RECIPES[1]?.id ?? "athena-cap-junky",
       tasks: buildBatchTasks(addDays(baseIso, 34), 63),
     },
     {
-      id: "f1-c2",
-      name: "F1 · Cycle 2",
-      room: "F1",
+      id: "a-c2",
+      name: "Flower A · Cycle 2",
+      room: "Flower A",
       strain: "Zoap",
       recipeId: ATHENA_RECIPES[2]?.id ?? "athena-zoap",
       tasks: buildBatchTasks(addDays(baseIso, 66), 63),
     },
     {
-      id: "f2-c2",
-      name: "F2 · Cycle 2",
-      room: "F2",
+      id: "b-c2",
+      name: "Flower B · Cycle 2",
+      room: "Flower B",
       strain: "GMO Cookies",
       recipeId: ATHENA_RECIPES[3]?.id ?? "athena-gmo-cookies",
       tasks: buildBatchTasks(addDays(baseIso, 100), 70),
     },
     {
-      id: "f1-c3",
-      name: "F1 · Cycle 3",
-      room: "F1",
+      id: "a-c3",
+      name: "Flower A · Cycle 3",
+      room: "Flower A",
       strain: "Gelato 41",
       recipeId: ATHENA_RECIPES[4]?.id ?? "athena-gelato-41",
       tasks: buildBatchTasks(addDays(baseIso, 132), 56),
     },
     {
-      id: "f2-c3",
-      name: "F2 · Cycle 3",
-      room: "F2",
+      id: "b-c3",
+      name: "Flower B · Cycle 3",
+      room: "Flower B",
       strain: "Permanent Marker",
       recipeId: ATHENA_RECIPES[0]?.id ?? "athena-permanent-marker",
       tasks: buildBatchTasks(addDays(baseIso, 173), 63),
@@ -189,10 +193,10 @@ function defaultBatches(): ScheduledBatch[] {
 
 function loadBatches(): ScheduledBatch[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey());
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed)) return parsed;
     }
   } catch {
     /* fallback to default */
@@ -207,12 +211,17 @@ interface GrowSchedulerPageProps {
 }
 
 export function GrowSchedulerPage({
+  overview,
   onNotify,
   onNavigate,
 }: GrowSchedulerPageProps) {
   const [batches, setBatches] = React.useState<ScheduledBatch[]>(loadBatches);
   const [zoom, setZoom] = React.useState<ZoomLevel>("month");
   const [roomFilter, setRoomFilter] = React.useState<string>("all");
+  const flowerRooms = React.useMemo(() => {
+    const own = overview.rooms.filter((r) => r.room.room_type === "flower").map((r) => r.room.name);
+    return [...new Set([...own, ...batches.map((b) => b.room)])].sort();
+  }, [overview.rooms, batches]);
 
   // Edit phase modal
   const [editing, setEditing] = React.useState<{
@@ -225,7 +234,7 @@ export function GrowSchedulerPage({
 
   // Add batch modal
   const [addOpen, setAddOpen] = React.useState(false);
-  const [newRoom, setNewRoom] = React.useState("F1");
+  const [newRoom, setNewRoom] = React.useState("");
   const [newStrainId, setNewStrainId] = React.useState(
     ATHENA_RECIPES[0]?.id ?? "athena-permanent-marker",
   );
@@ -238,7 +247,7 @@ export function GrowSchedulerPage({
 
   React.useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(batches));
+      localStorage.setItem(storageKey(), JSON.stringify(batches));
     } catch {
       /* ignore quota */
     }
@@ -420,12 +429,14 @@ export function GrowSchedulerPage({
 
   function addBatch(e: React.FormEvent) {
     e.preventDefault();
+    const room = newRoom || flowerRooms[0];
+    if (!room) return onNotify("Add a flower room first");
     const rec = ATHENA_RECIPES.find((r) => r.id === newStrainId) ?? ATHENA_RECIPES[0];
-    const count = batches.filter((b) => b.room === newRoom).length + 1;
+    const count = batches.filter((b) => b.room === room).length + 1;
     const next: ScheduledBatch = {
-      id: `${newRoom.toLowerCase()}-c${count}-${Date.now().toString(36)}`,
-      name: `${newRoom} · Cycle ${count}`,
-      room: newRoom,
+      id: `${room.toLowerCase()}-c${count}-${Date.now().toString(36)}`,
+      name: `${room} · Cycle ${count}`,
+      room,
       strain: rec?.strain ?? "Custom Cultivar",
       recipeId: rec?.id ?? "",
       tasks: buildBatchTasks(newRootStart, Math.max(35, newFlowerDays)),
@@ -513,9 +524,9 @@ export function GrowSchedulerPage({
             variant="ghost"
             onClick={() => {
               setBatches(defaultBatches());
-              onNotify("Reset demo perpetual schedule");
+              onNotify(isDemoData() ? "Reset demo perpetual schedule" : "Cleared the schedule");
             }}
-            title="Reset schedule to default cycles"
+            title="Reset schedule"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </Button>
@@ -529,7 +540,7 @@ export function GrowSchedulerPage({
             <span className="text-xs text-muted-foreground">Scheduled Batches</span>
             <p className="text-xl font-semibold tabular-nums mt-0.5">{batches.length}</p>
             <span className="text-[11px] text-muted-foreground">
-              Across F1 & F2 flower rooms
+              Across all flower rooms
             </span>
           </CardContent>
         </Card>
@@ -605,7 +616,7 @@ export function GrowSchedulerPage({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs">
-                {(["all", "F1", "F2"] as const).map((rm) => (
+                {["all", ...flowerRooms].map((rm) => (
                   <button
                     key={rm}
                     type="button"
@@ -916,13 +927,13 @@ export function GrowSchedulerPage({
             <div className="space-y-1">
               <Label className="text-xs">Flower Room</Label>
               <select
-                value={newRoom}
+                value={newRoom || flowerRooms[0] || ""}
                 onChange={(e) => setNewRoom(e.target.value)}
                 className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
               >
-                <option value="F1">F1 (Flower Room 1)</option>
-                <option value="F2">F2 (Flower Room 2)</option>
-                <option value="F3">F3 (Flower Room 3)</option>
+                {flowerRooms.map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
               </select>
             </div>
             <div className="space-y-1">

@@ -1,0 +1,25 @@
+name: Crop Steering (Rust)
+version: "0.1.0"
+slug: crop_steering_rs
+description: Irrigation controller and dashboard, separate from the Python add-on. Starts in shadow, where it decides and logs but switches nothing.
+url: https://github.com/JakeTheRabbit/crop-steering-rs
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+homeassistant_api: true
+ingress: true
+ingress_port: 8421
+panel_icon: mdi:water-sync
+panel_title: Crop Steering (Rust)
+panel_admin: true
+watchdog: http://[HOST]:[PORT:8421]/api/health
+# Seconds the Supervisor waits after asking it to stop: time to close an open valve.
+timeout: 60
+options:
+  shadow: true
+  log_level: info
+schema:
+  shadow: bool
+  log_level: list(error|warn|info|debug)
