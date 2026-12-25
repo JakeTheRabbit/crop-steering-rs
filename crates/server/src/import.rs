@@ -8,7 +8,7 @@ use crop_steering_engine::{
     P2Mode, SteeringMode, SubstrateProfile, TwoPointCalibration, ZoneParams, compute_photoperiod,
     grow_day_lights_on, validate_params,
 };
-use crop_steering_ha::client::valid_entity_id;
+use crop_steering_ha::client::{alert_service, valid_entity_id};
 use crop_steering_store::Store;
 use crop_steering_store::models::{
     AiPowers, ClimateControlConfig, ControlMode, HardwareMapping, IrrigationMode, Room,
@@ -625,7 +625,11 @@ pub fn plan(
                 .map(String::from)
                 .collect();
             if let Some(target) = text(o, "notify_service") {
-                room.notify_targets = vec![target.replace('/', ".")];
+                let target = target.replace('/', ".");
+                if alert_service(&target).is_none() {
+                    notes.push(format!("alerts go to {target} there, which is neither a notify service nor a script: choose another, or they reach no phone"));
+                }
+                room.notify_targets = vec![target];
             }
             let number = |key: &str, d: f64| o.get(key).and_then(Value::as_f64).unwrap_or(d);
             room.options.feed_grace_min = number("feed_grace_min", room.options.feed_grace_min);

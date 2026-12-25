@@ -209,6 +209,7 @@ async fn each_domain_gets_its_own_service() {
     c.set_number("input_number.demo", 2.5).await.unwrap();
     c.press_button("button.demo").await.unwrap();
     c.notify(Some("notify.demo_phone"), "T", "m").await.unwrap();
+    c.notify(Some("script.demo_push"), "T", "m").await.unwrap();
     assert_eq!(
         ha.commands(),
         [
@@ -222,7 +223,19 @@ async fn each_domain_gets_its_own_service() {
             "POST button.press button.demo",
             "POST notify.demo_phone -",
             "POST persistent_notification.create -",
+            "POST script.demo_push -",
+            "POST persistent_notification.create -",
         ]
+    );
+    for target in ["switch.turn_on", "script.turn_off", "script.a/b"] {
+        assert!(c.notify(Some(target), "T", "m").await.is_err(), "{target}");
+    }
+    let called = ha.commands();
+    assert!(
+        called[12..]
+            .iter()
+            .all(|x| x.starts_with("POST persistent_notification.create")),
+        "{called:?}"
     );
     assert!(c.set_switch("sensor.demo", true).await.is_err());
     assert!(c.set_number("number.demo", f64::NAN).await.is_err());

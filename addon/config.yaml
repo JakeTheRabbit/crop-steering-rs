@@ -1,5 +1,5 @@
 name: Crop Steering (Rust)
-version: "0.1.0"
+version: "0.1.1"
 slug: crop_steering_rs
 description: Irrigation controller and dashboard, separate from the Python add-on. Starts in shadow, where it decides and logs but switches nothing.
 url: https://github.com/JakeTheRabbit/crop-steering-rs
